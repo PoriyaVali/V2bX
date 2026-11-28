@@ -2,6 +2,7 @@ package node
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,5 +181,56 @@ func TestQuicklyRestoredNodeDoesNotReportTheDeletedNodesTraffic(t *testing.T) {
 	}
 	if len(f.idlePushes()) != 1 {
 		t.Fatal("restored node does not report")
+	}
+}
+
+func TestNodeHandedOffByPanelStopsAndResumesWithFreshUsers(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"child", http.StatusConflict, `{"code":"node_has_parent"}`},
+		{"external", http.StatusNotImplemented, `{"code":"node_unmanaged"}`},
+		{"legacy", http.StatusConflict, `{"message":"برای نود دارای والد، V2bX را به شناسهٔ نود اصلی متصل کنید."}`},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFakePanel(t, 0, []panel.UserInfo{{Id: 1, Uuid: "old"}})
+			core := &countingCore{}
+			c := newSyncedController(t, f, core)
+			f.setConfigError(http.StatusNotImplemented, `{"message":"proxy temporarily unavailable"}`)
+			_ = c.nodeInfoMonitor()
+			if !c.health().Serving {
+				t.Fatal("unrelated error stopped a managed node")
+			}
+			core.setTraffic([]panel.UserTraffic{{UID: 1, Upload: 17, Download: 19}})
+			if err := c.reportOnlineSnapshot(map[int][]string{1: {"192.0.2.1"}}); err != nil {
+				t.Fatal(err)
+			}
+
+			f.setConfigError(test.status, test.body)
+			_ = c.nodeInfoMonitor()
+			_ = c.nodeInfoMonitor()
+			if _, retired := core.counts(); retired != 1 || c.health().Serving {
+				t.Fatalf("node still serving after handoff, retired %d times", retired)
+			}
+			_ = c.reportUserTrafficTask()
+			_ = c.reportUserTrafficTask()
+			pushed := f.pushLog()
+			if len(pushed) != 1 || len(pushed[0].body[1]) != 2 || pushed[0].body[1][0] != 17 || pushed[0].body[1][1] != 19 {
+				t.Fatalf("handoff traffic reports = %+v", pushed)
+			}
+			if ips, present := f.reportedOnline()[1]; !present || len(ips) != 0 {
+				t.Fatalf("handoff did not clear last online snapshot: %v", f.reportedOnline())
+			}
+
+			f.setUsers([]panel.UserInfo{{Id: 2, Uuid: "current"}})
+			f.setConfigError(0, "")
+			_ = c.nodeInfoMonitor()
+			if !c.health().Serving || len(c.userList) != 1 || c.userList[0].Id != 2 {
+				t.Fatalf("restored node has wrong state or users: %+v, %+v", c.health(), c.userList)
+			}
+		})
 	}
 }

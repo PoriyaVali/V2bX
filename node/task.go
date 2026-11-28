@@ -80,8 +80,9 @@ func (c *Controller) configureCertificateRenewal(node *panel.NodeInfo) {
 func (c *Controller) nodeInfoMonitor() (err error) {
 	// get node info
 	newN, err := c.apiClient.GetNodeInfo()
-	if errors.Is(err, panel.ErrNodeNotFound) {
-		c.nodeDeleted()
+	missingNode := errors.Is(err, panel.ErrNodeNotFound)
+	if missingNode || errors.Is(err, panel.ErrNodeNotManaged) {
+		c.pauseNode(missingNode)
 		return nil
 	}
 	if err != nil {
@@ -90,10 +91,6 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			"err": err,
 		}).Error("Get node info failed")
 		return nil
-	}
-	if c.removed.Load() {
-		log.WithField("tag", c.tag).Info("The panel has this node again; serving it")
-		c.removed.Store(false)
 	}
 	// get user info
 	//
@@ -132,6 +129,10 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	if c.closed {
 		// Close ran while this poll was talking to the panel.
 		return nil
+	}
+	if c.removed.Swap(false) {
+		c.unmanaged.Store(false)
+		log.WithField("tag", c.tag).Info("The panel manages this node again; resuming service")
 	}
 	// A reload that failed part-way left the core out of step with c.info.
 	// Rebuild from that config even when the panel now answers "unchanged":
@@ -410,38 +411,39 @@ func (c *Controller) applyIntervals(newN *panel.NodeInfo) {
 	}
 }
 
-// nodeDeleted takes a node the panel no longer has out of service. The node
-// used to keep serving its last users, unmetered because the panel refused
-// their traffic, while every poll logged an error. It keeps polling quietly:
-// an admin who restores the node, or reuses its ID, gets it back.
-func (c *Controller) nodeDeleted() {
+// pauseNode retires a listener explicitly removed from management. A later
+// successful poll rebuilds it from the panel's current config and membership.
+func (c *Controller) pauseNode(deleted bool) {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	if c.closed {
 		return
 	}
-	if c.removed.Swap(true) {
-		log.WithField("tag", c.tag).Debug("The panel still has no such node")
-	} else {
-		log.WithField("tag", c.tag).Warn("The panel no longer has this node (deleted?): it stops serving and its port is closed. " +
-			"V2bX keeps checking and serves it again if it comes back; remove it from config.json (v2bx config) if it is gone for good")
-		// Whatever comes back under this ID is rebuilt from a fresh config and
-		// user list, never from what this node last served.
+	unmanaged := !deleted
+	wasUnmanaged := c.unmanaged.Swap(unmanaged)
+	wasRemoved := c.removed.Swap(true)
+	if !wasRemoved || wasUnmanaged != unmanaged {
+		reason := panel.ErrNodeNotManaged
+		if deleted {
+			reason = panel.ErrNodeNotFound
+		}
+		log.WithField("tag", c.tag).WithError(reason).Warn("Retiring the node until the panel manages it again")
 		c.needsReload = true
 		c.apiClient.ResetNodeCache()
 		c.apiClient.ResetUserCache()
 	}
-	// Every poll retries a stop that failed, as a reload does: a node left in
-	// the core would serve on, unmetered, for as long as the panel lacks it.
 	if c.nodeUp {
 		if err := c.retireCoreNode(c.tag); err != nil {
-			log.WithFields(log.Fields{"tag": c.tag, "err": err}).Error("Stop the deleted node failed")
+			log.WithField("tag", c.tag).WithError(err).Error("Stop the retired node failed")
 		} else {
 			c.nodeUp = false
 		}
 	}
-	// After the stop, so the bytes it collected are dropped too.
-	c.forgetTraffic.Store(true)
+	if deleted {
+		// This ID no longer accepts reports. Do not bill its previous traffic
+		// to a node that may later be created under the same ID.
+		c.forgetTraffic.Store(true)
+	}
 }
 
 func (c *Controller) reportNodeStatusTask() error {

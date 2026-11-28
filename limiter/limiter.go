@@ -38,6 +38,9 @@ type Limiter struct {
 	// so it sits behind an atomic pointer - a plain field swapped under them
 	// was a data race (reproduced with -race).
 	oldUserOnline atomic.Pointer[sync.Map]
+	deviceCycleMu sync.RWMutex
+	admittedIPs   sync.Map     // user tag -> set of IPs admitted since the last report
+	graceCounts   map[int]int  // distinct local IPs from the previous report cycle
 	UserLimitInfo *sync.Map    // Key: TagUUID value: *UserLimitInfo
 	SpeedLimiter  *sync.Map    // key: TagUUID, value: *speedBucket
 	AliveList     map[int]int  // Key: Uid, value: alive_ip
@@ -57,6 +60,7 @@ type Limiter struct {
 type UserLimitInfo struct {
 	UID               int        // immutable after construction
 	dynamicMu         sync.Mutex // serializes renewal with expiry of the same window
+	deviceMu          sync.Mutex
 	SpeedLimit        atomic.Int64
 	DeviceLimit       atomic.Int64
 	DynamicSpeedLimit atomic.Int64
@@ -160,10 +164,14 @@ func Snapshot() []NodeStat {
 // UpdateUser applies node *membership* changes: users that joined or left this
 // node's group. It does not carry limit changes — see UpdateUserLimits.
 func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel.UserInfo) {
+	l.deviceCycleMu.Lock()
+	defer l.deviceCycleMu.Unlock()
 	for i := range deleted {
-		l.UserLimitInfo.Delete(format.UserTag(tag, deleted[i].Uuid))
-		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
-		l.SpeedLimiter.Delete(format.UserTag(tag, deleted[i].Uuid))
+		key := format.UserTag(tag, deleted[i].Uuid)
+		l.UserLimitInfo.Delete(key)
+		l.UserOnlineIP.Delete(key)
+		l.admittedIPs.Delete(key)
+		l.SpeedLimiter.Delete(key)
 		l.aliveMu.Lock()
 		delete(l.AliveList, deleted[i].Id)
 		l.aliveMu.Unlock()
@@ -227,55 +235,65 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 	return nil
 }
 
-// admitNewIP decides whether a not-yet-registered source IP may be admitted for
-// a user, WITHOUT registering anything or otherwise mutating UserOnlineIP. A
-// recently-online IP (grace list) is always admitted and consumed; otherwise it
-// is admitted only while the user is still under their device limit. Keeping the
-// decision side-effect-free lets CheckLimit reject cleanly, so a locked-out user
-// leaves no transient online-IP entry for the report to catch — which is what
-// used to pin their alive count and deadlock a single device after a restart.
-func (l *Limiter) admitNewIP(ip string, uid, deviceLimit, aliveIp int) bool {
-	// Scope the entry to its user: several subscribers routinely share a
-	// carrier's public IP, and must each retain their own returning-device slot.
-	grace := l.graceList()
-	key := graceKey{uid: uid, ip: ip}
-	if _, ok := grace.LoadAndDelete(key); ok {
-		return true
-	}
-	if deviceLimit > 0 && deviceLimit <= aliveIp {
+// admitDevice serializes slot allocation for a user. The panel count can
+// already include last cycle's local devices. IPs first seen this cycle
+// occupy additional slots immediately, before they can appear in that count.
+func (l *Limiter) admitDevice(taguuid, ip string, u *UserLimitInfo, report bool) bool {
+	l.deviceCycleMu.RLock()
+	defer l.deviceCycleMu.RUnlock()
+	u.deviceMu.Lock()
+	defer u.deviceMu.Unlock()
+	if current, _ := l.UserLimitInfo.Load(taguuid); current != u {
 		return false
+	}
+	value, _ := l.admittedIPs.Load(taguuid)
+	addresses, _ := value.(map[string]struct{})
+	if _, present := addresses[ip]; !present {
+		limit := int(u.DeviceLimit.Load())
+		grace := l.graceList()
+		if _, returning := grace.Load(graceKey{uid: u.UID, ip: ip}); limit > 0 && !returning {
+			l.aliveMu.RLock()
+			used := max(l.AliveList[u.UID], l.graceCounts[u.UID])
+			l.aliveMu.RUnlock()
+			for admittedIP := range addresses {
+				if _, known := grace.Load(graceKey{uid: u.UID, ip: admittedIP}); !known {
+					used++
+				}
+			}
+			if used >= limit {
+				return false
+			}
+		}
+		if addresses == nil {
+			addresses = make(map[string]struct{})
+			l.admittedIPs.Store(taguuid, addresses)
+		}
+		addresses[ip] = struct{}{}
+	}
+	if report {
+		if existing, ok := l.UserOnlineIP.Load(taguuid); ok {
+			existing.(*sync.Map).LoadOrStore(ip, u.UID)
+		} else {
+			addresses := new(sync.Map)
+			addresses.Store(ip, u.UID)
+			l.UserOnlineIP.Store(taguuid, addresses)
+		}
 	}
 	return true
 }
 
-// AdmitDevice answers whether ip may become another device for this user,
-// using the same decision CheckLimit makes — including the fleet-wide alive
-// count and the grace list — but WITHOUT registering the address.
-//
-// The registration is left out on purpose. A core that tracks its own
-// connections reports its own addresses, and letting the limiter record them
-// too would list every address twice in the online report: the panel would read
-// twice the devices and lock out exactly the users this is meant to protect.
-//
-// An unknown user is admitted here, unlike in CheckLimit. This answers only
-// "is this device over the limit"; membership has already been proven by the
-// caller (an mdns handshake carries an HMAC token that must match a registered
-// user). Rejecting on absence would turn a moment's lag between the limiter's
-// user list and the core's into a refused connection for a paying subscriber.
+// AdmitDevice reserves a local slot without adding addresses to the limiter's
+// report. The calling core tracks and reports its own connections. It also
+// authenticates membership before calling this method.
 func (l *Limiter) AdmitDevice(taguuid string, ip string) bool {
 	if l == nil {
 		return true
 	}
-	ip = strings.TrimPrefix(ip, "::ffff:")
 	v, ok := l.UserLimitInfo.Load(taguuid)
 	if !ok {
 		return true
 	}
-	u := v.(*UserLimitInfo)
-	l.aliveMu.RLock()
-	aliveIp := l.AliveList[u.UID]
-	l.aliveMu.RUnlock()
-	return l.admitNewIP(ip, u.UID, int(u.DeviceLimit.Load()), aliveIp)
+	return l.admitDevice(taguuid, strings.TrimPrefix(ip, "::ffff:"), v.(*UserLimitInfo), false)
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
@@ -285,49 +303,13 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 			l.rejects.Add(1)
 		}
 	}()
-	// check if ipv4 mapped ipv6
-	ip = strings.TrimPrefix(ip, "::ffff:")
-
-	deviceLimit := 0
-	var uid int
-	if v, ok := l.UserLimitInfo.Load(taguuid); ok {
-		u := v.(*UserLimitInfo)
-		uid = u.UID
-		deviceLimit = int(u.DeviceLimit.Load())
-	} else {
+	v, ok := l.UserLimitInfo.Load(taguuid)
+	if !ok {
 		return nil, true
 	}
-	if noSSUDP {
-		l.aliveMu.RLock()
-		aliveIp := l.AliveList[uid]
-		l.aliveMu.RUnlock()
-		// Decide BEFORE registering the IP so a rejected connection never leaves a
-		// throwaway entry in UserOnlineIP. Otherwise the periodic online report can
-		// catch that transient entry and keep re-reporting a user who is actually
-		// locked out — pinning the panel's alive count and permanently deadlocking a
-		// legitimate single device after a restart (the device_limit=1 lockout).
-		if v, loaded := l.UserOnlineIP.Load(taguuid); loaded {
-			oldipMap := v.(*sync.Map)
-			// Already counted for this user → same device, not a new one → allow.
-			if _, exists := oldipMap.Load(ip); !exists {
-				if !l.admitNewIP(ip, uid, deviceLimit, aliveIp) {
-					return nil, true
-				}
-				oldipMap.Store(ip, uid)
-			}
-		} else {
-			if !l.admitNewIP(ip, uid, deviceLimit, aliveIp) {
-				return nil, true
-			}
-			newipMap := new(sync.Map)
-			newipMap.Store(ip, uid)
-			// A concurrent call may have created the user's map first; merge into it.
-			if actual, ok := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); ok {
-				actual.(*sync.Map).Store(ip, uid)
-			}
-		}
+	if noSSUDP && !l.admitDevice(taguuid, strings.TrimPrefix(ip, "::ffff:"), v.(*UserLimitInfo), true) {
+		return nil, true
 	}
-
 	return l.speedBucket(taguuid), false
 }
 
@@ -402,10 +384,21 @@ type graceKey struct {
 // SetOnlineDeviceGrace includes addresses tracked by a core itself, so active
 // long-lived connections keep their returning-device slot across report cycles.
 func (l *Limiter) SetOnlineDeviceGrace(devices []panel.OnlineUser) {
+	l.deviceCycleMu.Lock()
+	defer l.deviceCycleMu.Unlock()
+	l.setOnlineDeviceGrace(devices)
+}
+
+func (l *Limiter) setOnlineDeviceGrace(devices []panel.OnlineUser) {
 	next := new(sync.Map)
+	counts := make(map[int]int)
 	for _, device := range devices {
-		next.Store(graceKey{uid: device.UID, ip: strings.TrimPrefix(device.IP, "::ffff:")}, device.UID)
+		key := graceKey{uid: device.UID, ip: strings.TrimPrefix(device.IP, "::ffff:")}
+		if _, exists := next.LoadOrStore(key, device.UID); !exists {
+			counts[device.UID]++
+		}
 	}
+	l.graceCounts = counts
 	l.oldUserOnline.Store(next)
 }
 
@@ -421,35 +414,34 @@ func (l *Limiter) graceList() *sync.Map {
 	return l.oldUserOnline.Load()
 }
 
-// GetOnlineDevice returns the addresses seen since the last call and starts a
-// new cycle: each one moves to the grace list, so the next connection from it
-// is admitted even though the fleet-wide count has not caught up yet.
-//
-// The next grace list is built complete and then published in one step. It
-// used to be swapped for an empty map first and filled while connections were
-// already reading it, so a device checking in during the report could find
-// its own address missing and be counted as a new one.
+// GetOnlineDevice rotates the local admission cycle and reports every IP
+// observed by the limiter. Admission and rotation share the cycle lock so a
+// connection cannot register into a map that the report has detached.
 func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
+	l.deviceCycleMu.Lock()
+	defer l.deviceCycleMu.Unlock()
 	var onlineUser []panel.OnlineUser
-	next := new(sync.Map)
-	l.UserOnlineIP.Range(func(key, _ interface{}) bool {
-		// Detach the user's set before reading it, so an address added from
-		// here on lands in a fresh set for the next cycle instead of being
-		// dropped along with this one.
-		v, ok := l.UserOnlineIP.LoadAndDelete(key)
-		if !ok {
-			return true
-		}
-		v.(*sync.Map).Range(func(key, value interface{}) bool {
-			uid := value.(int)
-			ip := key.(string)
-			next.Store(graceKey{uid: uid, ip: ip}, uid)
-			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
+	l.UserOnlineIP.Range(func(key, value any) bool {
+		l.UserOnlineIP.Delete(key)
+		value.(*sync.Map).Range(func(ip, uid any) bool {
+			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid.(int), IP: ip.(string)})
 			return true
 		})
 		return true
 	})
-	l.oldUserOnline.Store(next)
+	// Keep reservations for cores that provide their own online report until
+	// the controller replaces this snapshot with those cores' active IPs.
+	var admitted []panel.OnlineUser
+	l.admittedIPs.Range(func(key, value any) bool {
+		if user, ok := l.UserLimitInfo.Load(key); ok {
+			for ip := range value.(map[string]struct{}) {
+				admitted = append(admitted, panel.OnlineUser{UID: user.(*UserLimitInfo).UID, IP: ip})
+			}
+		}
+		return true
+	})
+	l.admittedIPs.Clear()
+	l.setOnlineDeviceGrace(admitted)
 	return &onlineUser, nil
 }
 

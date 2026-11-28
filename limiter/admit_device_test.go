@@ -43,6 +43,17 @@ func TestAdmitDevice_LeavesNoTraceInTheOnlineMap(t *testing.T) {
 	}
 }
 
+func TestAdmitDeviceReservesLocalSlotWithoutReportingIt(t *testing.T) {
+	l, key := newTestLimiter(1, 0)
+	if !l.AdmitDevice(key, "192.0.2.1") || l.AdmitDevice(key, "192.0.2.2") {
+		t.Fatal("expected only one available device slot")
+	}
+	devices, _ := l.GetOnlineDevice()
+	if len(*devices) != 0 || l.AdmitDevice(key, "192.0.2.2") {
+		t.Fatal("core-owned slot was released or included in limiter report")
+	}
+}
+
 // Membership is proven by the caller - an mdns handshake carries an HMAC token
 // that must match a registered user. Refusing on absence would turn a moment's
 // lag between the limiter's user list and the core's into a refused connection

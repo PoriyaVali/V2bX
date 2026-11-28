@@ -26,6 +26,9 @@ func (c *Client) assembleURL(path string) string {
 // misconfigured ApiHost or a maintenance page also returns.
 var ErrNodeNotFound = errors.New("the panel has no such node (deleted?)")
 
+// ErrNodeNotManaged means UniProxy has handed this node off to its parent or an external service.
+var ErrNodeNotManaged = errors.New("the panel no longer manages this node under this ID")
+
 func (c *Client) checkResponse(res *resty.Response, path string, err error) error {
 	if err != nil {
 		return fmt.Errorf("request %s failed: %s", c.assembleURL(path), redactToken(err.Error(), c.Token))

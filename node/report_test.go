@@ -73,7 +73,9 @@ type fakePanel struct {
 	aliveAckInvalid bool
 	// port is the server_port the config endpoint serves; changing it is a
 	// node config change. 0 means 1234.
-	port int
+	port         int
+	configStatus int
+	configError  string
 	// alive is what the alive-list endpoint reports (UID -> devices).
 	alive map[int]int
 	// deleted answers every call as Irboard does for a node it does not have.
@@ -95,12 +97,17 @@ func newFakePanel(t *testing.T, deviceOnlineMinKB int, users []panel.UserInfo) *
 	// first call and nodeInfoMonitor takes the compare-users path, as in production.
 	mux.HandleFunc("/api/v1/server/UniProxy/config", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
-		port := f.port
+		port, status, body := f.port, f.configStatus, f.configError
 		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+			fmt.Fprint(w, body)
+			return
+		}
 		if port == 0 {
 			port = 1234
 		}
-		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"server_port":%d,"cipher":"aes-128-gcm","base_config":`+
 			`{"push_interval":41,"pull_interval":31,"node_report_min_traffic":0,"device_online_min_traffic":%d}}`,
 			port, deviceOnlineMinKB)
@@ -194,6 +201,12 @@ func newFakePanel(t *testing.T, deviceOnlineMinKB int, users []panel.UserInfo) *
 func (f *fakePanel) setDeleted(deleted bool) {
 	f.mu.Lock()
 	f.deleted = deleted
+	f.mu.Unlock()
+}
+
+func (f *fakePanel) setConfigError(status int, body string) {
+	f.mu.Lock()
+	f.configStatus, f.configError = status, body
 	f.mu.Unlock()
 }
 

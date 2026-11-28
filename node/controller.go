@@ -54,9 +54,9 @@ type Controller struct {
 	// the node stayed out of the core until the panel's config changed again.
 	needsReload bool
 	closed      bool
-	// removed: the panel answered that it has no such node. The node is out
-	// of the core and its reports stop until the panel has it again.
-	removed atomic.Bool
+	// removed pauses a node deleted or handed off by the panel.
+	removed   atomic.Bool
+	unmanaged atomic.Bool
 	// forgetTraffic: the report task has yet to drop what the deleted node
 	// left unsent. It outlives removed, which the panel may clear before the
 	// report task next runs.

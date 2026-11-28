@@ -18,7 +18,17 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		c.dropReportsOfDeletedNode()
 	}
 	if c.removed.Load() {
-		// The panel refuses every report for a node it does not have.
+		if c.unmanaged.Load() {
+			// A handed-off ID can still settle traffic the listener already served.
+			c.queueRetiredTraffic()
+			if len(c.reportAccum) > 0 {
+				c.queueTrafficReport(c.applyReportMinTraffic(nil, 0))
+			}
+			c.flushTrafficReports()
+			if err := c.reportOnlineSnapshot(nil); err != nil {
+				log.WithError(err).Warn("Clear online users of retired node failed; will resend")
+			}
+		}
 		return nil
 	}
 	// One consistent view of the node: the node-info goroutine may be replacing

@@ -161,6 +161,32 @@ func TestCheckLimit_RejectedSecondIP_KeepsFirst(t *testing.T) {
 	}
 }
 
+func TestCheckLimitReservesDevicesBeforePanelRefresh(t *testing.T) {
+	l, tag := newTestLimiter(2, 1)
+	start := make(chan struct{})
+	results := make(chan bool, 2)
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+		go func() {
+			<-start
+			_, rejected := l.CheckLimit(tag, ip, true, true)
+			results <- rejected
+		}()
+	}
+	close(start)
+	if first, second := <-results, <-results; first == second {
+		t.Fatalf("need exactly one remaining slot, rejection results: %v, %v", first, second)
+	}
+	devices, _ := l.GetOnlineDevice()
+	ip := (*devices)[0].IP
+	l.SetAliveList(map[int]int{1: 2})
+	if _, rejected := l.CheckLimit(tag, ip, true, true); rejected {
+		t.Fatal("a returning device lost its slot after reporting")
+	}
+	if _, rejected := l.CheckLimit(tag, "192.0.2.3", true, true); !rejected {
+		t.Fatal("new device admitted when the panel has counted both slots")
+	}
+}
+
 // BenchmarkCheckLimit_ReturningUser exercises the hot path where the user's
 // online-IP map already exists (the common case) — this is what the allocation
 // optimization targets.

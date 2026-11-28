@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"reflect"
 	"sort"
 	"strconv"
@@ -408,11 +409,15 @@ func (c *Client) GetNodeInfoContext(ctx context.Context) (node *NodeInfo, err er
 		R().
 		SetContext(ctx).
 		SetHeader("If-None-Match", c.nodeEtag).
+		SetHeader("Accept", "application/json").
 		ForceContentType("application/json").
 		Get(path)
 
 	if r != nil && r.StatusCode() == 304 {
 		return nil, nil
+	}
+	if err == nil && r != nil && nodeNotManaged(r.StatusCode(), r.Body()) {
+		return nil, fmt.Errorf("request %s failed: HTTP %d: %w", c.assembleURL(path), r.StatusCode(), ErrNodeNotManaged)
 	}
 	if err = c.checkResponse(r, path, err); err != nil {
 		return nil, err
@@ -660,6 +665,27 @@ func (c *Client) GetNodeInfoContext(ctx context.Context) (node *NodeInfo, err er
 	cm.BaseConfig = nil
 
 	return node, nil
+}
+
+// Match the UniProxy lifecycle response, including older IRBoard versions.
+func nodeNotManaged(status int, body []byte) bool {
+	var code, legacyMessage string
+	switch status {
+	case http.StatusConflict:
+		code = "node_has_parent"
+		legacyMessage = "برای نود دارای والد، V2bX را به شناسهٔ نود اصلی متصل کنید."
+	case http.StatusNotImplemented:
+		code = "node_unmanaged"
+		legacyMessage = "این نود در حالت سرویس خارجی است یا هنوز ورودی سرور چندکاربره ندارد."
+	default:
+		return false
+	}
+	var response struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	return json.Unmarshal(body, &response) == nil &&
+		(response.Code == code || (response.Code == "" && response.Message == legacyMessage))
 }
 
 // hysteriaVersionType is the node type to decode a hysteria reply as.
