@@ -120,6 +120,12 @@ func TestDynamicSpeedLimit_AppliesThenLifts(t *testing.T) {
 	if !rateIs(b, mbpsToBytes(1)) {
 		t.Fatalf("dynamic limit ignored: bucket still at %v B/s, want %d", b.Rate(), mbpsToBytes(1))
 	}
+	if err := l.UpdateDynamicSpeedLimit(tag, "u1", 1, time.Now().Add(11*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if renewed := l.speedBucket(tu); renewed != b {
+		t.Fatal("renewing the same dynamic rate recreated its bucket")
+	}
 
 	// Window closes → back to the user's own 100 Mbit.
 	if err := l.UpdateDynamicSpeedLimit(tag, "u1", 1, time.Now().Add(-time.Second)); err != nil {

@@ -151,6 +151,9 @@ func (c *Controller) syncUIDIndex() {
 
 // Start implement the Start() function of the service interface
 func (c *Controller) Start() (err error) {
+	if err := c.LimitConfig.Validate(); err != nil {
+		return err
+	}
 	// First fetch Node Info
 	node, err := c.apiClient.GetNodeInfo()
 	if err != nil {

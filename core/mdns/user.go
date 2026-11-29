@@ -34,13 +34,8 @@ func speedLimitBytes(mbps int) int64 {
 	return int64(mbps) * 1000000 / 8
 }
 
-// UpdateUserLimits re-applies speed limits to users already on the node.
-//
-// Every other core reaches its limits through limiter.CheckLimit on each
-// connection, so a change there is picked up on the next one. This core never
-// calls the limiter - the tunnel paces itself - so without this an edit in the
-// panel would only apply to users who joined afterwards, and a subscriber whose
-// plan changed would keep their old speed indefinitely.
+// UpdateUserLimits updates the tunnel's own limits for users registered
+// outside the node controller. Managed nodes use the controller's live limiter.
 func (m *Mdns) UpdateUserLimits(tag string, users []panel.UserInfo) {
 	m.mu.RLock()
 	n := m.nodes[tag]

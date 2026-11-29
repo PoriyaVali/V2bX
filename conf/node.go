@@ -113,7 +113,7 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 			return
 		}
 	}
-	return
+	return n.Options.LimitConfig.Validate()
 }
 
 type Options struct {

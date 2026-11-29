@@ -20,6 +20,12 @@ func (m *Mdns) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	if config != nil {
 		listenIP = config.ListenIP
 	}
+	var rateLimiterFor func(string) mdnssrv.UserRateLimiter
+	if limits, err := limiter.GetLimiter(tag); err == nil {
+		rateLimiterFor = func(uuid string) mdnssrv.UserRateLimiter {
+			return limits.RateLimiter(format.UserTag(tag, uuid))
+		}
+	}
 	srv, err := mdnssrv.New(mdnssrv.Options{
 		Domains:          info.Mdns.Domain,
 		UDPHost:          listenIP,
@@ -28,6 +34,7 @@ func (m *Mdns) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 		EncryptionKey:    info.Mdns.EncryptionKey,
 		NodeSecret:       info.Mdns.NodeSecret,
 		LogLevel:         serverLogLevel(),
+		UserRateLimiter:  rateLimiterFor,
 	})
 	if err != nil {
 		return fmt.Errorf("mdns: build server for %s: %w", tag, err)

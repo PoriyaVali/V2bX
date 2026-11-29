@@ -226,11 +226,11 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 	}
 	info := v.(*UserLimitInfo)
 	info.dynamicMu.Lock()
-	info.DynamicSpeedLimit.Store(int64(limit))
+	previous := info.DynamicSpeedLimit.Swap(int64(limit))
 	info.ExpireTime.Store(expire.Unix())
-	// Drop the cached bucket: it is keyed by user only, so a stale one would keep
-	// serving the old rate and the throttle would silently never take effect.
-	l.SpeedLimiter.Delete(key)
+	if previous != int64(limit) {
+		l.SpeedLimiter.Delete(key)
+	}
 	info.dynamicMu.Unlock()
 	return nil
 }

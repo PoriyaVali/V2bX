@@ -335,7 +335,7 @@ flowchart TD
 | sing-box | v1.13.21 (fork: `v1.13.21-v2bx.2`) |
 | Mihomo | v1.19.32 (fork: `3de39671cc05`) |
 | Hysteria2 | v2.11.0 |
-| MasterDnsVPN | fork: `bab1da99745b` |
+| MasterDnsVPN | fork: `d581f1f1d7ed` |
 | TrustTunnel endpoint | آخرین انتشار [fork](https://github.com/PoriyaVali/TrustTunnel) |
 
 ## 🌐 DNS هوشمند

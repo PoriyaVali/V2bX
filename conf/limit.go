@@ -1,5 +1,7 @@
 package conf
 
+import "errors"
+
 type LimitConfig struct {
 	EnableRealtime bool `json:"EnableRealtime"`
 	SpeedLimit     int  `json:"SpeedLimit"`
@@ -43,6 +45,19 @@ type DynamicSpeedLimitConfig struct {
 	Traffic    int64 `json:"Traffic"`
 	SpeedLimit int   `json:"SpeedLimit"`
 	ExpireTime int   `json:"ExpireTime"`
+}
+
+func (l LimitConfig) Validate() error {
+	if !l.EnableDynamicSpeedLimit {
+		return nil
+	}
+	if l.DynamicSpeedLimitConfig == nil {
+		return errors.New("LimitConfig.EnableDynamicSpeedLimit requires DynamicSpeedLimitConfig")
+	}
+	if l.DynamicSpeedLimitConfig.Periodic <= 0 {
+		return errors.New("LimitConfig.DynamicSpeedLimitConfig.Periodic must be greater than zero")
+	}
+	return nil
 }
 
 // DefaultConnLimit is generous on purpose: a browser holds at most 256 sockets
