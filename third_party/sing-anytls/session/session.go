@@ -136,12 +136,17 @@ func (s *Session) Close() error {
 
 // OpenStream is used to create a new stream for CLIENT
 func (s *Session) OpenStream() (*Stream, error) {
+	return s.openStream(nil)
+}
+
+func (s *Session) openStream(onClose func()) (*Stream, error) {
 	if s.IsClosed() {
 		return nil, io.ErrClosedPipe
 	}
 
 	sid := s.streamId.Add(1)
 	stream := newStream(sid, s)
+	stream.dieHook = onClose
 
 	if sid >= 2 && s.peerVersion >= 2 {
 		s.synDoneLock.Lock()

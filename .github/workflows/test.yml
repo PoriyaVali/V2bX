@@ -116,6 +116,7 @@ jobs:
         env:
           GOEXPERIMENT: jsonv2
         run: |
+          go test -race -count=3 -timeout 2m github.com/anytls/sing-anytls/session -run '^TestSessionCloseWithConcurrentStreamIO$'
           go test -race -count=3 -timeout 2m \
             -tags "soak sing with_quic with_grpc with_utls with_wireguard with_acme with_gvisor" \
             ./core/sing/... -run '^Test(AnytlsReusedSessionAcknowledgesSilentDestination|AnyTLSUsersReloadDuringAuthentication|TUICInvalidUUIDDoesNotPoisonLaterUserUpdates|AnyTLSNodeRetirementClosesStreamAndRebuildsSameTag)$'

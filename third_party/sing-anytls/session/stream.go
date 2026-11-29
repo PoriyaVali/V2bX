@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anytls/sing-anytls/pipe"
@@ -22,7 +23,7 @@ type Stream struct {
 
 	dieOnce sync.Once
 	dieHook func()
-	dieErr  error
+	dieErr  atomic.Pointer[error]
 
 	reportOnce sync.Once
 }
@@ -40,8 +41,10 @@ func newStream(id uint32, sess *Session) *Stream {
 // Read implements net.Conn
 func (s *Stream) Read(b []byte) (n int, err error) {
 	n, err = s.pipeR.Read(b)
-	if n == 0 && s.dieErr != nil {
-		err = s.dieErr
+	if n == 0 {
+		if closeErr := s.dieErr.Load(); closeErr != nil {
+			err = *closeErr
+		}
 	}
 	return
 }
@@ -53,8 +56,8 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 		return 0, os.ErrDeadlineExceeded
 	default:
 	}
-	if s.dieErr != nil {
-		return 0, s.dieErr
+	if closeErr := s.dieErr.Load(); closeErr != nil {
+		return 0, *closeErr
 	}
 	n, err = s.sess.writeDataFrame(s.id, b)
 	return
@@ -65,38 +68,29 @@ func (s *Stream) Close() error {
 	return s.closeWithError(io.ErrClosedPipe)
 }
 
-// closeLocally only closes Stream and don't notify remote peer
+// closeLocally closes the stream without notifying the peer.
 func (s *Stream) closeLocally() {
-	var once bool
-	s.dieOnce.Do(func() {
-		s.dieErr = net.ErrClosed
-		s.pipeR.Close()
-		once = true
-	})
-	if once {
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
-		}
-	}
+	s.tryClose(net.ErrClosed)
 }
 
 func (s *Stream) closeWithError(err error) error {
-	var once bool
-	s.dieOnce.Do(func() {
-		s.dieErr = err
-		s.pipeR.Close()
-		once = true
-	})
-	if once {
-		if s.dieHook != nil {
-			s.dieHook()
-			s.dieHook = nil
-		}
+	if s.tryClose(err) {
 		return s.sess.streamClosed(s.id)
-	} else {
-		return s.dieErr
 	}
+	return *s.dieErr.Load()
+}
+
+func (s *Stream) tryClose(err error) (first bool) {
+	s.dieOnce.Do(func() {
+		s.dieErr.Store(&err)
+		s.pipeR.Close()
+		first = true
+	})
+	if first && s.dieHook != nil {
+		s.dieHook()
+		s.dieHook = nil
+	}
+	return first
 }
 
 func (s *Stream) SetReadDeadline(t time.Time) error {

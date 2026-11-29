@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/PoriyaVali/V2bX/common/smartdns"
+	"github.com/PoriyaVali/V2bX/internal/testnet"
 	"github.com/miekg/dns"
 )
 
@@ -21,14 +22,7 @@ func TestEveryCoreResolvesThroughTheForwarder(t *testing.T) {
 	// A name per core: the forwarder keeps an answer it has.
 	const zone = ".smartdns.test."
 	var asked atomic.Int64
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp4", pc.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln, pc := testnet.ListenLoopbackDNS(t)
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		resp := new(dns.Msg)
 		resp.SetReply(req)

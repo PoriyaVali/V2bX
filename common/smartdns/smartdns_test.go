@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PoriyaVali/V2bX/internal/testnet"
 	"github.com/miekg/dns"
 )
 
@@ -33,15 +34,8 @@ func startResolver(t *testing.T, answer ...func(req *dns.Msg, overUDP bool) *dns
 		r.answer = answer[0]
 	}
 	r.drop(func(int64) bool { return false })
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln, pc := testnet.ListenLoopbackDNS(t)
 	r.addr = pc.LocalAddr().String()
-	ln, err := net.Listen("tcp4", r.addr)
-	if err != nil {
-		t.Fatal(err)
-	}
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		overUDP := w.RemoteAddr().Network() == "udp"
 		if overUDP {
