@@ -179,6 +179,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 			c.apiClient.ResetUserCache()
 			return nil
 		}
+		c.markRemovedTrafficUsers(deleted)
 	}
 	if len(added) > 0 {
 		// have added users
@@ -337,6 +338,7 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, use
 		}
 		c.nodeUp = false
 	}
+	c.markRemovedTrafficUsers(deleted)
 	logFilteringAdvice(tag, newN, c.Options)
 	// add new node
 	if err := c.server.AddNode(tag, newN, c.Options); err != nil {
@@ -391,6 +393,7 @@ func (c *Controller) keepServingCurrentMembers(tag string, deleted, added []pane
 			c.nodeUp = false
 			return
 		}
+		c.markRemovedTrafficUsers(deleted)
 	}
 	if len(added) > 0 {
 		if _, err := c.server.AddUsers(&vCore.AddUsersParams{Tag: tag, NodeInfo: c.info, Users: added}); err != nil {

@@ -36,6 +36,7 @@ type Controller struct {
 	reportedOnline            map[int]struct{} // UIDs whose addresses may still be held by the panel; report task owns it
 	retiredTrafficMu          sync.Mutex
 	retiredTraffic            map[int][2]int64 // final samples from reload; report task drains them
+	removedTrafficUIDs        map[int]struct{} // users whose final report bypasses the traffic minimum
 	nodeInfoMonitorPeriodic   *task.Task
 	userReportPeriodic        *task.Task
 	renewCertPeriodic         *task.Task
@@ -298,7 +299,7 @@ func (c *Controller) Close() error {
 	if c.apiClient != nil {
 		c.queueRetiredTraffic()
 		if len(c.reportAccum) > 0 {
-			c.queueTrafficReport(c.applyReportMinTraffic(nil, 0))
+			c.queueTrafficReport(c.applyReportMinTraffic(nil, 0, nil))
 		}
 		if len(c.pendingReports) > 0 {
 			c.flushTrafficReports()

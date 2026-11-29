@@ -186,6 +186,10 @@ func (m *Mdns) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 		return nil, nil
 	}
 
+	return m.userTrafficLocked(tag, n, reset), nil
+}
+
+func (m *Mdns) userTrafficLocked(tag string, n *node, reset bool) []panel.UserTraffic {
 	users := m.users[tag]
 	totals := make(map[int][2]int64)
 	for _, s := range n.server.Traffic(reset) {
@@ -219,11 +223,11 @@ func (m *Mdns) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 		delete(m.revoked, tag)
 	}
 	if len(totals) == 0 {
-		return nil, nil
+		return nil
 	}
 	out := make([]panel.UserTraffic, 0, len(totals))
 	for uid, v := range totals {
 		out = append(out, panel.UserTraffic{UID: uid, Upload: v[0], Download: v[1]})
 	}
-	return out, nil
+	return out
 }

@@ -33,6 +33,44 @@ func TestReportDisablingThresholdFlushesSavedBytes(t *testing.T) {
 	}
 }
 
+func TestReportUserRemovalFlushesOnlyTheirSubThresholdTraffic(t *testing.T) {
+	removed := panel.UserInfo{Id: 1, Uuid: "leaving"}
+	active := panel.UserInfo{Id: 2, Uuid: "staying"}
+	f := newFakePanel(t, 0, []panel.UserInfo{removed, active})
+	core := &stubCore{}
+	c := newSyncedController(t, f, core)
+	info := *c.info
+	info.NodeReportMinTraffic = 100
+	c.setInfo(&info)
+	core.setTraffic([]panel.UserTraffic{
+		{UID: 1, Upload: 123, Download: 456},
+		{UID: 2, Upload: 789},
+	})
+	_ = c.reportUserTrafficTask()
+	if len(f.pushLog()) != 0 {
+		t.Fatal("sub-threshold traffic was sent early")
+	}
+	f.setUsers([]panel.UserInfo{active})
+	if err := c.nodeInfoMonitor(); err != nil {
+		t.Fatal(err)
+	}
+	core.setTraffic([]panel.UserTraffic{{UID: 1, Upload: 7, Download: 4}})
+	_ = c.reportUserTrafficTask()
+	pushes := f.pushLog()
+	if len(pushes) != 1 || len(pushes[0].body) != 1 ||
+		pushes[0].body[1][0] != 130 || pushes[0].body[1][1] != 460 {
+		t.Fatalf("final report = %+v, want only UID 1 with 130/460", pushes)
+	}
+	if got := c.reportAccum[2]; got != [2]int64{789, 0} {
+		t.Fatalf("active user's carried bytes = %v", got)
+	}
+	core.setTraffic(nil)
+	_ = c.reportUserTrafficTask()
+	if len(f.pushLog()) != 1 {
+		t.Fatal("final bytes were sent again")
+	}
+}
+
 func TestCloseFlushesSubThresholdTraffic(t *testing.T) {
 	f := newFakePanel(t, 0, []panel.UserInfo{{Id: 1, Uuid: "u"}})
 	core := &stubCore{}

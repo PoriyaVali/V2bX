@@ -127,7 +127,6 @@ func serverHandle(_ *cobra.Command, _ []string) error {
 	if err = nodes.Start(c.NodeConfig, vc); err != nil {
 		return fmt.Errorf("run nodes: %w", err)
 	}
-	log.Info("Nodes started")
 	if err := metrics.Start(c.MetricsConfig.Listen); err != nil {
 		return fmt.Errorf("start metrics: %w", err)
 	}

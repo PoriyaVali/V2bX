@@ -22,7 +22,7 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 			// A handed-off ID can still settle traffic the listener already served.
 			c.queueRetiredTraffic()
 			if len(c.reportAccum) > 0 {
-				c.queueTrafficReport(c.applyReportMinTraffic(nil, 0))
+				c.queueTrafficReport(c.applyReportMinTraffic(nil, 0, nil))
 			}
 			c.flushTrafficReports()
 			if err := c.reportOnlineSnapshot(nil); err != nil {
@@ -35,7 +35,14 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	// these while this runs.
 	tag, info, lim := c.state()
 	c.queueRetiredTraffic()
+	// A removal recorded after this sample is handled on the next report.
+	c.retiredTrafficMu.Lock()
 	userTraffic, trafficErr := c.server.GetUserTrafficSlice(tag, true)
+	removedUsers := c.removedTrafficUIDs
+	if trafficErr == nil {
+		c.removedTrafficUIDs = nil
+	}
+	c.retiredTrafficMu.Unlock()
 	if trafficErr != nil {
 		log.WithFields(log.Fields{"tag": tag, "err": trafficErr}).Warn("Read user traffic failed")
 		// The batches earlier cycles could not send do not need the core. Send
@@ -68,9 +75,9 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	if info != nil {
 		reportMin = info.NodeReportMinTraffic
 	}
-	if reportMin > 0 || len(c.reportAccum) > 0 {
+	if reportMin > 0 || len(c.reportAccum) > 0 || len(removedUsers) > 0 {
 		// A zero threshold flushes what earlier cycles accumulated below it.
-		toReport = c.applyReportMinTraffic(userTraffic, reportMin)
+		toReport = c.applyReportMinTraffic(userTraffic, reportMin, removedUsers)
 	}
 	if len(toReport) > 0 {
 		c.queueTrafficReport(toReport)
@@ -258,6 +265,7 @@ func (c *Controller) reportIdle(tag string) {
 func (c *Controller) dropReportsOfDeletedNode() {
 	c.retiredTrafficMu.Lock()
 	c.retiredTraffic = nil
+	c.removedTrafficUIDs = nil
 	c.retiredTrafficMu.Unlock()
 	if len(c.pendingReports) > 0 || len(c.reportAccum) > 0 {
 		tag, _, _ := c.state()
@@ -282,7 +290,21 @@ func (c *Controller) queueRetiredTraffic() {
 		traffic = append(traffic, panel.UserTraffic{UID: uid, Upload: value[0], Download: value[1]})
 	}
 	// A removed UID may never send another byte; flush its saved threshold too.
-	c.queueTrafficReport(c.applyReportMinTraffic(traffic, 0))
+	c.queueTrafficReport(c.applyReportMinTraffic(traffic, 0, nil))
+}
+
+func (c *Controller) markRemovedTrafficUsers(users []panel.UserInfo) {
+	if len(users) == 0 {
+		return
+	}
+	c.retiredTrafficMu.Lock()
+	defer c.retiredTrafficMu.Unlock()
+	if c.removedTrafficUIDs == nil {
+		c.removedTrafficUIDs = make(map[int]struct{}, len(users))
+	}
+	for _, u := range users {
+		c.removedTrafficUIDs[u.Id] = struct{}{}
+	}
 }
 
 // compareUserList reports pure *membership* changes: who joined this node's
@@ -316,10 +338,9 @@ func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo
 }
 
 // applyReportMinTraffic accumulates each user's per-cycle traffic and only
-// returns (reports) users whose accumulated total reached NodeReportMinTraffic
-// (kilobytes → ×1000 bytes). Sub-threshold users stay in the accumulator so no
-// traffic is lost — it is reported once the total crosses the threshold.
-func (c *Controller) applyReportMinTraffic(in []panel.UserTraffic, minKB int64) []panel.UserTraffic {
+// returns users whose total reached NodeReportMinTraffic (kilobytes → ×1000
+// bytes). Removed users' final bytes are due even below that minimum.
+func (c *Controller) applyReportMinTraffic(in []panel.UserTraffic, minKB int64, removed map[int]struct{}) []panel.UserTraffic {
 	threshold := minKB * 1000
 	if c.reportAccum == nil {
 		c.reportAccum = make(map[int][2]int64)
@@ -332,7 +353,8 @@ func (c *Controller) applyReportMinTraffic(in []panel.UserTraffic, minKB int64) 
 	}
 	out := make([]panel.UserTraffic, 0, len(c.reportAccum))
 	for uid, a := range c.reportAccum {
-		if a[0]+a[1] >= threshold {
+		_, final := removed[uid]
+		if final || a[0]+a[1] >= threshold {
 			out = append(out, panel.UserTraffic{UID: uid, Upload: a[0], Download: a[1]})
 			delete(c.reportAccum, uid)
 		}

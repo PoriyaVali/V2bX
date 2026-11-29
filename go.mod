@@ -468,7 +468,7 @@ replace github.com/xtls/xray-core => github.com/PoriyaVali/Xray-core v1.260909.1
 // clients send the share by default. Guarded by core/xray/reality_compat_test.go.
 replace github.com/xtls/reality => github.com/xtls/reality v0.0.0-20260908045812-e1986a4d31ca
 
-replace masterdnsvpn-go => github.com/PoriyaVali/MasterDnsVPN v0.0.0-20261129040316-9af07c56a5ef
+replace masterdnsvpn-go => github.com/PoriyaVali/MasterDnsVPN v0.0.0-20261129045922-bab1da99745b
 
 // Keep the pinned protocol versions with atomic user-table publication fixes.
 replace github.com/anytls/sing-anytls => ./third_party/sing-anytls

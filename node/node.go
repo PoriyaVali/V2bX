@@ -92,6 +92,8 @@ func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) error {
 	if len(failures) > 0 {
 		log.Warnf("%d of %d nodes started, %d retrying: %s",
 			started, len(nodes), retrying, strings.Join(failures, "; "))
+	} else {
+		log.Info("Nodes started")
 	}
 	return nil
 }

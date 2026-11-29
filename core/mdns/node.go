@@ -62,8 +62,10 @@ func (m *Mdns) DelNode(tag string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if n, ok := m.nodes[tag]; ok {
-		// Take what the tunnel counted before closing it, or a reload would
-		// lose everything since the last report.
+		if err := n.server.Close(); err != nil {
+			return err
+		}
+		// Carry the counters after the tunnel has finished accounting.
 		for _, s := range n.server.Traffic(true) {
 			if s.Upload == 0 && s.Download == 0 {
 				continue
@@ -78,10 +80,26 @@ func (m *Mdns) DelNode(tag string) error {
 			v[1] += s.Download
 			c[s.UUID] = v
 		}
-		_ = n.server.Close()
 		delete(m.nodes, tag)
 	}
 	return nil
+}
+
+func (m *Mdns) RetireNode(tag string) ([]panel.UserTraffic, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.nodes[tag]
+	if n == nil {
+		return nil, nil
+	}
+	if err := n.server.Close(); err != nil {
+		return nil, err
+	}
+	traffic := m.userTrafficLocked(tag, n, true)
+	delete(m.nodes, tag)
+	delete(m.users, tag)
+	delete(m.carried, tag)
+	return traffic, nil
 }
 
 // serverLogLevel follows V2bX's own log level. The tunnel's was fixed at
