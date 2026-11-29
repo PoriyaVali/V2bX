@@ -154,60 +154,56 @@ func (m *Mdns) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) e
 	defer m.mu.Unlock()
 	n := m.nodes[tag]
 	for _, u := range users {
+		uid, known := m.users[tag][u.Uuid]
+		last := m.carried[tag][u.Uuid]
+		if n != nil {
+			sample := n.server.DelUserAndTakeTraffic(u.Uuid)
+			last[0] += sample.Upload
+			last[1] += sample.Download
+		}
+		if known && last != [2]int64{} {
+			pending := m.revoked[tag]
+			if pending == nil {
+				pending = make(map[int][2]int64)
+				m.revoked[tag] = pending
+			}
+			prior := pending[uid]
+			pending[uid] = [2]int64{prior[0] + last[0], prior[1] + last[1]}
+		}
 		delete(m.users[tag], u.Uuid)
 		delete(m.carried[tag], u.Uuid)
-		if n != nil {
-			n.server.DelUser(u.Uuid)
-		}
 	}
 	return nil
 }
 
 func (m *Mdns) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
-	m.mu.RLock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	n := m.nodes[tag]
-	m.mu.RUnlock()
 	if n == nil {
 		// Mid-reload: what the old tunnel counted is carried, and goes out
 		// once the node is back.
 		return nil, nil
 	}
 
-	totals := make(map[string][2]int64)
+	users := m.users[tag]
+	totals := make(map[int][2]int64)
 	for _, s := range n.server.Traffic(reset) {
-		v := totals[s.UUID]
-		v[0] += s.Upload
-		v[1] += s.Download
-		totals[s.UUID] = v
+		if uid, ok := users[s.UUID]; ok {
+			v := totals[uid]
+			totals[uid] = [2]int64{v[0] + s.Upload, v[1] + s.Download}
+		}
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	carried := m.carried[tag]
 	for uuid, v := range carried {
-		t := totals[uuid]
-		t[0] += v[0]
-		t[1] += v[1]
-		totals[uuid] = t
-	}
-	if len(totals) == 0 {
-		return nil, nil
-	}
-	users := m.users[tag]
-	out := make([]panel.UserTraffic, 0, len(totals))
-	for uuid, v := range totals {
 		uid, ok := users[uuid]
 		if !ok {
-			// Removed since the sample (DelUsers also drops what was carried
-			// for them), or re-added a moment from now after a reload - in
-			// which case what was carried waits for the next report.
+			// The node may still be restoring its users after a reload.
 			continue
 		}
-		out = append(out, panel.UserTraffic{
-			UID:      uid,
-			Upload:   v[0],
-			Download: v[1],
-		})
+		t := totals[uid]
+		totals[uid] = [2]int64{t[0] + v[0], t[1] + v[1]}
 		if reset {
 			delete(carried, uuid)
 		}
@@ -215,8 +211,19 @@ func (m *Mdns) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 	if len(carried) == 0 {
 		delete(m.carried, tag)
 	}
-	if len(out) == 0 {
+	for uid, v := range m.revoked[tag] {
+		t := totals[uid]
+		totals[uid] = [2]int64{t[0] + v[0], t[1] + v[1]}
+	}
+	if reset {
+		delete(m.revoked, tag)
+	}
+	if len(totals) == 0 {
 		return nil, nil
+	}
+	out := make([]panel.UserTraffic, 0, len(totals))
+	for uid, v := range totals {
+		out = append(out, panel.UserTraffic{UID: uid, Upload: v[0], Download: v[1]})
 	}
 	return out, nil
 }

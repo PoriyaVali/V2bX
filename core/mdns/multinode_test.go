@@ -95,3 +95,26 @@ func TestMdns_ReloadCarriesTrafficToTheNextReport(t *testing.T) {
 		t.Fatalf("carried traffic reported twice: %+v", got)
 	}
 }
+
+func TestMdns_RemovalPreservesCarriedTrafficForTheOriginalUID(t *testing.T) {
+	u := panel.UserInfo{Id: 7, Uuid: "u7"}
+	m := mdnsWithNodes(t, []panel.UserInfo{u}, "A")
+	m.carried["A"] = map[string][2]int64{u.Uuid: {50, 75}}
+	if err := m.DelUsers([]panel.UserInfo{u}, "A", nil); err != nil {
+		t.Fatal(err)
+	}
+	// The same UUID may be registered back under another UID before a report.
+	u.Id = 8
+	if _, err := m.AddUsers(&vCore.AddUsersParams{Tag: "A", Users: []panel.UserInfo{u}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, reset := range []bool{false, true} {
+		got, err := m.GetUserTrafficSlice("A", reset)
+		if err != nil || len(got) != 1 || got[0].UID != 7 || got[0].Upload != 50 || got[0].Download != 75 {
+			t.Fatalf("report with reset=%v: %+v, %v", reset, got, err)
+		}
+	}
+	if got, err := m.GetUserTrafficSlice("A", true); err != nil || len(got) != 0 {
+		t.Fatalf("revoked traffic reappeared: %+v, %v", got, err)
+	}
+}

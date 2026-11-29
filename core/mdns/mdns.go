@@ -30,6 +30,8 @@ type Mdns struct {
 	// was removed - a node reload closes the tunnel, and its counters with it.
 	// The next report for the tag sends it.
 	carried map[string]map[string][2]int64 // tag -> uuid -> [up, down]
+	// revoked holds final samples keyed by their UID at the time of removal.
+	revoked map[string]map[int][2]int64 // tag -> uid -> [up, down]
 }
 
 func init() {
@@ -41,6 +43,7 @@ func New(_ *conf.CoreConfig) (vCore.Core, error) {
 		nodes:   make(map[string]*node),
 		users:   make(map[string]map[string]int),
 		carried: make(map[string]map[string][2]int64),
+		revoked: make(map[string]map[int][2]int64),
 	}, nil
 }
 
@@ -59,5 +62,6 @@ func (m *Mdns) Close() error {
 	m.nodes = make(map[string]*node)
 	m.users = make(map[string]map[string]int)
 	m.carried = make(map[string]map[string][2]int64)
+	m.revoked = make(map[string]map[int][2]int64)
 	return nil
 }
