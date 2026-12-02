@@ -1,0 +1,132 @@
+# V2bX's attack shield
+
+Nodes are attacked: connection floods meant to exhaust the server until an
+admin has to restart it, port scans, malformed packets, and services left
+listening that should not face the internet. The shield defends every node on
+every core automatically. It needs no settings and changes nothing users see.
+
+It runs wherever the machine has nftables (`apt install nftables`, installed by
+`install.sh`) and V2bX may change the firewall (root or `CAP_NET_ADMIN`, which
+the systemd unit grants). Elsewhere V2bX logs why and runs as before.
+
+## What it does
+
+All rules live in one nftables table, `inet v2bx_shield`, and touch only
+incoming traffic. Established connections, loopback, private networks and the
+ICMP that keeps paths working are never dropped.
+
+**Before connection tracking** (so a flood never fills the kernel's tables):
+
+- Banned addresses are dropped.
+- TCP packets no real stack sends (SYN+FIN, SYN+RST, no flags) are dropped.
+
+**New connections to a node port**, from an address no user has signed in from:
+
+- More than 20 a second (burst 100) from one address: the address is banned.
+- More than 400 open connections from one address: further ones are refused.
+- A first ban lasts 10 minutes; each repeat within a day lasts four times the
+  previous one, up to 24 hours.
+
+**The port firewall** closes every incoming port nothing needs. It keeps open:
+
+- every node's port, TCP and UDP, on every core (Xray, sing-box, Mihomo,
+  Hysteria2, mdns, TrustTunnel);
+- SSH: port 22, the ports in `/etc/ssh/sshd_config(.d)`, and wherever sshd,
+  dropbear or systemd socket activation listens;
+- web servers (nginx, Caddy, Apache, HAProxy, Traefik, ...) and other proxy and
+  VPN programs (Xray, sing-box, Hysteria, 3x-ui, OpenVPN, WireGuard, ...)
+  running beside V2bX;
+- port 80 while a node's certificate is issued over HTTP;
+- `Shield.OpenPorts`.
+
+Anything else listening (a database, an open DNS resolver, a test server) is
+closed and logged with its program name:
+`Shield: closed to the internet: ... closed="3306/tcp (mysqld)"`. Listeners are
+looked at again every 30 seconds.
+
+By default (`"Firewall": "auto"`) the port firewall steps aside when the
+machine already has one (ufw, firewalld, an input chain that drops by default),
+which then keeps deciding.
+
+## It never cuts off a subscriber
+
+The limits apply to strangers only. Trust is learned, not configured:
+
+- **Users.** Every connection a core authenticates marks its address trusted
+  for 30 minutes after the last sign-in, and any ban on it is lifted.
+- **Shared addresses.** An address three different users sign in from (a mobile
+  carrier's NAT, an office, a relay) is trusted for a day.
+- **CDNs and relays.** Behind Cloudflare or a relay the core sees each user's
+  forwarded address, never the edge's. Instead the kernel marks an address busy
+  once one of its connections has carried real traffic (2,000 packets from the
+  client, megabytes), and busy addresses are never limited.
+- **Warm-up.** For the first 3 minutes after a start nothing is banned (an
+  address over the limit only loses the excess), so users behind a relay can
+  sign in and make it trusted first.
+- What the shield learned survives a restart (`/etc/V2bX/shield-state.json`).
+
+## It tightens itself during an attack
+
+The shield samples its counters and the machine every 10 seconds.
+
+- **Defend** starts when 20 or more addresses are banned in a minute, new
+  connections jump to eight times their usual rate, or banned addresses keep
+  flooding. Limits become three times stricter and bans six times longer. It
+  ends after five quiet minutes.
+- **Lockdown** starts when the machine is running out of something an attack
+  can exhaust: file descriptors or the connection tracking table at 85 %,
+  memory nearly gone, or the CPU saturated during an attack. Node ports then
+  take new connections only from addresses users signed in from in the past
+  week (and CDN edges). Everyone connected keeps going. It lifts after two calm
+  minutes. This is what keeps a flood from leaving the server unreachable until
+  someone restarts it.
+- At start it raises kernel settings a flood leans on when they are lower (SYN
+  cookies, SYN backlog, accept queue, connection tracking table sized to the
+  RAM). It never lowers a setting.
+
+## What it cannot do
+
+No software on the server stops a flood bigger than the server's link: the
+packets fill the line before they reach the machine. Against that, only the
+provider's or a CDN's DDoS protection helps. The shield makes sure that
+whatever does reach the server cannot take it down.
+
+## Settings
+
+Every field is optional:
+
+```json
+{
+  "Shield": {
+    "Enable": true,
+    "Firewall": "auto",
+    "OpenPorts": ["8080/tcp", "5000-5100/udp"],
+    "AllowList": ["203.0.113.10", "198.51.100.0/24"],
+    "NewConnPerSecond": 20,
+    "NewConnBurst": 100,
+    "MaxConnPerIP": 400,
+    "BanMinutes": 10,
+    "MaxBanHours": 24,
+    "TrustMinutes": 30,
+    "Hardening": true
+  }
+}
+```
+
+- `Firewall`: `auto` (default), `on` (close ports even beside another
+  firewall) or `off` (never close ports; flood protection stays).
+- `OpenPorts`: more ports to keep open, `"8080"` (TCP and UDP), `"8080/tcp"`,
+  `"5000-5100/udp"`.
+- `AllowList`: addresses and networks never limited (monitoring, your relay
+  servers).
+- `Enable: false` turns the whole shield off. Changes take effect on restart.
+
+## Commands
+
+- `V2bX shield status`: mode, open ports, bans, trusted addresses and dropped
+  packets.
+- `V2bX shield unban 203.0.113.7`: lift a ban now.
+- `v2bx` menu, item 17: the same status.
+
+If V2bX was killed rather than stopped, its rules stay until it starts again
+or until `nft delete table inet v2bx_shield`.

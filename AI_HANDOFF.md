@@ -1,6 +1,68 @@
 # AI work log and handoff
 
-## Active handoff - 2026-10-31 - Codex - V2bX v1.12.1 READY FOR ROOT COMMIT/RELEASE; not yet published
+## Active handoff - 2026-12-02 - Claude - Attack shield (common/shield); not released
+
+Owner asked for automatic defence against attacks, including attacks meant to
+exhaust the server until it must be restarted, and for automatic closing of
+ports nothing needs, compatible with every core. Implemented by Claude; no
+Codex work is changed. Base dev_new a1ac7da (v1.13.3). Not tagged or released.
+
+Files:
+- New: common/shield/{shield,rules,adaptive,bans,trust,listeners,
+  listeners_linux,platform_linux,platform_other,admin}.go,
+  common/shield/shield_test.go, common/shield/kernel_e2e_test.go,
+  conf/shield.go, conf/shield_test.go, cmd/shield.go, docs/shield.md.
+- Changed: conf/conf.go (Shield section, validated on load),
+  common/memguard/memguard.go (Resources(); gofmt of a const block),
+  cmd/server.go (Start before nodes, Stop on exit; state in
+  /etc/V2bX/shield-state.json), node/controller.go (setInfo -> SetNode with
+  port, type, cert mode; Close -> RemoveNode, keyed by controller),
+  limiter/limiter.go (CheckLimit/AdmitDevice success -> shield.Trust),
+  install.sh (nftables dependency, ensure_nftables on update, menu 17,
+  table cleanup on uninstall, note in allow_all_ports), Dockerfile
+  (nftables), example/config.json, README.md.
+
+Design: one nftables table `inet v2bx_shield`. Raw prerouting (-300) drops
+banned addresses and impossible TCP flags before conntrack. Guard prerouting
+(-150) on node ports: per-address new-connection rate (20/s burst 100) with
+escalating bans (10 min x4 per repeat, max 24 h), 400-connection cap,
+lockdown. Input (10): port firewall, NEW tcp/udp dropped unless in open sets;
+established/related, lo, private nets, ICMP and DHCP always pass. Trust is
+learned: authenticated connections (30 min), 3 users = shared (24 h), known 7
+days for lockdown; conntrack accounting marks CDN/relay edges busy after
+2000 client packets on one connection (6 h, persisted). Adaptive defend/
+lockdown modes from counters plus fd/conntrack/memory/CPU pressure. Firewall
+"auto" steps aside for ufw/firewalld/a dropping input chain; "on"/"off".
+Old kernels that refuse `ct count` in a set get the shield without the cap.
+
+Validation (actual): go vet and go test ./conf ./limiter ./node ./common/...
+PASS; common/shield -race -count=2 PASS; GOOS=windows/darwin and arm64 vet/
+build of the package PASS. Real-kernel tests in two network namespaces
+(kernel_e2e_test.go, run as root with SHIELD_E2E): node port open and other
+listener closed; warm-up drops excess without banning; flood banned and kept
+out; trusted address unlimited; busy/CDN address learned from traffic and not
+limited; lockdown admits only known addresses; re-render keeps bans; full
+Start/SetNode/Trust/Status/Unban/Stop path, table removed on Stop, state
+saved. Full release-tag build and cmd tests: see the PR.
+
+CI fix in the same PR: core/mihomo/server_test.go freePort now picks ports
+below the ephemeral range. CI failed TestMembershipChangesKeepOtherUsersConnected
+/sudoku with EADDRINUSE: Sudoku replaces its listener by close and bind, and
+the ":0" port was handed to another test's outgoing connection in between.
+Test-only; `go test -race ./core/mihomo` PASS locally. CI then reported a
+data race in TestInnerConnectionsReachOnlyConfiguredEndpoints: the test set
+innerBudget/innerRate while copies from its earlier relays still ran. Its
+relay helper now waits for the tunnel to finish; -race -count=5 PASS.
+
+Remaining risks: not yet run on a production node. A UDP service on a port in
+the ephemeral range run by an unrecognised program needs Shield.OpenPorts. A
+program listening publicly that is not in keptPrograms is closed (logged with
+its name). An address that downloads 2000+ packets on one connection (for
+example from the cover site) becomes busy and skips per-address limits for 6
+h. Shield settings change on restart only. Floods larger than the link need
+upstream DDoS protection.
+
+## Handoff - 2026-10-31 - Codex - V2bX v1.12.1 READY FOR ROOT COMMIT/RELEASE; not yet published
 
 Exact pending release changes (5files, ALL UNCOMMITTED):
 - go.mod: MDNS replacement v0.0.0-20261031181923-1a73a5ad59f4 only.

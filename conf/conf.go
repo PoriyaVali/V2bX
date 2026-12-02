@@ -17,6 +17,7 @@ type Conf struct {
 	MetricsConfig MetricsConfig `json:"Metrics"`
 	MemoryConfig  MemoryConfig  `json:"Memory"`
 	DNSConfig     DNSConfig     `json:"DNS"`
+	ShieldConfig  ShieldConfig  `json:"Shield"`
 }
 
 // DNSConfig tunes V2bX's own DNS forwarder (see common/smartdns), which every
@@ -73,5 +74,8 @@ func (p *Conf) LoadFromPath(filePath string) error {
 		return fmt.Errorf("unmarshal config error: %s", err)
 	}
 
+	if err = p.ShieldConfig.Validate(); err != nil {
+		return err
+	}
 	return ValidateCertificatePaths(p.NodeConfig)
 }

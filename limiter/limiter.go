@@ -11,6 +11,7 @@ import (
 	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/common/format"
 	"github.com/PoriyaVali/V2bX/common/rate"
+	"github.com/PoriyaVali/V2bX/common/shield"
 	"github.com/PoriyaVali/V2bX/conf"
 	"github.com/juju/ratelimit"
 )
@@ -293,7 +294,11 @@ func (l *Limiter) AdmitDevice(taguuid string, ip string) bool {
 	if !ok {
 		return true
 	}
-	return l.admitDevice(taguuid, strings.TrimPrefix(ip, "::ffff:"), v.(*UserLimitInfo), false)
+	if !l.admitDevice(taguuid, strings.TrimPrefix(ip, "::ffff:"), v.(*UserLimitInfo), false) {
+		return false
+	}
+	shield.Trust(ip, taguuid)
+	return true
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
@@ -310,6 +315,8 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 	if noSSUDP && !l.admitDevice(taguuid, strings.TrimPrefix(ip, "::ffff:"), v.(*UserLimitInfo), true) {
 		return nil, true
 	}
+	// The core authenticated this user: the address is a subscriber's.
+	shield.Trust(ip, taguuid)
 	return l.speedBucket(taguuid), false
 }
 

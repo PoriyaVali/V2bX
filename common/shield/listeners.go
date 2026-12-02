@@ -1,0 +1,249 @@
+package shield
+
+import (
+	"bufio"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// listener is a socket waiting for connections from outside.
+type listener struct {
+	udp     bool
+	port    uint16
+	program string // the owning process's name; "" for V2bX itself or the kernel
+	kernel  bool   // no process owns it: WireGuard, VXLAN
+}
+
+// keptPrograms stay reachable when the firewall closes ports: remote
+// access, web servers (a panel may share the machine), and other proxy and
+// VPN programs an operator runs beside V2bX. Matched by prefix against the
+// process name (the kernel cuts it to 15 characters).
+var keptPrograms = []string{
+	"sshd", "dropbear", "nginx", "caddy", "apache2", "httpd", "haproxy", "traefik",
+	"lighttpd", "openresty", "envoy", "xray", "v2ray", "sing-box", "hysteria", "x-ui",
+	"3x-ui", "trojan", "tuic", "naive", "gost", "trusttunnel", "V2bX", "v2bx",
+	"openvpn", "ocserv", "wg-quick", "tailscaled",
+}
+
+func keptProgram(name string) bool {
+	if name == "" {
+		return true // V2bX itself, or the kernel (WireGuard, VXLAN)
+	}
+	for _, p := range keptPrograms {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+type procSocket struct {
+	inode uint64 // 0 for the kernel's own sockets
+	port  uint16
+}
+
+// parseProcNet reads /proc/net/{tcp,tcp6,udp,udp6}: the sockets waiting for
+// connections on an address the internet can reach.
+func parseProcNet(text string, udp bool) []procSocket {
+	var out []procSocket
+	sc := bufio.NewScanner(strings.NewReader(text))
+	sc.Scan() // header
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) < 10 {
+			continue
+		}
+		state := f[3]
+		if (!udp && state != "0A") || (udp && state != "07") {
+			continue
+		}
+		if udp && !strings.HasSuffix(f[2], ":0000") {
+			continue // a connected UDP socket is a client
+		}
+		host, portHex, ok := strings.Cut(f[1], ":")
+		if !ok {
+			continue
+		}
+		port, err := strconv.ParseUint(portHex, 16, 16)
+		if err != nil || port == 0 {
+			continue
+		}
+		addr, ok := procAddr(host)
+		if !ok || !addr.IsUnspecified() && !public(addr) {
+			continue // loopback or a private network: never closed anyway
+		}
+		inode, err := strconv.ParseUint(f[9], 10, 64)
+		if err != nil {
+			continue
+		}
+		out = append(out, procSocket{inode, uint16(port)})
+	}
+	return out
+}
+
+// procAddr decodes the kernel's hex address: 32-bit words in host (little
+// endian) order.
+func procAddr(h string) (netip.Addr, bool) {
+	raw, err := hex.DecodeString(h)
+	if err != nil || (len(raw) != 4 && len(raw) != 16) {
+		return netip.Addr{}, false
+	}
+	for i := 0; i < len(raw); i += 4 {
+		raw[i], raw[i+1], raw[i+2], raw[i+3] = raw[i+3], raw[i+2], raw[i+1], raw[i]
+	}
+	if len(raw) == 4 {
+		return netip.AddrFrom4([4]byte(raw)), true
+	}
+	return netip.AddrFrom16([16]byte(raw)).Unmap(), true
+}
+
+// parseSSHPorts reads Port lines of an sshd configuration.
+func parseSSHPorts(text string) []uint16 {
+	var out []uint16
+	for _, line := range strings.Split(text, "\n") {
+		f := strings.Fields(strings.SplitN(line, "#", 2)[0])
+		if len(f) == 2 && strings.EqualFold(f[0], "port") {
+			if p, err := strconv.ParseUint(f[1], 10, 16); err == nil && p > 0 {
+				out = append(out, uint16(p))
+			}
+		}
+	}
+	return out
+}
+
+// portPolicy decides which ports stay open. always is opened whatever
+// listens (SSH, the nodes' ports, OpenPorts). Of what listens: the kernel's
+// sockets, the programs in keptPrograms, and sockets no visible process
+// owns stay open; everything else is closed and listed in closed. An
+// unowned socket is V2bX's own, or a host program's when V2bX runs in a
+// container with the host's network: kept either way.
+//
+// A UDP socket in the kernel's ephemeral port range is a client's (V2bX's
+// cores open one per relayed UDP flow), not a listener, unless its program
+// listens on that TCP port too: it is neither opened nor reported. A UDP
+// service on such a port is opened by the node ports or OpenPorts.
+func portPolicy(ls []listener, always []portRangeProto, ephemeral portRange) (tcp, udp []portRange, closed []string) {
+	for _, r := range always {
+		if r.tcp {
+			tcp = append(tcp, r.portRange)
+		}
+		if r.udp {
+			udp = append(udp, r.portRange)
+		}
+	}
+	tcpOf := map[string]map[uint16]bool{}
+	for _, l := range ls {
+		if !l.udp {
+			if tcpOf[l.program] == nil {
+				tcpOf[l.program] = map[uint16]bool{}
+			}
+			tcpOf[l.program][l.port] = true
+		}
+	}
+	one := func(p uint16) portRange { return portRange{p, p} }
+	var shut []listener
+	for _, l := range ls {
+		ephemeralUDP := l.udp && l.port >= ephemeral.from && l.port <= ephemeral.to && !tcpOf[l.program][l.port]
+		switch {
+		case l.kernel:
+		case l.program == "", keptProgram(l.program):
+			if ephemeralUDP {
+				continue
+			}
+		default:
+			if !ephemeralUDP {
+				shut = append(shut, l)
+			}
+			continue
+		}
+		if l.udp {
+			udp = append(udp, one(l.port))
+		} else {
+			tcp = append(tcp, one(l.port))
+		}
+	}
+	tcp, udp = mergeRanges(tcp), mergeRanges(udp)
+	seen := map[string]bool{}
+	for _, l := range shut {
+		open, proto := tcp, "tcp"
+		if l.udp {
+			open, proto = udp, "udp"
+		}
+		if inRanges(open, l.port) {
+			continue
+		}
+		item := fmt.Sprintf("%d/%s (%s)", l.port, proto, l.program)
+		if !seen[item] {
+			seen[item] = true
+			closed = append(closed, item)
+		}
+	}
+	slices.Sort(closed)
+	return tcp, udp, closed
+}
+
+type portRangeProto struct {
+	portRange
+	tcp, udp bool
+}
+
+func inRanges(rs []portRange, p uint16) bool {
+	for _, r := range rs {
+		if p >= r.from && p <= r.to {
+			return true
+		}
+	}
+	return false
+}
+
+// parseEphemeral reads ip_local_port_range ("32768\t60999").
+func parseEphemeral(text string) portRange {
+	f := strings.Fields(text)
+	if len(f) == 2 {
+		a, errA := strconv.ParseUint(f[0], 10, 16)
+		b, errB := strconv.ParseUint(f[1], 10, 16)
+		if errA == nil && errB == nil && a > 0 && b >= a {
+			return portRange{uint16(a), uint16(b)}
+		}
+	}
+	return portRange{32768, 60999}
+}
+
+// otherFirewall names a firewall already filtering incoming connections, in
+// the output of nft -j list chains: a chain on the input hook that drops by
+// default, or firewalld's table. "" when there is none.
+func otherFirewall(data []byte) string {
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return ""
+	}
+	for _, obj := range doc.Nftables {
+		raw, ok := obj["chain"]
+		if !ok {
+			continue
+		}
+		var c struct {
+			Table  string `json:"table"`
+			Name   string `json:"name"`
+			Hook   string `json:"hook"`
+			Policy string `json:"policy"`
+		}
+		if json.Unmarshal(raw, &c) != nil || c.Table == table {
+			continue
+		}
+		if c.Table == "firewalld" {
+			return "firewalld"
+		}
+		if c.Hook == "input" && c.Policy == "drop" {
+			return c.Table + " " + c.Name
+		}
+	}
+	return ""
+}

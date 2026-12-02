@@ -21,7 +21,8 @@ RUN python3 scripts/prepare_tls_dependencies.py --allow-download > /tmp/tls-prep
 
 # Release stage
 FROM alpine
-RUN apk --update --no-cache add tzdata ca-certificates \
+# nftables: the attack shield (run with --network host --cap-add NET_ADMIN).
+RUN apk --update --no-cache add tzdata ca-certificates nftables \
     && cp /usr/share/zoneinfo/Asia/Tehran /etc/localtime \
     && echo "Asia/Tehran" > /etc/timezone
 RUN mkdir -p /etc/V2bX/

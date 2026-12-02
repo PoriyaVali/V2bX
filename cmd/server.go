@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/common/memguard"
 	"github.com/PoriyaVali/V2bX/common/metrics"
+	"github.com/PoriyaVali/V2bX/common/shield"
 	"github.com/PoriyaVali/V2bX/common/smartdns"
 	"github.com/PoriyaVali/V2bX/conf"
 	vCore "github.com/PoriyaVali/V2bX/core"
@@ -96,6 +98,10 @@ func serverHandle(_ *cobra.Command, _ []string) error {
 	startDNS(c.DNSConfig)
 	defer smartdns.Disable()
 	limiter.Init()
+	// Before the nodes, so each tells it its port as it comes up. What it
+	// learned (trusted addresses, repeat offenders) is kept beside the config.
+	shield.Start(c.ShieldConfig, filepath.Join(filepath.Dir(config), "shield-state.json"))
+	defer shield.Stop()
 	log.Info("Start V2bX...")
 	vc, err := vCore.NewCore(c.CoresConfig)
 	if err != nil {
