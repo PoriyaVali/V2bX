@@ -111,9 +111,9 @@ func Read() Snapshot {
 type Pressure int
 
 const (
-	PressureNone Pressure = iota
-	PressureLow           // under 10% of the ceiling free
-	PressureCritical      // under 5% free
+	PressureNone     Pressure = iota
+	PressureLow               // under 10% of the ceiling free
+	PressureCritical          // under 5% free
 )
 
 func pressureOf(ceiling, available uint64) Pressure {
@@ -167,4 +167,11 @@ func watch(ceiling uint64) {
 			}).Info("health")
 		}
 	}
+}
+
+// Resources reads the machine's RAM ceiling, what is still available, and
+// this process's open files: the part of a Snapshot that needs no
+// stop-the-world, for callers that poll often (common/shield).
+func Resources() (ceiling, available uint64, files int) {
+	return ceilingBytes(), availableBytes(), openFiles()
 }

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/PoriyaVali/V2bX/api/panel"
+	"github.com/PoriyaVali/V2bX/common/shield"
 	"github.com/PoriyaVali/V2bX/common/task"
 	"github.com/PoriyaVali/V2bX/conf"
 	vCore "github.com/PoriyaVali/V2bX/core"
@@ -121,7 +122,17 @@ func (c *Controller) setInfo(info *panel.NodeInfo) {
 	c.stateMu.Lock()
 	c.info = info
 	c.stateMu.Unlock()
+	if info != nil && info.Common != nil {
+		certMode := ""
+		if c.Options != nil && c.Options.CertConfig != nil {
+			certMode = c.Options.CertConfig.CertMode
+		}
+		// Keyed by the controller, not the tag: a reload can change the tag.
+		shield.SetNode(c.shieldKey(), info.Common.ServerPort, info.Type, certMode)
+	}
 }
+
+func (c *Controller) shieldKey() string { return fmt.Sprintf("%p", c) }
 
 // setIdentity publishes the tag and limiter; same ownership rule as setInfo.
 func (c *Controller) setIdentity(tag string, l *limiter.Limiter) {
@@ -315,6 +326,7 @@ func (c *Controller) Close() error {
 	// between would find no limiter - hysteria2 treated that as fatal, sing
 	// let the connection through unlimited and uncounted.
 	limiter.DeleteLimiterIf(tag, c.limiter)
+	shield.RemoveNode(c.shieldKey())
 	return err
 }
 

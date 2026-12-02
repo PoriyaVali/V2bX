@@ -86,11 +86,11 @@ echo -e "Architecture | معماری: ${green}${arch}${plain}"
 # ================================================================
 install_base() {
     if [[ x"${release}" == x"centos" ]]; then
-        yum install -y wget curl unzip tar socat gzip
+        yum install -y wget curl unzip tar socat gzip nftables
     elif [[ x"${release}" == x"alpine" ]]; then
-        apk add --no-cache wget curl unzip tar socat gzip
+        apk add --no-cache wget curl unzip tar socat gzip nftables
     else
-        apt-get install -y wget curl unzip tar socat gzip
+        apt-get install -y wget curl unzip tar socat gzip nftables
     fi
 }
 
@@ -589,8 +589,23 @@ EOF
 # ================================================================
 # Update V2bX | به‌روزرسانی V2bX
 # ================================================================
+# The attack shield needs the nft command; nodes installed before it existed
+# get it on their next update. A failure only leaves the shield off.
+ensure_nftables() {
+    command -v nft &>/dev/null && return 0
+    if [[ x"${release}" == x"centos" ]]; then
+        yum install -y nftables >/dev/null 2>&1
+    elif [[ x"${release}" == x"alpine" ]]; then
+        apk add --no-cache nftables >/dev/null 2>&1
+    else
+        apt-get install -y nftables >/dev/null 2>&1
+    fi
+    command -v nft &>/dev/null || echo -e "${yellow}nftables could not be installed; the attack shield stays off | نصب nftables نشد؛ سپر حمله خاموش می‌ماند${plain}"
+}
+
 update_V2bX() {
     echo -e "${green}Updating V2bX | در حال به‌روزرسانی V2bX...${plain}"
+    ensure_nftables
     get_version "$1" || return 1
     # Include an endpoint refresh in the SAME rollback/start boundary.
     # Preserve an inactive service rather than unconditionally starting it.
@@ -619,6 +634,9 @@ uninstall_V2bX() {
         systemctl daemon-reload
         systemctl reset-failed
     fi
+    # The service removes its shield rules when it stops; this covers a
+    # process that was killed instead.
+    command -v nft &>/dev/null && nft delete table inet v2bx_shield 2>/dev/null
     rm -rf /usr/local/V2bX
     rm -f /usr/bin/V2bX /usr/bin/v2bx
     echo -e "${green}V2bX uninstalled. Config preserved at /etc/V2bX/ | V2bX حذف شد. تنظیمات در /etc/V2bX/ باقی است${plain}"
@@ -1131,6 +1149,7 @@ allow_all_ports() {
         iptables -F
         echo -e "${green}iptables rules cleared | قوانین iptables پاک شدند${plain}"
     fi
+    echo -e "${yellow}V2bX's shield still closes ports nothing needs. Open more with Shield.OpenPorts, or set Shield.Firewall to off | سپر V2bX همچنان پورت‌های بی‌استفاده را می‌بندد. برای باز کردن پورت دیگر Shield.OpenPorts را تنظیم کنید یا Shield.Firewall را off بگذارید${plain}"
 }
 
 # ================================================================
@@ -1314,9 +1333,10 @@ show_menu() {
   ${green}14.${plain} Certificate expiry | انقضای گواهی‌ها
   ${green}15.${plain} Setup Iran tunnel | راه‌اندازی تونل ایران
   ${green}16.${plain} Stop tunnel (go direct) | توقف تونل
+  ${green}17.${plain} Attack shield status | وضعیت سپر حمله
   ————————————————
  "
-    read -rp "Choose | انتخاب [0-16]: " num
+    read -rp "Choose | انتخاب [0-17]: " num
     case "${num}" in
         0) exit 0 ;;
         1)
@@ -1348,6 +1368,7 @@ show_menu() {
         14) V2bX cert ;;
         15) setup_tunnel ;;
         16) stop_tunnel ;;
+        17) /usr/local/V2bX/V2bX shield status ;;
         *) echo -e "${red}Invalid option | گزینه نامعتبر${plain}" ;;
     esac
 }

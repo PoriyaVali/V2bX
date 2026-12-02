@@ -1,0 +1,269 @@
+package shield
+
+import (
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+)
+
+// The kernel side: one nftables table, touching only the nodes' own ports.
+//
+// Two hooks, both before any NAT so a port means the port the client dialled:
+//
+//   - raw (priority -300, before connection tracking): allowed networks pass,
+//     banned addresses and impossible TCP flag combinations are dropped. A
+//     flood from banned addresses never creates a conntrack entry, so it
+//     cannot fill the table and cut off every other service, SSH included.
+//   - guard (priority -150, after connection tracking): broken packets are
+//     dropped; a NEW connection from an address no user has signed in from
+//     is rate limited (past the limit: banned) and capped in number, and in
+//     lockdown refused unless the address is known.
+//
+// Established connections are never touched, and loopback never is.
+
+const table = "v2bx_shield"
+
+// busyPackets is how many packets from the client make a connection's
+// address busy (see the check chain).
+const busyPackets = 2000
+
+// params is everything one rendering depends on.
+type params struct {
+	TCPPorts, UDPPorts, Exempt []int
+	Allow                      []netip.Prefix
+	Rate, Burst, MaxConn       int
+	BanSeconds                 int
+	// Ban is false while warming up: an address over the rate only loses
+	// the excess, so the users behind a relay can sign in (and make it
+	// trusted) after a restart before anything is banned.
+	Ban      bool
+	Lockdown bool
+	// Firewall closes every other incoming port: open stay OpenTCP and
+	// OpenUDP (the node ports among them).
+	Firewall         bool
+	OpenTCP, OpenUDP []portRange
+	// NoConnCap leaves out the per-address connection cap, for kernels and
+	// nft versions that refuse a ct count in a set.
+	NoConnCap bool
+}
+
+type portRange struct{ from, to uint16 }
+
+func (r portRange) String() string {
+	if r.from == r.to {
+		return fmt.Sprint(r.from)
+	}
+	return fmt.Sprintf("%d-%d", r.from, r.to)
+}
+
+// mergeRanges sorts ranges and joins the overlapping and adjacent ones:
+// an interval set refuses overlapping elements.
+func mergeRanges(in []portRange) []portRange {
+	rs := slices.Clone(in)
+	slices.SortFunc(rs, func(a, b portRange) int { return int(a.from) - int(b.from) })
+	var out []portRange
+	for _, r := range rs {
+		if n := len(out); n > 0 && int(r.from) <= int(out[n-1].to)+1 {
+			out[n-1].to = max(out[n-1].to, r.to)
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+var setDefs = []string{
+	"ban4 { type ipv4_addr; flags timeout; size 262144; }",
+	"ban6 { type ipv6_addr; flags timeout; size 262144; }",
+	"trust4 { type ipv4_addr; flags timeout; size 262144; }",
+	"trust6 { type ipv6_addr; flags timeout; size 262144; }",
+	"known4 { type ipv4_addr; flags timeout; size 262144; }",
+	"known6 { type ipv6_addr; flags timeout; size 262144; }",
+	"busy4 { type ipv4_addr; flags dynamic,timeout; timeout 6h; size 65536; }",
+	"busy6 { type ipv6_addr; flags dynamic,timeout; timeout 6h; size 65536; }",
+	"allow4 { type ipv4_addr; flags interval; }",
+	"allow6 { type ipv6_addr; flags interval; }",
+	"tports { type inet_service; }",
+	"uports { type inet_service; }",
+	"exempt { type inet_service; }",
+	"flood4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; size 131072; }",
+	"flood6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; size 131072; }",
+	"conn4 { type ipv4_addr; flags dynamic; size 131072; }",
+	"conn6 { type ipv6_addr; flags dynamic; size 131072; }",
+	"open_tcp { type inet_service; flags interval; }",
+	"open_udp { type inet_service; flags interval; }",
+}
+
+var counters = []string{"banned", "invalid", "new", "flood", "conncap", "lockdown", "closed"}
+
+// Sets refilled on every rendering. The ban, trust and known sets are not:
+// they carry state the rendering must not lose.
+var refilled = []string{"tports", "uports", "exempt", "allow4", "allow6", "flood4", "flood6", "conn4", "conn6", "open_tcp", "open_udp"}
+
+func elements(ports []int) string {
+	ports = slices.Clone(ports)
+	slices.Sort(ports)
+	ports = slices.Compact(ports)
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = fmt.Sprint(p)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// render is one atomic nft transaction that creates the table if needed and
+// replaces its rules and configuration sets, keeping bans and trust.
+func render(p params) string {
+	var b strings.Builder
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w("add table inet %s", table)
+	for _, d := range setDefs {
+		w("add set inet %s %s", table, d)
+	}
+	for _, c := range counters {
+		w("add counter inet %s %s", table, c)
+	}
+	w("add chain inet %s raw { type filter hook prerouting priority -300; policy accept; }", table)
+	w("add chain inet %s guard { type filter hook prerouting priority -150; policy accept; }", table)
+	w("add chain inet %s input { type filter hook input priority 10; policy accept; }", table)
+	w("add chain inet %s rawcheck", table)
+	w("add chain inet %s check", table)
+	for _, c := range []string{"raw", "guard", "input", "rawcheck", "check"} {
+		w("flush chain inet %s %s", table, c)
+	}
+	for _, s := range refilled {
+		w("flush set inet %s %s", table, s)
+	}
+	for name, ports := range map[string][]int{"tports": p.TCPPorts, "uports": p.UDPPorts, "exempt": p.Exempt} {
+		if len(ports) > 0 {
+			w("add element inet %s %s { %s }", table, name, elements(ports))
+		}
+	}
+	var v4, v6 []string
+	for _, prefix := range p.Allow {
+		if prefix.Addr().Is4() {
+			v4 = append(v4, prefix.String())
+		} else {
+			v6 = append(v6, prefix.String())
+		}
+	}
+	for name, ranges := range map[string][]portRange{"open_tcp": p.OpenTCP, "open_udp": p.OpenUDP} {
+		if merged := mergeRanges(ranges); len(merged) > 0 {
+			parts := make([]string, len(merged))
+			for i, r := range merged {
+				parts[i] = r.String()
+			}
+			w("add element inet %s %s { %s }", table, name, strings.Join(parts, ", "))
+		}
+	}
+	if len(v4) > 0 {
+		w("add element inet %s allow4 { %s }", table, strings.Join(v4, ", "))
+	}
+	if len(v6) > 0 {
+		w("add element inet %s allow6 { %s }", table, strings.Join(v6, ", "))
+	}
+	rule := func(chain, body string) { w("add rule inet %s %s %s", table, chain, body) }
+	for _, pair := range [][2]string{{"raw", "rawcheck"}, {"guard", "check"}} {
+		rule(pair[0], `iifname "lo" return`)
+		rule(pair[0], "tcp dport @tports jump "+pair[1])
+		rule(pair[0], "udp dport @uports jump "+pair[1])
+	}
+	for _, chain := range []string{"rawcheck", "check"} {
+		rule(chain, "ip saddr @allow4 return")
+		rule(chain, "ip6 saddr @allow6 return")
+	}
+	rule("rawcheck", `ip saddr @ban4 counter name "banned" drop`)
+	rule("rawcheck", `ip6 saddr @ban6 counter name "banned" drop`)
+	// Scanners' probes: no real stack sends these.
+	rule("rawcheck", `tcp flags & (fin|syn) == (fin|syn) counter name "invalid" drop`)
+	rule("rawcheck", `tcp flags & (syn|rst) == (syn|rst) counter name "invalid" drop`)
+	rule("rawcheck", `tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 counter name "invalid" drop`)
+
+	rule("check", `ct state invalid counter name "invalid" drop`)
+	// A connection that has carried real traffic (2000 packets from the
+	// client: megabytes) marks its address busy: a CDN's or a relay's edge,
+	// whose users the core sees by their forwarded address and so can never
+	// vouch for the edge itself. Matches once per connection.
+	rule("check", fmt.Sprintf("ct state established ct original packets %d update @busy4 { ip saddr }", busyPackets))
+	rule("check", fmt.Sprintf("ct state established ct original packets %d update @busy6 { ip6 saddr }", busyPackets))
+	rule("check", "ct state != new return")
+	rule("check", `counter name "new"`)
+	rule("check", "ip saddr @trust4 return")
+	rule("check", "ip6 saddr @trust6 return")
+	rule("check", "ip saddr @busy4 return")
+	rule("check", "ip6 saddr @busy6 return")
+	// MDNS ports receive the public resolvers' queries: many, from few
+	// addresses, every one a new flow. Limiting them would cut every user.
+	rule("check", "th dport @exempt return")
+	if p.Lockdown {
+		rule("check", "ip saddr @known4 return")
+		rule("check", "ip6 saddr @known6 return")
+		rule("check", `counter name "lockdown" drop`)
+	}
+	for _, f := range [][2]string{{"4", "ip"}, {"6", "ip6"}} {
+		limit := fmt.Sprintf("add @flood%s { %s saddr limit rate over %d/second burst %d packets }", f[0], f[1], p.Rate, p.Burst)
+		if p.Ban {
+			rule("check", fmt.Sprintf(`%s add @ban%s { %s saddr timeout %ds } counter name "flood" drop`, limit, f[0], f[1], p.BanSeconds))
+		} else {
+			rule("check", limit+` counter name "flood" drop`)
+		}
+	}
+	for _, f := range [][2]string{{"4", "ip"}, {"6", "ip6"}} {
+		if !p.NoConnCap {
+			rule("check", fmt.Sprintf(`add @conn%s { %s saddr ct count over %d } counter name "conncap" drop`, f[0], f[1], p.MaxConn))
+		}
+	}
+	if p.Firewall {
+		// Only NEW connections to closed ports are dropped: replies to what
+		// the server itself opened (the panel, users' destinations, DNS)
+		// are established, and loopback, private networks and the ICMP that
+		// keeps paths working always pass.
+		rule("input", `iifname "lo" return`)
+		rule("input", "ct state established,related return")
+		rule("input", "ip saddr @allow4 return")
+		rule("input", "ip6 saddr @allow6 return")
+		rule("input", "icmp type echo-request limit rate 10/second burst 20 packets return")
+		rule("input", "icmp type echo-request drop")
+		rule("input", "meta l4proto icmp return")
+		rule("input", "meta l4proto ipv6-icmp return")
+		rule("input", "udp sport 67 udp dport 68 return")
+		rule("input", "udp sport 547 udp dport 546 return")
+		rule("input", "tcp dport @open_tcp return")
+		rule("input", "udp dport @open_udp return")
+		rule("input", `meta l4proto { tcp, udp } counter name "closed" drop`)
+	}
+	return b.String()
+}
+
+func setFor(base string, a netip.Addr) string {
+	if a.Is4() {
+		return base + "4"
+	}
+	return base + "6"
+}
+
+// refresh (re)sets each address's timeout in a set, present or not: add
+// makes sure it exists, delete then add replaces its timeout. Inside one
+// transaction, so an element that expires meanwhile cannot fail it.
+func refresh(base string, addrs []netip.Addr, seconds int) string {
+	var b strings.Builder
+	for _, a := range addrs {
+		set := setFor(base, a)
+		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", table, set, a)
+		fmt.Fprintf(&b, "delete element inet %s %s { %s }\n", table, set, a)
+		fmt.Fprintf(&b, "add element inet %s %s { %s timeout %ds }\n", table, set, a, seconds)
+	}
+	return b.String()
+}
+
+// remove takes addresses out of a set, present or not.
+func remove(base string, addrs []netip.Addr) string {
+	var b strings.Builder
+	for _, a := range addrs {
+		set := setFor(base, a)
+		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", table, set, a)
+		fmt.Fprintf(&b, "delete element inet %s %s { %s }\n", table, set, a)
+	}
+	return b.String()
+}

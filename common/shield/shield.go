@@ -1,0 +1,784 @@
+// Package shield defends the nodes against floods, scans and attempts to
+// exhaust the server, automatically. See rules.go for the kernel side,
+// adaptive.go for how it tightens itself during an attack, trust.go for why
+// it never cuts off a subscriber, and bans.go for repeat offenders.
+package shield
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/PoriyaVali/V2bX/conf"
+	log "github.com/sirupsen/logrus"
+)
+
+// nftRunner is the nft command, replaced in tests.
+type nftRunner interface {
+	Apply(script string) error
+	List(args ...string) ([]byte, error)
+}
+
+type execNft struct{}
+
+func (execNft) Apply(script string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft: %v: %s", err, firstLines(out, 3))
+	}
+	return nil
+}
+
+func (execNft) List(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "nft", append([]string{"-j", "list"}, args...)...).Output()
+	if err != nil {
+		return nil, fmt.Errorf("nft list: %v", err)
+	}
+	return out, nil
+}
+
+func firstLines(b []byte, n int) string {
+	lines := strings.SplitN(strings.TrimSpace(string(b)), "\n", n+1)
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	return strings.Join(lines, " | ")
+}
+
+type nodePort struct {
+	port     int
+	exempt   bool
+	certHTTP bool // the certificate is issued over HTTP: port 80 must answer
+}
+
+// Timings, variables so tests can shorten them.
+var (
+	warmup       = 3 * time.Minute
+	tickEvery    = time.Second
+	sampleEvery  = 10 * time.Second
+	reviewEvery  = 30 * time.Second
+	persistEvery = 5 * time.Minute
+	scanEvery    = 30 * time.Second
+)
+
+type Manager struct {
+	cfg       conf.ShieldConfig
+	allow     []netip.Prefix
+	nft       nftRunner
+	pressure  func() pressure
+	now       func() time.Time
+	statePath string
+
+	mu           sync.Mutex
+	nodes        map[string]nodePort
+	dirty        bool
+	started      time.Time
+	warmed       bool
+	adapt        adaptive
+	book         *banBook
+	pendingBans  int
+	noConnCap    bool // set once at start
+	lastBanCount int  // read only by the loop
+	applyFailed  time.Time
+	// pendingRestore is the saved trust and bans, given to the kernel once
+	// the table exists.
+	pendingRestore string
+
+	// The port firewall. extraOpen is OpenPorts; listenTCP and listenUDP
+	// are what the last scan found worth keeping open; firewall is whether
+	// ports are closed now (auto steps aside for the machine's own firewall).
+	extraOpen            []conf.PortRange
+	listenTCP, listenUDP []portRange
+	firewall             bool
+	firewallNote         string // the last logged decision, to log changes only
+	closedNote           string
+
+	sshPorts []uint16
+	// The machine, replaced in tests.
+	listeners func() []listener
+	sshConfig func() []uint16
+	ephemeral func() portRange
+
+	trusted sync.Map // netip.Addr -> *trustEntry
+	queue   chan netip.Addr
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+var current atomic.Pointer[Manager]
+
+func newManager(cfg conf.ShieldConfig, statePath string, nft nftRunner, press func() pressure) (*Manager, error) {
+	allow, err := cfg.AllowPrefixes()
+	if err != nil {
+		return nil, err
+	}
+	extra, err := cfg.OpenPortRanges()
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{
+		cfg: cfg.WithDefaults(), allow: append(slices.Clone(alwaysAllowed), allow...), extraOpen: extra,
+		nft: nft, pressure: press, now: time.Now, statePath: statePath,
+		nodes: map[string]nodePort{}, dirty: true, book: newBanBook(),
+		listeners: listeners, sshConfig: sshConfigPorts, ephemeral: ephemeralPorts,
+		queue: make(chan netip.Addr, trustQueueCap),
+		stop:  make(chan struct{}), done: make(chan struct{}),
+	}, nil
+}
+
+// Start runs the shield. A machine it cannot run on (no nftables, no
+// permission to change the firewall, not Linux) is told so in the log and
+// served unshielded: that is never a reason not to start.
+func Start(cfg conf.ShieldConfig, statePath string) {
+	if !cfg.Enabled() {
+		log.Info("Shield: off (Shield.Enable is false)")
+		return
+	}
+	if err := supported(); err != nil {
+		log.WithError(err).Warn("Shield: not started; nodes run without flood protection")
+		return
+	}
+	m, err := newManager(cfg, statePath, execNft{}, readPressure)
+	if err != nil {
+		log.WithError(err).Error("Shield: not started")
+		return
+	}
+	m.started = m.now()
+	m.restore()
+	// No port scan yet: the loop's first, half a minute in, closes ports once
+	// the nodes have told the shield theirs.
+	if err := m.nft.Apply(render(m.params())); err != nil {
+		// An older kernel or nft may refuse only the connection cap.
+		m.noConnCap = true
+		if err2 := m.nft.Apply(render(m.params())); err2 != nil {
+			log.WithError(err).Warn("Shield: the kernel refused the firewall rules; nodes run without flood protection")
+			return
+		}
+		log.WithError(err).Warn("Shield: this kernel has no per-address connection cap; the other protections are on")
+	}
+	m.dirty = false
+	if change := enableAccounting(); change != "" {
+		log.Info("Shield: ", change)
+	}
+	if m.pendingRestore != "" {
+		if err := m.nft.Apply(m.pendingRestore); err != nil {
+			log.WithError(err).Warn("Shield: restoring saved trust and bans failed; they are learned again")
+		}
+		m.pendingRestore = ""
+	}
+	if cfg.HardeningEnabled() {
+		for _, change := range harden() {
+			log.Info("Shield: ", change)
+		}
+	}
+	current.Store(m)
+	go m.loop()
+	log.WithFields(log.Fields{
+		"new_conn_per_second": m.cfg.NewConnPerSecond, "burst": m.cfg.NewConnBurst,
+		"max_conn_per_ip": m.cfg.MaxConnPerIP, "ban_minutes": m.cfg.BanMinutes,
+	}).Info("Shield: on; bans start after a short warm-up so users behind relays can sign in first")
+}
+
+// Stop saves what the shield learned and removes its rules.
+func Stop() {
+	m := current.Swap(nil)
+	if m == nil {
+		return
+	}
+	close(m.stop)
+	<-m.done
+	m.save()
+	if err := m.nft.Apply(fmt.Sprintf("delete table inet %s\n", table)); err != nil {
+		log.WithError(err).Warn("Shield: could not remove its firewall table")
+	}
+}
+
+// Trust records that a user signed in from ip. Called for every connection
+// a core admits, so it does as little as it can: one map read when the
+// address was reported in the last few minutes.
+func Trust(ip, user string) {
+	m := current.Load()
+	if m == nil {
+		return
+	}
+	m.trust(ip, user)
+}
+
+func (m *Manager) trust(ip, user string) {
+	a, ok := parseIP(ip)
+	if !ok || !public(a) {
+		return
+	}
+	now := m.now().Unix()
+	v, ok := m.trusted.Load(a)
+	if !ok {
+		v, _ = m.trusted.LoadOrStore(a, &trustEntry{})
+	}
+	e := v.(*trustEntry)
+	if e.note(userHash(user), now) {
+		select {
+		case m.queue <- a:
+		default: // full: the next sign-in from it tries again
+			e.mu.Lock()
+			e.queued = false
+			e.mu.Unlock()
+		}
+	}
+}
+
+// SetNode tells the shield a node's port, which stays open on TCP and UDP
+// for every core. MDNS ports are not rate limited: their packets come from
+// the public resolvers, not from users. certMode "http" keeps port 80 open
+// for the certificate's HTTP challenge.
+func SetNode(tag string, port int, nodeType, certMode string) {
+	m := current.Load()
+	if m == nil || port <= 0 || port > 65535 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	np := nodePort{port: port, exempt: nodeType == "mdns", certHTTP: certMode == "http"}
+	if m.nodes[tag] != np {
+		m.nodes[tag] = np
+		m.dirty = true
+	}
+}
+
+func RemoveNode(tag string) {
+	m := current.Load()
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.nodes[tag]; ok {
+		delete(m.nodes, tag)
+		m.dirty = true
+	}
+}
+
+// params is the rendering for the current state. Called with m.mu held, or
+// before the loop starts.
+func (m *Manager) params() params {
+	p := params{Allow: m.allow, Ban: m.warmed, Lockdown: m.adapt.lockdown, Firewall: m.firewall, NoConnCap: m.noConnCap}
+	exempt := map[int]bool{}
+	for _, n := range m.nodes {
+		p.TCPPorts = append(p.TCPPorts, n.port)
+		p.UDPPorts = append(p.UDPPorts, n.port)
+		if n.exempt {
+			exempt[n.port] = true
+		}
+	}
+	if p.Firewall {
+		tcp, udp, _ := portPolicy(nil, m.alwaysOpen(), portRange{})
+		p.OpenTCP = mergeRanges(append(tcp, m.listenTCP...))
+		p.OpenUDP = mergeRanges(append(udp, m.listenUDP...))
+	}
+	for port := range exempt {
+		p.Exempt = append(p.Exempt, port)
+	}
+	sort.Ints(p.Exempt)
+	p.Rate, p.Burst, p.MaxConn, p.BanSeconds = m.cfg.NewConnPerSecond, m.cfg.NewConnBurst, m.cfg.MaxConnPerIP, m.banBase()
+	if m.adapt.defend {
+		p.Rate, p.Burst, p.MaxConn = max(p.Rate/3, 3), max(p.Burst/3, 10), max(p.MaxConn/2, 64)
+	}
+	return p
+}
+
+func (m *Manager) banBase() int {
+	base := m.cfg.BanMinutes * 60
+	if m.adapt.defend {
+		base *= 6
+	}
+	return min(base, m.cfg.MaxBanHours*3600)
+}
+
+func (m *Manager) loop() {
+	defer close(m.done)
+	tick := time.NewTicker(tickEvery)
+	defer tick.Stop()
+	var lastSample, lastReview, lastPersist, lastScan time.Time
+	lastScan = m.now()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-tick.C:
+		}
+		now := m.now()
+		m.mu.Lock()
+		if !m.warmed && now.Sub(m.started) >= warmup {
+			m.warmed, m.dirty = true, true
+			log.Info("Shield: warm-up over; addresses that flood the nodes are banned from now on")
+		}
+		m.mu.Unlock()
+		m.flushTrust(now)
+		// Listing a large ban set costs CPU a small server lacks during the
+		// very flood that filled it: the bigger it is, the rarer the review.
+		if now.Sub(lastReview) >= reviewEvery*time.Duration(1+m.lastBanCount/8192) {
+			lastReview = now
+			m.reviewBans(now)
+		}
+		if now.Sub(lastScan) >= scanEvery {
+			lastScan = now
+			m.scanPorts()
+		}
+		if now.Sub(lastSample) >= sampleEvery {
+			lastSample = now
+			m.sample(now)
+		}
+		m.applyIfDirty(now)
+		if now.Sub(lastPersist) >= persistEvery {
+			lastPersist = now
+			m.prune(now)
+			m.save()
+		}
+	}
+}
+
+func (m *Manager) applyIfDirty(now time.Time) {
+	m.mu.Lock()
+	if !m.dirty {
+		m.mu.Unlock()
+		return
+	}
+	script := render(m.params())
+	m.dirty = false
+	m.mu.Unlock()
+	if err := m.nft.Apply(script); err != nil {
+		m.mu.Lock()
+		m.dirty = true // try again next tick
+		quiet := now.Sub(m.applyFailed) < time.Minute
+		m.applyFailed = now
+		m.mu.Unlock()
+		if !quiet {
+			log.WithError(err).Error("Shield: updating the firewall rules failed")
+		}
+	}
+}
+
+func (m *Manager) flushTrust(now time.Time) {
+	trust := map[int][]netip.Addr{}
+	var known, all []netip.Addr
+	seen := map[netip.Addr]bool{}
+	nowUnix := now.Unix()
+	for n := 0; n < 2048; n++ {
+		var a netip.Addr
+		select {
+		case a = <-m.queue:
+		default:
+			n = 2048
+			continue
+		}
+		if seen[a] {
+			continue
+		}
+		seen[a] = true
+		v, ok := m.trusted.Load(a)
+		if !ok {
+			continue
+		}
+		e := v.(*trustEntry)
+		e.mu.Lock()
+		e.queued = false
+		secs := m.cfg.TrustMinutes * 60
+		if e.shared {
+			secs = int(sharedTrust / time.Second)
+		}
+		if nowUnix-e.flushedAt >= int64(retrustEvery/time.Second) || e.shared {
+			e.flushedAt = nowUnix
+			trust[secs] = append(trust[secs], a)
+		}
+		if nowUnix-e.knownAt >= int64(reknownEvery/time.Second) {
+			e.knownAt = nowUnix
+			known = append(known, a)
+		}
+		e.mu.Unlock()
+		all = append(all, a)
+	}
+	if len(all) == 0 {
+		return
+	}
+	var script strings.Builder
+	for secs, addrs := range trust {
+		script.WriteString(refresh("trust", addrs, secs))
+	}
+	script.WriteString(refresh("known", known, int(knownFor/time.Second)))
+	// A user signed in from it: whatever banned it was not worth cutting
+	// that user off (an attacker sharing a carrier's address, say).
+	script.WriteString(remove("ban", all))
+	if err := m.nft.Apply(script.String()); err != nil {
+		log.WithError(err).Debug("Shield: recording trusted addresses failed")
+	}
+}
+
+// trustedNow: a user signed in from it within the trust time, or it is shared.
+func (m *Manager) trustedNow(a netip.Addr, now time.Time) bool {
+	v, ok := m.trusted.Load(a)
+	if !ok {
+		return false
+	}
+	e := v.(*trustEntry)
+	e.mu.Lock()
+	shared := e.shared
+	e.mu.Unlock()
+	age := now.Sub(time.Unix(e.lastSeen.Load(), 0))
+	return age < time.Duration(m.cfg.TrustMinutes)*time.Minute || shared && age < sharedTrust
+}
+
+func (m *Manager) reviewBans(now time.Time) {
+	read := func(names ...string) ([]element, bool) {
+		var out []element
+		for _, name := range names {
+			data, err := m.nft.List("set", "inet", table, name)
+			if err != nil {
+				return nil, false
+			}
+			elems, err := parseSet(data)
+			if err != nil {
+				return nil, false
+			}
+			out = append(out, elems...)
+		}
+		return out, true
+	}
+	set, ok := read("ban4", "ban6")
+	if !ok {
+		return
+	}
+	busyList, _ := read("busy4", "busy6")
+	busy := make(map[netip.Addr]bool, len(busyList))
+	for _, e := range busyList {
+		busy[e.addr] = true
+	}
+	m.mu.Lock()
+	base, ceiling := m.banBase(), m.cfg.MaxBanHours*3600
+	m.mu.Unlock()
+	m.lastBanCount = len(set)
+	raise, unban, fresh := m.book.review(now, set, base, ceiling, func(a netip.Addr) bool { return busy[a] || m.trustedNow(a, now) })
+	var script strings.Builder
+	for secs, addrs := range raise {
+		script.WriteString(refresh("ban", addrs, secs))
+	}
+	script.WriteString(remove("ban", unban))
+	if script.Len() > 0 {
+		if err := m.nft.Apply(script.String()); err != nil {
+			log.WithError(err).Debug("Shield: updating bans failed")
+		}
+	}
+	m.mu.Lock()
+	m.pendingBans += fresh
+	m.mu.Unlock()
+	if fresh > 0 {
+		log.WithFields(log.Fields{"new": fresh, "banned": len(set) - len(unban)}).Info("Shield: banned addresses that flooded the nodes")
+	}
+}
+
+func parseCounters(data []byte) map[string]uint64 {
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	out := map[string]uint64{}
+	if json.Unmarshal(data, &doc) != nil {
+		return out
+	}
+	for _, obj := range doc.Nftables {
+		raw, ok := obj["counter"]
+		if !ok {
+			continue
+		}
+		var c struct {
+			Name    string `json:"name"`
+			Packets uint64 `json:"packets"`
+		}
+		if json.Unmarshal(raw, &c) == nil {
+			out[c.Name] = c.Packets
+		}
+	}
+	return out
+}
+
+func (m *Manager) sample(now time.Time) {
+	data, err := m.nft.List("counters", "table", "inet", table)
+	if err != nil {
+		return
+	}
+	c := parseCounters(data)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := sample{at: now, newConns: c["new"], flood: c["flood"], drops: c["banned"], newBans: m.pendingBans, pressure: m.pressure()}
+	m.pendingBans = 0
+	wasDefend, wasLockdown := m.adapt.defend, m.adapt.lockdown
+	if !m.adapt.observe(s) {
+		return
+	}
+	m.dirty = true
+	switch {
+	case m.adapt.defend && !wasDefend:
+		log.WithField("reason", m.adapt.defendReason).Warn("Shield: attack detected; tighter limits and longer bans until it stops")
+	case !m.adapt.defend && wasDefend:
+		log.Info("Shield: attack over; normal limits again")
+	}
+	switch {
+	case m.adapt.lockdown && !wasLockdown:
+		log.WithField("reason", m.adapt.lockdownCause).Warn("Shield: lockdown; the server is running out of resources, so node ports take new connections only from addresses users signed in from. Connected users are not affected")
+	case !m.adapt.lockdown && wasLockdown:
+		log.Info("Shield: lockdown lifted; everyone may connect again")
+	}
+}
+
+func (m *Manager) prune(now time.Time) {
+	m.trusted.Range(func(k, v any) bool {
+		if now.Sub(time.Unix(v.(*trustEntry).lastSeen.Load(), 0)) > knownFor {
+			m.trusted.Delete(k)
+		}
+		return true
+	})
+}
+
+// ── The port firewall ─────────────────────────────────────────────────
+
+// alwaysOpen: SSH (22 and sshd_config's ports), the nodes' ports, port 80
+// for an HTTP certificate challenge, and OpenPorts. Called with m.mu held.
+func (m *Manager) alwaysOpen() []portRangeProto {
+	out := []portRangeProto{{portRange{22, 22}, true, false}}
+	for _, p := range m.sshPorts {
+		out = append(out, portRangeProto{portRange{p, p}, true, false})
+	}
+	for _, n := range m.nodes {
+		out = append(out, portRangeProto{portRange{uint16(n.port), uint16(n.port)}, true, true})
+		if n.certHTTP {
+			out = append(out, portRangeProto{portRange{80, 80}, true, false})
+		}
+	}
+	for _, r := range m.extraOpen {
+		out = append(out, portRangeProto{portRange{r.From, r.To}, r.TCP, r.UDP})
+	}
+	return out
+}
+
+// scanPorts looks at what listens and whether the machine has a firewall of
+// its own, and marks the rules for rewriting when either changed.
+func (m *Manager) scanPorts() {
+	mode := m.cfg.FirewallMode()
+	if mode == "off" {
+		return
+	}
+	other := ""
+	if mode == "auto" {
+		if ufwEnabled() {
+			other = "ufw"
+		} else if data, err := m.nft.List("chains"); err == nil {
+			other = otherFirewall(data)
+		}
+	}
+	var (
+		ls  []listener
+		ssh []uint16
+		eph portRange
+	)
+	if other == "" {
+		ls, ssh, eph = m.listeners(), m.sshConfig(), m.ephemeral()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if other != "" {
+		if m.firewall {
+			m.firewall, m.dirty = false, true
+		}
+		if note := "other:" + other; m.firewallNote != note {
+			m.firewallNote = note
+			log.WithField("firewall", other).Info("Shield: the machine has its own firewall, which keeps deciding which ports are open (set Shield.Firewall to on to let V2bX decide)")
+		}
+		return
+	}
+	m.sshPorts = ssh
+	// What listens, kept apart from the nodes' ports: a node that goes away
+	// takes its port with it at once, not at the next scan.
+	tcp, udp, _ := portPolicy(ls, nil, eph)
+	_, _, closed := portPolicy(ls, m.alwaysOpen(), eph)
+	if !m.firewall || !slices.Equal(tcp, m.listenTCP) || !slices.Equal(udp, m.listenUDP) {
+		m.firewall, m.listenTCP, m.listenUDP, m.dirty = true, tcp, udp, true
+	}
+	p := m.params()
+	if note := "on " + rangesText(p.OpenTCP) + " " + rangesText(p.OpenUDP); m.firewallNote != note {
+		m.firewallNote = note
+		log.WithFields(log.Fields{"tcp": rangesText(p.OpenTCP), "udp": rangesText(p.OpenUDP)}).
+			Info("Shield: port firewall on; only these ports take new connections from the internet")
+	}
+	if note := strings.Join(closed, ", "); note != m.closedNote {
+		m.closedNote = note
+		if note != "" {
+			log.WithField("closed", note).Warn("Shield: closed to the internet: programs listening on ports no node uses. To open one, add it to Shield.OpenPorts")
+		}
+	}
+}
+
+func rangesText(rs []portRange) string {
+	parts := make([]string, len(rs))
+	for i, r := range rs {
+		parts[i] = r.String()
+	}
+	return strings.Join(parts, ",")
+}
+
+// ── What survives a restart ───────────────────────────────────────────
+
+type savedState struct {
+	Trusted  []savedTrust         `json:"trusted"`
+	Offenses map[string]*offense  `json:"offenses"`
+	Bans     map[string]time.Time `json:"bans"`
+	// Busy: CDN and relay edges the kernel learned (see rules.go).
+	Busy []string `json:"busy,omitempty"`
+}
+
+type savedTrust struct {
+	Addr     string `json:"addr"`
+	Shared   bool   `json:"shared,omitempty"`
+	LastSeen int64  `json:"last_seen"`
+}
+
+func (m *Manager) save() {
+	if m.statePath == "" {
+		return
+	}
+	st := savedState{Offenses: map[string]*offense{}, Bans: map[string]time.Time{}}
+	m.trusted.Range(func(k, v any) bool {
+		e := v.(*trustEntry)
+		e.mu.Lock()
+		shared := e.shared
+		e.mu.Unlock()
+		st.Trusted = append(st.Trusted, savedTrust{Addr: k.(netip.Addr).String(), Shared: shared, LastSeen: e.lastSeen.Load()})
+		return true
+	})
+	m.mu.Lock()
+	for a, o := range m.book.offenses {
+		st.Offenses[a.String()] = o
+	}
+	for a, until := range m.book.active {
+		st.Bans[a.String()] = until
+	}
+	m.mu.Unlock()
+	for _, name := range []string{"busy4", "busy6"} {
+		if data, err := m.nft.List("set", "inet", table, name); err == nil {
+			elems, _ := parseSet(data)
+			for _, e := range elems {
+				st.Busy = append(st.Busy, e.addr.String())
+			}
+		}
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	tmp := m.statePath + ".tmp"
+	if err = os.WriteFile(tmp, data, 0600); err == nil {
+		err = os.Rename(tmp, m.statePath)
+	}
+	if err != nil {
+		log.WithError(err).Debug("Shield: saving state failed")
+	}
+}
+
+// restore loads the saved state and gives the kernel back the trust and
+// bans it carried. Called before the loop starts.
+func (m *Manager) restore() {
+	if m.statePath == "" {
+		return
+	}
+	data, err := os.ReadFile(m.statePath)
+	if err != nil {
+		return
+	}
+	var st savedState
+	if json.Unmarshal(data, &st) != nil {
+		log.Warn("Shield: saved state unreadable; starting fresh")
+		return
+	}
+	now := m.now()
+	trust := map[int][]netip.Addr{}
+	known := map[int][]netip.Addr{}
+	for _, t := range st.Trusted {
+		a, err := netip.ParseAddr(t.Addr)
+		if err != nil || !public(a) {
+			continue
+		}
+		age := now.Sub(time.Unix(t.LastSeen, 0))
+		if age > knownFor {
+			continue
+		}
+		e := &trustEntry{shared: t.Shared}
+		if t.Shared {
+			e.nUsers = sharedUsers
+		}
+		e.lastSeen.Store(t.LastSeen)
+		e.knownAt, e.flushedAt = now.Unix(), now.Unix()
+		m.trusted.Store(a, e)
+		window := time.Duration(m.cfg.TrustMinutes) * time.Minute
+		if t.Shared {
+			window = sharedTrust
+		}
+		if left := window - age; left > time.Minute {
+			trust[int(left/time.Second)] = append(trust[int(left/time.Second)], a)
+		}
+		if left := knownFor - age; left > time.Minute {
+			// Grouped by the day, not the second: fewer, larger statements.
+			secs := int(left/(24*time.Hour)+1) * int(24*time.Hour/time.Second)
+			known[secs] = append(known[secs], a)
+		}
+	}
+	for s, o := range st.Offenses {
+		if a, err := netip.ParseAddr(s); err == nil && o != nil {
+			m.book.offenses[a] = o
+		}
+	}
+	bans := map[int][]netip.Addr{}
+	for s, until := range st.Bans {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !until.After(now.Add(time.Minute)) {
+			continue
+		}
+		m.book.active[a] = until
+		secs := int(until.Sub(now) / time.Second)
+		bans[secs] = append(bans[secs], a)
+	}
+	var busy []netip.Addr
+	for _, s := range st.Busy {
+		if a, err := netip.ParseAddr(s); err == nil && public(a) {
+			busy = append(busy, a)
+		}
+	}
+	m.pendingRestore = func() string {
+		var b strings.Builder
+		// Half the kernel's time: it was learned before the restart.
+		b.WriteString(refresh("busy", busy, int(3*time.Hour/time.Second)))
+		for secs, addrs := range trust {
+			b.WriteString(refresh("trust", addrs, secs))
+		}
+		for secs, addrs := range known {
+			b.WriteString(refresh("known", addrs, secs))
+		}
+		for secs, addrs := range bans {
+			b.WriteString(refresh("ban", addrs, secs))
+		}
+		return b.String()
+	}()
+}
+
+var errUnsupported = errors.New("not supported on this system")

@@ -1,0 +1,114 @@
+//go:build linux
+
+package shield
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// listeners finds the sockets the internet can reach and who owns them.
+// V2bX's own sockets are not looked up (it holds by far the most file
+// descriptors): an inode no other process holds is V2bX's.
+func listeners() []listener {
+	var tcp, udp []procSocket
+	for _, f := range []struct {
+		path string
+		udp  bool
+	}{{"/proc/net/tcp", false}, {"/proc/net/tcp6", false}, {"/proc/net/udp", true}, {"/proc/net/udp6", true}} {
+		data, err := os.ReadFile(f.path)
+		if err != nil {
+			continue
+		}
+		if f.udp {
+			udp = append(udp, parseProcNet(string(data), true)...)
+		} else {
+			tcp = append(tcp, parseProcNet(string(data), false)...)
+		}
+	}
+	wanted := map[uint64]bool{}
+	for _, s := range append(tcp, udp...) {
+		if s.inode != 0 {
+			wanted[s.inode] = true
+		}
+	}
+	owner := map[uint64]string{}
+	self := strconv.Itoa(os.Getpid())
+	pids, _ := filepath.Glob("/proc/[0-9]*")
+	for _, dir := range pids {
+		if len(owner) == len(wanted) {
+			break
+		}
+		pid := filepath.Base(dir)
+		if pid == self {
+			continue
+		}
+		fds, err := os.ReadDir(dir + "/fd")
+		if err != nil {
+			continue
+		}
+		name := ""
+		for _, fd := range fds {
+			link, err := os.Readlink(dir + "/fd/" + fd.Name())
+			if err != nil || !strings.HasPrefix(link, "socket:[") {
+				continue
+			}
+			inode, err := strconv.ParseUint(strings.TrimSuffix(link[len("socket:["):], "]"), 10, 64)
+			if err != nil || !wanted[inode] {
+				continue
+			}
+			if name == "" {
+				comm, _ := os.ReadFile(dir + "/comm")
+				name = strings.TrimSpace(string(comm))
+				if pid == "1" {
+					name = "systemd"
+				}
+				if name == "" {
+					name = "?"
+				}
+			}
+			owner[inode] = name
+		}
+	}
+	out := make([]listener, 0, len(tcp)+len(udp))
+	for _, s := range tcp {
+		out = append(out, listener{port: s.port, program: owner[s.inode], kernel: s.inode == 0})
+	}
+	for _, s := range udp {
+		out = append(out, listener{udp: true, port: s.port, program: owner[s.inode], kernel: s.inode == 0})
+	}
+	return out
+}
+
+func sshConfigPorts() []uint16 {
+	var ports []uint16
+	files, _ := filepath.Glob("/etc/ssh/sshd_config.d/*.conf")
+	for _, path := range append([]string{"/etc/ssh/sshd_config"}, files...) {
+		if data, err := os.ReadFile(path); err == nil {
+			ports = append(ports, parseSSHPorts(string(data))...)
+		}
+	}
+	return ports
+}
+
+func ephemeralPorts() portRange {
+	data, _ := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	return parseEphemeral(string(data))
+}
+
+// ufwEnabled: ufw on iptables-legacy, which nft does not show.
+func ufwEnabled() bool {
+	data, err := os.ReadFile("/etc/ufw/ufw.conf")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && strings.TrimSpace(k) == "ENABLED" && strings.EqualFold(strings.Trim(strings.TrimSpace(v), `"'`), "yes") {
+			return true
+		}
+	}
+	return false
+}

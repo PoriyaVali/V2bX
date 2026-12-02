@@ -6,6 +6,10 @@
   "DNS": {
     "Mode": "auto"
   },
+  "Shield": {
+    "Firewall": "auto",
+    "OpenPorts": []
+  },
   "Cores": [
     {
       "Type": "sing",
