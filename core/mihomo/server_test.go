@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	mrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -92,15 +93,28 @@ func handshakeServer(t *testing.T, cert *conf.CertConfig) string {
 	return l.Addr().String()
 }
 
+// freePort picks a port free on TCP and UDP below the kernel's ephemeral
+// range (32768 and up). A port the kernel hands out for ":0" can be handed out
+// again to another test's outgoing connection while a node replaces its
+// listener (Sudoku and Snell close and bind again), failing that bind.
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, e := net.Listen("tcp", "127.0.0.1:0")
-	if e != nil {
-		t.Fatal(e)
+	for range 200 {
+		p := 20000 + int(mrand.Int32N(12000))
+		l, e := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+		if e != nil {
+			continue
+		}
+		pc, e := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+		_ = l.Close()
+		if e != nil {
+			continue
+		}
+		_ = pc.Close()
+		return p
 	}
-	p := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
-	return p
+	t.Fatal("no free port below the ephemeral range")
+	return 0
 }
 func fixture(t *testing.T, protocol string, users []panel.UserInfo) (*Core, *panel.NodeInfo, *conf.Options) {
 	t.Helper()

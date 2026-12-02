@@ -45,6 +45,12 @@ limited; lockdown admits only known addresses; re-render keeps bans; full
 Start/SetNode/Trust/Status/Unban/Stop path, table removed on Stop, state
 saved. Full release-tag build and cmd tests: see the PR.
 
+CI fix in the same PR: core/mihomo/server_test.go freePort now picks ports
+below the ephemeral range. CI failed TestMembershipChangesKeepOtherUsersConnected
+/sudoku with EADDRINUSE: Sudoku replaces its listener by close and bind, and
+the ":0" port was handed to another test's outgoing connection in between.
+Test-only; `go test -race ./core/mihomo` PASS locally.
+
 Remaining risks: not yet run on a production node. A UDP service on a port in
 the ephemeral range run by an unrecognised program needs Shield.OpenPorts. A
 program listening publicly that is not in keptPrograms is closed (logged with
