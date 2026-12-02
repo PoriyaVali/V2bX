@@ -49,7 +49,10 @@ CI fix in the same PR: core/mihomo/server_test.go freePort now picks ports
 below the ephemeral range. CI failed TestMembershipChangesKeepOtherUsersConnected
 /sudoku with EADDRINUSE: Sudoku replaces its listener by close and bind, and
 the ":0" port was handed to another test's outgoing connection in between.
-Test-only; `go test -race ./core/mihomo` PASS locally.
+Test-only; `go test -race ./core/mihomo` PASS locally. CI then reported a
+data race in TestInnerConnectionsReachOnlyConfiguredEndpoints: the test set
+innerBudget/innerRate while copies from its earlier relays still ran. Its
+relay helper now waits for the tunnel to finish; -race -count=5 PASS.
 
 Remaining risks: not yet run on a production node. A UDP service on a port in
 the ephemeral range run by an unrecognised program needs Shield.OpenPorts. A

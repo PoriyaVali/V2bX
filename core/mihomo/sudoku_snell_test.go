@@ -285,17 +285,29 @@ func TestInnerConnectionsReachOnlyConfiguredEndpoints(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// relay returns once the tunnel has finished with the connection: its
+	// copies read innerBudget and innerRate, which the test changes below.
 	relay := func(inner map[string]bool, payload []byte) (time.Duration, error) {
 		local, remote := net.Pipe()
-		defer local.Close()
 		m := metadata(t, target)
 		m.Type = C.INNER
-		go (&nodeTunnel{node: n, inner: inner}).HandleTCPConn(remote, m)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			(&nodeTunnel{node: n, inner: inner}).HandleTCPConn(remote, m)
+		}()
 		_ = local.SetDeadline(time.Now().Add(10 * time.Second))
 		begin := time.Now()
 		go func() { _, _ = local.Write(payload) }()
 		_, e := io.ReadFull(local, make([]byte, len(payload)))
-		return time.Since(begin), e
+		elapsed := time.Since(begin)
+		_ = local.Close()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the tunnel kept the connection after the client closed it")
+		}
+		return elapsed, e
 	}
 	if _, e := relay(nil, []byte("not configured")); e == nil {
 		t.Fatal("an unconfigured endpoint was reached")
