@@ -1,6 +1,8 @@
 package shield
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -76,11 +78,41 @@ func TestRenderLockdownLetsOnlyKnownAddressesIn(t *testing.T) {
 func TestRefreshAndRemoveSplitFamilies(t *testing.T) {
 	addrs := []netip.Addr{netip.MustParseAddr("203.0.113.5"), netip.MustParseAddr("2001:db8::5")}
 	s := refresh("ban", addrs, 60)
-	if !strings.Contains(s, "ban4 { 203.0.113.5 timeout 60s }") || !strings.Contains(s, "ban6 { 2001:db8::5 timeout 60s }") {
+	if !strings.Contains(s, "ban4 { 203.0.113.5 timeout 60s }") || !strings.Contains(s, "ban6 { 2001:db8:: timeout 60s }") {
 		t.Fatal(s)
 	}
-	if r := remove("trust", addrs); !strings.Contains(r, "delete element inet v2bx_shield trust6 { 2001:db8::5 }") {
+	if r := remove("trust", addrs); !strings.Contains(r, "delete element inet v2bx_shield trust6 { 2001:db8:: }") {
 		t.Fatal(r)
+	}
+}
+
+// One IPv6 subscriber holds a whole /64: the sets key it by that /64, so
+// rotating through it neither escapes a ban nor loses a user's trust.
+func TestIPv6IsKeyedByItsSlash64(t *testing.T) {
+	for in, want := range map[string]string{
+		"2001:db8:1:2:aaaa::1": "2001:db8:1:2::",
+		"203.0.113.9":          "203.0.113.9",
+		"::ffff:203.0.113.9":   "::ffff:203.0.113.9",
+	} {
+		if got := key(netip.MustParseAddr(in)).String(); got != want {
+			t.Errorf("key(%s) = %s, want %s", in, got, want)
+		}
+	}
+	s := render(params{Ban: true, BanSeconds: 60, Rate: 1, Burst: 1, MaxConn: 1, Trap: true, ScanSeconds: 60})
+	for _, want := range []string{
+		"ip6 saddr & ffff:ffff:ffff:ffff:: @ban6",
+		"ip6 saddr & ffff:ffff:ffff:ffff:: @trust6 return",
+		"add @flood6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit",
+		"add @conn6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count",
+		"add @scan6 { ip6 saddr & ffff:ffff:ffff:ffff:: timeout",
+		"ip6 saddr @allow6 return",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(s, "ip6 saddr & ffff:ffff:ffff:ffff:: @allow6") {
+		t.Error("the allow list is matched by /64; it holds whatever the admin wrote")
 	}
 }
 
@@ -255,17 +287,17 @@ func TestReviewLengthensRepeatBansAndUnbansUsers(t *testing.T) {
 	bad, user := netip.MustParseAddr("203.0.113.9"), netip.MustParseAddr("198.51.100.7")
 	isUser := func(a netip.Addr) bool { return a == user }
 	now := time.Unix(1_000_000, 0)
-	raise, unban, fresh := b.review(now, []element{{bad, 600}, {user, 600}}, 600, 86400, isUser)
+	raise, unban, fresh := b.review(now, []element{{addr: bad, timeout: 600}, {addr: user, timeout: 600}}, 600, 86400, isUser)
 	if fresh != 1 || len(raise) != 0 || !slices.Equal(unban, []netip.Addr{user}) {
 		t.Fatalf("first: raise=%v unban=%v fresh=%d", raise, unban, fresh)
 	}
 	// Seen again while banned: not new.
-	if _, _, fresh = b.review(now.Add(time.Minute), []element{{bad, 600}}, 600, 86400, isUser); fresh != 0 {
+	if _, _, fresh = b.review(now.Add(time.Minute), []element{{addr: bad, timeout: 600}}, 600, 86400, isUser); fresh != 0 {
 		t.Fatal("counted twice")
 	}
 	// Expired, then banned again by the kernel: second offense, four times.
 	b.review(now.Add(11*time.Minute), nil, 600, 86400, isUser)
-	raise, _, fresh = b.review(now.Add(12*time.Minute), []element{{bad, 600}}, 600, 86400, isUser)
+	raise, _, fresh = b.review(now.Add(12*time.Minute), []element{{addr: bad, timeout: 600}}, 600, 86400, isUser)
 	if fresh != 1 || !slices.Equal(raise[2400], []netip.Addr{bad}) {
 		t.Fatalf("second: raise=%v fresh=%d", raise, fresh)
 	}
@@ -362,8 +394,8 @@ func testManager(t *testing.T, cfg conf.ShieldConfig, nft *fakeNft) *Manager {
 func TestManagerOpensNodePortsAndClosesTheRest(t *testing.T) {
 	nft := &fakeNft{}
 	m := testManager(t, conf.ShieldConfig{OpenPorts: []string{"5000-5100/udp"}}, nft)
-	SetNode("a", 8443, "vless", "http")
-	SetNode("b", 5353, "mdns", "")
+	SetNode("a", 8443, "vless", "http", "")
+	SetNode("b", 5353, "mdns", "", "")
 	m.scanPorts()
 	p := m.params()
 	if !p.Firewall {
@@ -473,5 +505,218 @@ func TestRenderWithoutConnectionCap(t *testing.T) {
 	}
 	if s := render(params{Rate: 1, Burst: 1, MaxConn: 7}); !strings.Contains(s, "ct count over 7") {
 		t.Fatal(s)
+	}
+}
+
+func TestRenderScannerTrap(t *testing.T) {
+	p := params{Rate: 1, Burst: 1, MaxConn: 1, Trap: true, ScanSeconds: 86400, Ephemeral: portRange{32768, 60999},
+		LitTCP: []portRange{{22, 22}, {443, 443}}, LitUDP: []portRange{{443, 443}}, SSH: []portRange{{22, 22}, {2222, 2222}}}
+	s := render(p)
+	for _, want := range []string{
+		"guard ct state new ip saddr @scan4 jump scanner",
+		"scanner meta l4proto { tcp, udp } th dport @sshports return",
+		`scanner icmp type echo-request counter name "scanned" drop`,
+		"add element inet v2bx_shield sshports { 22, 2222 }",
+		"add element inet v2bx_shield lit_tcp { 22, 443 }",
+		"th dport 32768-60999 return",
+		"add @hits4 { ip saddr limit rate over 3/day burst 3 packets } add @scan4 { ip saddr timeout 86400s }",
+		"meta nfproto ipv4 add @scan4 { ip saddr timeout 86400s }",
+		"tcp flags & ack == ack return",
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q", want)
+		}
+	}
+	// A known user behind the scanner's address (carrier NAT) still gets in.
+	if i := strings.Index(s, "scanner ip saddr @known4 return"); i < 0 || i > strings.Index(s, `scanner meta l4proto { tcp, udp } counter name "scanned" drop`) {
+		t.Fatal("known users are dropped with the scanner sharing their address")
+	}
+	// Strangers only: trusted addresses return before anything is counted.
+	if strings.Index(s, "watch ip saddr @trust4 return") > strings.Index(s, "add @seen4") {
+		t.Fatal("trust checked after counting")
+	}
+	off := render(params{Rate: 1, Burst: 1, MaxConn: 1})
+	if strings.Contains(off, "@scan4 {") || strings.Contains(off, "add @seen4") || !strings.Contains(off, `badflags counter name "invalid" drop`) {
+		t.Fatal("trap off still bans scanners, or stopped dropping bad flags")
+	}
+}
+
+func TestLitAndSSHPorts(t *testing.T) {
+	ls := []listener{{port: 443}, {port: 3306, program: "mysqld"}, {udp: true, port: 50000}, {udp: true, port: 53, program: "dnsmasq"}, {port: 2200, program: "sshd"}}
+	tcp, udp := litPorts(ls, []portRangeProto{{portRange{8443, 8443}, true, true}}, portRange{32768, 60999})
+	if want := []portRange{{443, 443}, {2200, 2200}, {3306, 3306}, {8443, 8443}}; !slices.Equal(tcp, want) {
+		t.Fatalf("tcp %v", tcp)
+	}
+	if want := []portRange{{53, 53}, {8443, 8443}}; !slices.Equal(udp, want) {
+		t.Fatalf("udp %v", udp)
+	}
+	if got := sshPortsOf(ls, []uint16{2222}); !slices.Equal(got, []portRange{{22, 22}, {2200, 2200}, {2222, 2222}}) {
+		t.Fatal(got)
+	}
+}
+
+func TestManagerScannerTrapFollowsTheScan(t *testing.T) {
+	m := testManager(t, conf.ShieldConfig{Firewall: "off"}, &fakeNft{})
+	if m.params().Trap {
+		t.Fatal("trap on before the first scan")
+	}
+	SetNode("a", 8443, "vless", "", "")
+	m.scanPorts()
+	p := m.params()
+	if !p.Trap || p.Firewall {
+		t.Fatalf("trap=%v firewall=%v with Firewall off", p.Trap, p.Firewall)
+	}
+	if !inRanges(p.LitTCP, 8443) || !inRanges(p.LitUDP, 8443) || !inRanges(p.LitTCP, 3306) || !inRanges(p.SSH, 2222) {
+		t.Fatalf("lit %v %v ssh %v", p.LitTCP, p.LitUDP, p.SSH)
+	}
+	no := false
+	m2 := testManager(t, conf.ShieldConfig{BlockScanners: &no}, &fakeNft{})
+	m2.scanPorts()
+	if m2.params().Trap {
+		t.Fatal("BlockScanners false ignored")
+	}
+}
+
+func TestManagerTrustLiftsScannerBan(t *testing.T) {
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	Trust("203.0.113.8", "u")
+	m.flushTrust(m.now())
+	if !strings.Contains(nft.all(), "delete element inet v2bx_shield scan4 { 203.0.113.8 }") {
+		t.Fatal(nft.all())
+	}
+}
+
+func TestManagerScannersSurviveRestart(t *testing.T) {
+	nft := &fakeNft{lists: map[string]string{"set inet v2bx_shield scan4": `{"nftables":[{"set":{"name":"scan4","elem":[{"elem":{"val":"203.0.113.44","timeout":86400,"expires":7200}}]}}]}`}}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	m.save()
+	m2, _ := newManager(conf.ShieldConfig{}, m.statePath, nft, func() pressure { return pressure{} })
+	m2.restore()
+	if !strings.Contains(m2.pendingRestore, "scan4 { 203.0.113.44 timeout 7") {
+		t.Fatal(m2.pendingRestore)
+	}
+}
+
+func TestReviewDoesNotRecountALongerKernelBan(t *testing.T) {
+	b := newBanBook()
+	a := netip.MustParseAddr("203.0.113.50")
+	now := time.Unix(1_000_000, 0)
+	never := func(netip.Addr) bool { return false }
+	// Banned for an hour in defend mode; normal bans last 10 minutes.
+	if _, _, fresh := b.review(now, []element{{addr: a, timeout: 3600, expires: 3590}}, 600, 86400, never); fresh != 1 {
+		t.Fatal(fresh)
+	}
+	if _, _, fresh := b.review(now.Add(20*time.Minute), []element{{addr: a, timeout: 3600, expires: 2390}}, 600, 86400, never); fresh != 0 {
+		t.Fatal("a ban still in the kernel counted as new again")
+	}
+}
+
+func TestManagerTrustCoversTheUsersSlash64(t *testing.T) {
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	Trust("2001:db8:7:7::1", "u")
+	if !m.trustedNow(netip.MustParseAddr("2001:db8:7:7:ffff::9"), m.now()) {
+		t.Fatal("a new address in the user's /64 is not trusted")
+	}
+	if m.trustedNow(netip.MustParseAddr("2001:db8:7:8::1"), m.now()) {
+		t.Fatal("the next /64 is trusted too")
+	}
+	m.flushTrust(m.now())
+	if !strings.Contains(nft.all(), "trust6 { 2001:db8:7:7:: timeout") {
+		t.Fatal(nft.all())
+	}
+}
+
+func TestManagerKeepsTheLastScanWhenSocketsAreUnreadable(t *testing.T) {
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{Firewall: "on"}, nft)
+	m.scanPorts()
+	before := m.params()
+	m.listeners = func() []listener { return nil }
+	m.dirty = false
+	m.scanPorts()
+	after := m.params()
+	if m.dirty || !slices.Equal(before.OpenTCP, after.OpenTCP) || !slices.Equal(before.LitTCP, after.LitTCP) {
+		t.Fatalf("an unreadable socket list changed the ports: %v -> %v", before.LitTCP, after.LitTCP)
+	}
+}
+
+// The panel checks every node's port; a node it lists that is not running
+// yet is a port nothing listens on. Its addresses are always allowed.
+func TestManagerAllowsThePanel(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Panel.Example.com:8443/": "panel.example.com",
+		"panel.example.com":               "panel.example.com",
+		"http://[2001:db8::1]:80":         "2001:db8::1",
+		"":                                "",
+	} {
+		if got := panelHost(in); got != want {
+			t.Errorf("panelHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	fail := false
+	m.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if fail {
+			return nil, errors.New("resolver down")
+		}
+		if host != "panel.example.com" {
+			t.Errorf("looked up %q", host)
+		}
+		return []netip.Addr{netip.MustParseAddr("198.51.100.20"), netip.MustParseAddr("10.0.0.5")}, nil
+	}
+	SetNode("a", 8443, "vless", "", "https://panel.example.com")
+	SetNode("b", 9443, "vless", "", "203.0.113.30")
+	now := m.now()
+	m.resolvePanels(now)
+	allow := m.params().Allow
+	for _, want := range []string{"198.51.100.20/32", "203.0.113.30/32"} {
+		if !slices.Contains(allow, netip.MustParsePrefix(want)) {
+			t.Fatalf("%s not allowed: %v", want, allow)
+		}
+	}
+	if !strings.Contains(render(m.params()), "allow4 { ") || !strings.Contains(render(m.params()), "198.51.100.20") {
+		t.Fatal("the panel is not in the allow set")
+	}
+	fail = true
+	m.resolvePanels(now.Add(resolveEvery))
+	if !slices.Contains(m.params().Allow, netip.MustParsePrefix("198.51.100.20/32")) {
+		t.Fatal("a failed lookup dropped the panel")
+	}
+	RemoveNode("a")
+	RemoveNode("b")
+	m.resolvePanels(now.Add(2 * resolveEvery))
+	if len(m.panelIPs) != 0 {
+		t.Fatal("a panel no node uses stays allowed: ", m.panelIPs)
+	}
+}
+
+func TestUfwBlockedNodePorts(t *testing.T) {
+	rules := `
+### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in
+-A ufw-user-input -p tcp --dport 22 -j ACCEPT
+### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow any 8443 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow udp 5000:5100 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow tcp 9443 0.0.0.0/0 any 198.51.100.7 in
+### tuple ### deny udp 7443 0.0.0.0/0 any 0.0.0.0/0 in
+`
+	ls := []listener{
+		{port: 443}, {port: 443, udp: true}, // Hysteria beside a TCP node: UDP shut
+		{port: 8443}, {port: 8443, udp: true},
+		{port: 5050, udp: true},
+		{port: 9443},                    // open to one address only
+		{port: 7443, udp: true},         // denied
+		{port: 3306, program: "mysqld"}, // not a node port: not ours to report
+	}
+	nodes := map[int]bool{443: true, 8443: true, 5050: true, 9443: true, 7443: true}
+	got := ufwBlocked(rules, `DEFAULT_INPUT_POLICY="DROP"`, ls, nodes)
+	if want := []string{"443/udp", "7443/udp", "9443/tcp"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := ufwBlocked(rules, `DEFAULT_INPUT_POLICY="ACCEPT"`, ls, nodes); got != nil {
+		t.Fatalf("an accepting ufw blocks %v", got)
 	}
 }

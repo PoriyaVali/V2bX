@@ -47,6 +47,12 @@ type ShieldConfig struct {
 	Firewall string `json:"Firewall"`
 	// OpenPorts are kept open as well: "8080", "8080/tcp", "5000-5100/udp".
 	OpenPorts []string `json:"OpenPorts"`
+	// BlockScanners bans scanner bots: an address that knocks on four ports
+	// where nothing listens within a day, or sends a TCP packet no real
+	// stack sends, may open no new connection to any port but SSH for
+	// MaxBanHours. Users, shared addresses and CDN edges are never counted.
+	// Default on.
+	BlockScanners *bool `json:"BlockScanners"`
 	// Hardening raises the kernel's SYN backlog, connection tracking table
 	// and SYN cookies when they are below what a flood needs; it never lowers
 	// a setting. Default on.
@@ -55,6 +61,7 @@ type ShieldConfig struct {
 
 func (s ShieldConfig) Enabled() bool          { return s.Enable == nil || *s.Enable }
 func (s ShieldConfig) HardeningEnabled() bool { return s.Hardening == nil || *s.Hardening }
+func (s ShieldConfig) ScannersBlocked() bool  { return s.BlockScanners == nil || *s.BlockScanners }
 
 // FirewallMode is Firewall normalised: "auto", "on" or "off".
 func (s ShieldConfig) FirewallMode() string {

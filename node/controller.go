@@ -128,7 +128,7 @@ func (c *Controller) setInfo(info *panel.NodeInfo) {
 			certMode = c.Options.CertConfig.CertMode
 		}
 		// Keyed by the controller, not the tag: a reload can change the tag.
-		shield.SetNode(c.shieldKey(), info.Common.ServerPort, info.Type, certMode)
+		shield.SetNode(c.shieldKey(), info.Common.ServerPort, info.Type, certMode, c.apiClient.APIHost)
 	}
 }
 

@@ -46,7 +46,27 @@ type params struct {
 	// NoConnCap leaves out the per-address connection cap, for kernels and
 	// nft versions that refuse a ct count in a set.
 	NoConnCap bool
+	// Trap bans scanners: an address that knocks on scanDistinct+1 distinct
+	// ports where nothing listens (LitTCP and LitUDP hold where something
+	// does), outside the Ephemeral range, within a day, or that sends a TCP
+	// packet no real stack sends. A scanner may open no new connection to
+	// any port but SSH for ScanSeconds.
+	Trap           bool
+	LitTCP, LitUDP []portRange
+	SSH            []portRange
+	Ephemeral      portRange
+	ScanSeconds    int
 }
+
+// scanDistinct dark ports a day are forgiven (a mistyped port, a client
+// retrying another); the next one marks a scanner.
+const scanDistinct = 3
+
+// v6Key is how an IPv6 address is counted, banned and trusted: by its /64,
+// which one subscriber holds (a home line, a phone). A single address would
+// let anyone with a /64 change address on every attempt and never be banned.
+// The allow list alone matches whole addresses.
+const v6Key = "ip6 saddr & ffff:ffff:ffff:ffff::"
 
 type portRange struct{ from, to uint16 }
 
@@ -91,15 +111,24 @@ var setDefs = []string{
 	"flood6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; size 131072; }",
 	"conn4 { type ipv4_addr; flags dynamic; size 131072; }",
 	"conn6 { type ipv6_addr; flags dynamic; size 131072; }",
+	"scan4 { type ipv4_addr; flags timeout; size 262144; }",
+	"scan6 { type ipv6_addr; flags timeout; size 262144; }",
+	"seen4 { type ipv4_addr . inet_proto . inet_service; flags dynamic,timeout; timeout 1d; size 262144; }",
+	"seen6 { type ipv6_addr . inet_proto . inet_service; flags dynamic,timeout; timeout 1d; size 262144; }",
+	"hits4 { type ipv4_addr; flags dynamic,timeout; timeout 1d; size 131072; }",
+	"hits6 { type ipv6_addr; flags dynamic,timeout; timeout 1d; size 131072; }",
+	"lit_tcp { type inet_service; flags interval; }",
+	"lit_udp { type inet_service; flags interval; }",
+	"sshports { type inet_service; flags interval; }",
 	"open_tcp { type inet_service; flags interval; }",
 	"open_udp { type inet_service; flags interval; }",
 }
 
-var counters = []string{"banned", "invalid", "new", "flood", "conncap", "lockdown", "closed"}
+var counters = []string{"banned", "invalid", "new", "flood", "conncap", "lockdown", "closed", "scan", "scanned"}
 
 // Sets refilled on every rendering. The ban, trust and known sets are not:
 // they carry state the rendering must not lose.
-var refilled = []string{"tports", "uports", "exempt", "allow4", "allow6", "flood4", "flood6", "conn4", "conn6", "open_tcp", "open_udp"}
+var refilled = []string{"tports", "uports", "exempt", "allow4", "allow6", "flood4", "flood6", "conn4", "conn6", "open_tcp", "open_udp", "lit_tcp", "lit_udp", "sshports"}
 
 func elements(ports []int) string {
 	ports = slices.Clone(ports)
@@ -127,9 +156,15 @@ func render(p params) string {
 	w("add chain inet %s raw { type filter hook prerouting priority -300; policy accept; }", table)
 	w("add chain inet %s guard { type filter hook prerouting priority -150; policy accept; }", table)
 	w("add chain inet %s input { type filter hook input priority 10; policy accept; }", table)
+	// Before every filter chain (ufw's and iptables' sit at 0, firewalld's at
+	// 10): one that drops a probe first would hide it from the trap.
+	w("add chain inet %s watch { type filter hook input priority -10; policy accept; }", table)
 	w("add chain inet %s rawcheck", table)
 	w("add chain inet %s check", table)
-	for _, c := range []string{"raw", "guard", "input", "rawcheck", "check"} {
+	w("add chain inet %s tcpcheck", table)
+	w("add chain inet %s badflags", table)
+	w("add chain inet %s scanner", table)
+	for _, c := range []string{"raw", "guard", "input", "watch", "rawcheck", "check", "tcpcheck", "badflags", "scanner"} {
 		w("flush chain inet %s %s", table, c)
 	}
 	for _, s := range refilled {
@@ -148,7 +183,7 @@ func render(p params) string {
 			v6 = append(v6, prefix.String())
 		}
 	}
-	for name, ranges := range map[string][]portRange{"open_tcp": p.OpenTCP, "open_udp": p.OpenUDP} {
+	for name, ranges := range map[string][]portRange{"open_tcp": p.OpenTCP, "open_udp": p.OpenUDP, "lit_tcp": p.LitTCP, "lit_udp": p.LitUDP, "sshports": p.SSH} {
 		if merged := mergeRanges(ranges); len(merged) > 0 {
 			parts := make([]string, len(merged))
 			for i, r := range merged {
@@ -164,8 +199,32 @@ func render(p params) string {
 		w("add element inet %s allow6 { %s }", table, strings.Join(v6, ", "))
 	}
 	rule := func(chain, body string) { w("add rule inet %s %s %s", table, chain, body) }
+	rule("raw", `iifname "lo" return`)
+	rule("raw", "meta l4proto tcp jump tcpcheck")
+	rule("guard", `iifname "lo" return`)
+	trusted := func(chain string) {
+		rule(chain, "ip saddr @allow4 return")
+		rule(chain, "ip6 saddr @allow6 return")
+		for _, set := range []string{"trust", "known", "busy"} {
+			rule(chain, "ip saddr @"+set+"4 return")
+			rule(chain, "ip6 saddr & ffff:ffff:ffff:ffff:: @"+set+"6 return")
+		}
+	}
+	if p.Trap {
+		// A scanner opens nothing new but an SSH session (so an admin who
+		// scanned their own server keeps a way in) and gets no answer to a
+		// ping. Replies to the server's own connections are established and
+		// pass: a wrong ban never cuts traffic already flowing. A user who
+		// shares the address (carrier NAT) and is known still gets in.
+		rule("guard", "ct state new ip saddr @scan4 jump scanner")
+		rule("guard", "ct state new ip6 saddr & ffff:ffff:ffff:ffff:: @scan6 jump scanner")
+		trusted("scanner")
+		rule("scanner", "meta l4proto { tcp, udp } th dport @sshports return")
+		rule("scanner", `meta l4proto { tcp, udp } counter name "scanned" drop`)
+		rule("scanner", `icmp type echo-request counter name "scanned" drop`)
+		rule("scanner", `icmpv6 type echo-request counter name "scanned" drop`)
+	}
 	for _, pair := range [][2]string{{"raw", "rawcheck"}, {"guard", "check"}} {
-		rule(pair[0], `iifname "lo" return`)
 		rule(pair[0], "tcp dport @tports jump "+pair[1])
 		rule(pair[0], "udp dport @uports jump "+pair[1])
 	}
@@ -174,11 +233,55 @@ func render(p params) string {
 		rule(chain, "ip6 saddr @allow6 return")
 	}
 	rule("rawcheck", `ip saddr @ban4 counter name "banned" drop`)
-	rule("rawcheck", `ip6 saddr @ban6 counter name "banned" drop`)
-	// Scanners' probes: no real stack sends these.
-	rule("rawcheck", `tcp flags & (fin|syn) == (fin|syn) counter name "invalid" drop`)
-	rule("rawcheck", `tcp flags & (syn|rst) == (syn|rst) counter name "invalid" drop`)
-	rule("rawcheck", `tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 counter name "invalid" drop`)
+	rule("rawcheck", `ip6 saddr & ffff:ffff:ffff:ffff:: @ban6 counter name "banned" drop`)
+
+	// Probes no real stack sends, on every port: nmap's NULL, FIN and Xmas
+	// scans, SYN with FIN or RST. Their sender is a scanner. Nearly every
+	// packet carries ACK and leaves after the first rule.
+	rule("tcpcheck", "tcp flags & ack == ack return")
+	rule("tcpcheck", "ip saddr @allow4 return")
+	rule("tcpcheck", "ip6 saddr @allow6 return")
+	for _, f := range []string{
+		"tcp flags & (fin|syn) == (fin|syn)",
+		"tcp flags & (syn|rst) == (syn|rst)",
+		"tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0",
+		"tcp flags & (fin|ack) == fin",
+	} {
+		rule("tcpcheck", f+" goto badflags")
+	}
+	// Dropped from everyone; marked a scanner unless a user vouches for it.
+	for _, set := range []string{"trust", "known", "busy"} {
+		rule("badflags", "ip saddr @"+set+`4 counter name "invalid" drop`)
+		rule("badflags", "ip6 saddr & ffff:ffff:ffff:ffff:: @"+set+`6 counter name "invalid" drop`)
+	}
+	if p.Trap {
+		rule("badflags", fmt.Sprintf(`meta nfproto ipv4 add @scan4 { ip saddr timeout %ds } counter name "invalid" drop`, p.ScanSeconds))
+		rule("badflags", fmt.Sprintf(`meta nfproto ipv6 add @scan6 { ip6 saddr & ffff:ffff:ffff:ffff:: timeout %ds } counter name "invalid" drop`, p.ScanSeconds))
+	}
+	rule("badflags", `counter name "invalid" drop`)
+
+	// The trap: knocking on ports where nothing listens. Only unicast NEW
+	// tcp/udp from strangers counts; never the ephemeral range (a late reply
+	// to the server's own expired flow lands there), traceroute or DHCP.
+	if p.Trap {
+		rule("watch", `iifname "lo" return`)
+		rule("watch", "ct state != new return")
+		rule("watch", "meta pkttype != host return")
+		rule("watch", "meta l4proto != { tcp, udp } return")
+		trusted("watch")
+		rule("watch", "tcp dport @lit_tcp return")
+		rule("watch", "udp dport @lit_udp return")
+		rule("watch", fmt.Sprintf("th dport %d-%d return", p.Ephemeral.from, p.Ephemeral.to))
+		rule("watch", "udp dport 33434-33534 return")
+		rule("watch", "udp sport 67 udp dport 68 return")
+		rule("watch", "udp sport 547 udp dport 546 return")
+		for _, f := range [][2]string{{"4", "ip saddr"}, {"6", v6Key}} {
+			rule("watch", fmt.Sprintf("%s . meta l4proto . th dport @seen%s return", f[1], f[0]))
+			rule("watch", fmt.Sprintf("add @seen%s { %s . meta l4proto . th dport }", f[0], f[1]))
+			rule("watch", fmt.Sprintf(`add @hits%s { %s limit rate over %d/day burst %d packets } add @scan%s { %s timeout %ds } counter name "scan"`,
+				f[0], f[1], scanDistinct, scanDistinct, f[0], f[1], p.ScanSeconds))
+		}
+	}
 
 	rule("check", `ct state invalid counter name "invalid" drop`)
 	// A connection that has carried real traffic (2000 packets from the
@@ -186,32 +289,32 @@ func render(p params) string {
 	// whose users the core sees by their forwarded address and so can never
 	// vouch for the edge itself. Matches once per connection.
 	rule("check", fmt.Sprintf("ct state established ct original packets %d update @busy4 { ip saddr }", busyPackets))
-	rule("check", fmt.Sprintf("ct state established ct original packets %d update @busy6 { ip6 saddr }", busyPackets))
+	rule("check", fmt.Sprintf("ct state established ct original packets %d update @busy6 { ip6 saddr & ffff:ffff:ffff:ffff:: }", busyPackets))
 	rule("check", "ct state != new return")
 	rule("check", `counter name "new"`)
 	rule("check", "ip saddr @trust4 return")
-	rule("check", "ip6 saddr @trust6 return")
+	rule("check", "ip6 saddr & ffff:ffff:ffff:ffff:: @trust6 return")
 	rule("check", "ip saddr @busy4 return")
-	rule("check", "ip6 saddr @busy6 return")
+	rule("check", "ip6 saddr & ffff:ffff:ffff:ffff:: @busy6 return")
 	// MDNS ports receive the public resolvers' queries: many, from few
 	// addresses, every one a new flow. Limiting them would cut every user.
 	rule("check", "th dport @exempt return")
 	if p.Lockdown {
 		rule("check", "ip saddr @known4 return")
-		rule("check", "ip6 saddr @known6 return")
+		rule("check", "ip6 saddr & ffff:ffff:ffff:ffff:: @known6 return")
 		rule("check", `counter name "lockdown" drop`)
 	}
-	for _, f := range [][2]string{{"4", "ip"}, {"6", "ip6"}} {
-		limit := fmt.Sprintf("add @flood%s { %s saddr limit rate over %d/second burst %d packets }", f[0], f[1], p.Rate, p.Burst)
+	for _, f := range [][2]string{{"4", "ip saddr"}, {"6", v6Key}} {
+		limit := fmt.Sprintf("add @flood%s { %s limit rate over %d/second burst %d packets }", f[0], f[1], p.Rate, p.Burst)
 		if p.Ban {
-			rule("check", fmt.Sprintf(`%s add @ban%s { %s saddr timeout %ds } counter name "flood" drop`, limit, f[0], f[1], p.BanSeconds))
+			rule("check", fmt.Sprintf(`%s add @ban%s { %s timeout %ds } counter name "flood" drop`, limit, f[0], f[1], p.BanSeconds))
 		} else {
 			rule("check", limit+` counter name "flood" drop`)
 		}
 	}
-	for _, f := range [][2]string{{"4", "ip"}, {"6", "ip6"}} {
+	for _, f := range [][2]string{{"4", "ip saddr"}, {"6", v6Key}} {
 		if !p.NoConnCap {
-			rule("check", fmt.Sprintf(`add @conn%s { %s saddr ct count over %d } counter name "conncap" drop`, f[0], f[1], p.MaxConn))
+			rule("check", fmt.Sprintf(`add @conn%s { %s ct count over %d } counter name "conncap" drop`, f[0], f[1], p.MaxConn))
 		}
 	}
 	if p.Firewall {
@@ -236,6 +339,17 @@ func render(p params) string {
 	return b.String()
 }
 
+// key is what the sets hold for an address: itself for IPv4, its /64 for
+// IPv6. One IPv6 subscriber gets a whole /64 and can rotate through it, so a
+// limit or a ban per address would never hold.
+func key(a netip.Addr) netip.Addr {
+	if a.Is6() && !a.Is4In6() {
+		p, _ := a.Prefix(64)
+		return p.Addr()
+	}
+	return a
+}
+
 func setFor(base string, a netip.Addr) string {
 	if a.Is4() {
 		return base + "4"
@@ -249,6 +363,7 @@ func setFor(base string, a netip.Addr) string {
 func refresh(base string, addrs []netip.Addr, seconds int) string {
 	var b strings.Builder
 	for _, a := range addrs {
+		a = key(a)
 		set := setFor(base, a)
 		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", table, set, a)
 		fmt.Fprintf(&b, "delete element inet %s %s { %s }\n", table, set, a)
@@ -261,6 +376,7 @@ func refresh(base string, addrs []netip.Addr, seconds int) string {
 func remove(base string, addrs []netip.Addr) string {
 	var b strings.Builder
 	for _, a := range addrs {
+		a = key(a)
 		set := setFor(base, a)
 		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", table, set, a)
 		fmt.Fprintf(&b, "delete element inet %s %s { %s }\n", table, set, a)

@@ -190,7 +190,7 @@ GOEXPERIMENT=jsonv2 go build -v -o V2bX \
 - **مسدودسازی آدرس‌های خصوصی:** کاربر به سرویس‌های خود سرور و شبکهٔ داخلی آن نمی‌رسد.
 - **سایت پوششی:** کاوشگر یک سایت واقعی می‌بیند، نه خطای پروکسی. ([توضیحات](docs/censorship-countermeasures.md) · [امنیت سایت پوششی](docs/cover-site-security.md))
 - **مسدودسازی کشور** با GeoIP روی هستهٔ Sing.
-- **سپر حمله:** دفع خودکار فلود، اسکن و حمله‌های از کار انداختن سرور، و بستن خودکار پورت‌های بی‌استفاده. ([بخش سپر حمله](#️-سپر-حمله))
+- **سپر حمله:** دفع خودکار فلود، مسدود کردن ربات‌های اسکنر، حمله‌های از کار انداختن سرور، و بستن خودکار پورت‌های بی‌استفاده. ([بخش سپر حمله](#️-سپر-حمله))
 
 ### شبکه و پایداری
 
@@ -366,6 +366,9 @@ V2bX خودش از نودها در برابر حمله دفاع می‌کند؛ 
 
 - **دفع فلود:** آدرسی که سریع‌تر از حد اتصال تازه بسازد (۲۰ در ثانیه) یا بیش از ۴۰۰ اتصال هم‌زمان باز کند، مسدود می‌شود. تکرار حمله مسدودی طولانی‌تری دارد (۱۰ دقیقه، ۴۰ دقیقه، … تا ۲۴ ساعت). بسته‌های آدرس مسدود پیش از ثبت در جدول اتصال‌ها دور ریخته می‌شوند.
 - **بستن خودکار پورت‌ها:** فقط پورت نودها (TCP و UDP روی همهٔ هسته‌ها)، SSH، وب‌سرورها، برنامه‌های پروکسی و VPN دیگر روی سرور، پورت 80 برای گواهی HTTP و `OpenPorts` باز می‌مانند. هر برنامهٔ دیگری که روی اینترنت گوش بدهد (مثل پایگاه داده) بسته و با نامش در گزارش ثبت می‌شود. اگر سرور فایروال خودش را دارد (ufw، firewalld)، کنار می‌ایستد.
+- **مسدود کردن ربات‌های اسکنر:** آدرسی که در یک روز روی چهار پورت مختلف که هیچ برنامه‌ای پشتش نیست در بزند، یا بستهٔ TCP دست‌کاری‌شدهٔ اسکنرها (NULL، FIN، Xmas) بفرستد، به‌عنوان اسکنر مسدود می‌شود: جز SSH به هیچ پورتی اتصال تازه نمی‌سازد و جواب پینگ نمی‌گیرد. کاربران، CDNها و `AllowList` هیچ‌وقت شمرده نمی‌شوند و تکرار یک پورت اشتباه کسی را مسدود نمی‌کند. با `"BlockScanners": false` خاموش می‌شود.
+- **IPv6:** مسدودی، حدها و اعتماد برای کل /64 هر آدرس IPv6 اعمال می‌شود، پس عوض کردن آدرس درون همان /64 راه فرار نیست.
+- **پنل همیشه مجاز:** آدرس پنل (از `ApiHost`) هیچ‌وقت محدود یا مسدود نمی‌شود تا بررسی پورت پنل همیشه کار کند.
 - **قطع نکردن مشترک‌ها:** آدرسی که کاربری از آن وارد شده، آدرسی که چند کاربر مشترک دارند (NAT اپراتور موبایل، رله) و لبه‌های CDN مثل Cloudflare هیچ‌وقت محدود نمی‌شوند.
 - **سخت‌تر شدن هنگام حمله:** با تشخیص حمله، حدها سه برابر سخت‌تر می‌شوند. اگر منابع سرور (توصیف‌گر فایل، جدول اتصال‌ها، حافظه) رو به اتمام باشد، فقط کاربران شناخته‌شده اتصال تازه می‌سازند تا حمله سرور را از کار نیندازد و نیاز به ریستارت نباشد. اتصال‌های برقرار قطع نمی‌شوند.
 
@@ -447,7 +450,7 @@ Afterwards, `v2bx menu` manages the service and `v2bx update` upgrades it (`v2bx
 - Panel block rules and a private-address block, applied to every connection and every UDP datagram.
 - A built-in DNS forwarder that switches to TCP while UDP queries are being lost ([docs/smart-dns.md](docs/smart-dns.md)).
 - Automatic TLS certificates, a cover site for active probes, and hot config reload.
-- An attack shield: floods and attempts to exhaust the server are banned automatically, unused ports are closed, and subscribers, shared addresses and CDN edges are never limited ([docs/shield.md](docs/shield.md)).
+- An attack shield: floods and attempts to exhaust the server are banned automatically, scanner bots are banned after knocking on empty ports, unused ports are closed, IPv6 is handled per /64, and subscribers, shared addresses and CDN edges are never limited ([docs/shield.md](docs/shield.md)).
 - Every node type the panel creates is tested end to end on every core that serves it, with Mihomo, sing-box and Xray clients.
 
 **Cores.** Tables 3 to 5 above show which protocols, transports and management features each core has. Two cores differ from the rest:
