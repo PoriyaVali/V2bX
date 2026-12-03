@@ -3,6 +3,7 @@
 package shield
 
 import (
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -221,4 +222,285 @@ func TestKernelE2EManager(t *testing.T) {
 	if _, err := os.Stat(state); err != nil {
 		t.Fatal("state not saved: ", err)
 	}
+}
+
+// TestKernelE2EScanners: the scanner trap against real traffic.
+func TestKernelE2EScanners(t *testing.T) {
+	cli := os.Getenv("SHIELD_E2E")
+	if cli == "" {
+		t.Skip("set SHIELD_E2E (see TestKernelE2E)")
+	}
+	for _, port := range []int{8443, 22} {
+		ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() { time.Sleep(10 * time.Second); c.Close() }()
+			}
+		}()
+	}
+	nft := execNft{}
+	defer nft.Apply("delete table inet " + table + "\n")
+	p := params{TCPPorts: []int{8443}, UDPPorts: []int{8443}, Rate: 50, Burst: 100, MaxConn: 400, BanSeconds: 60, Ban: true,
+		Trap: true, LitTCP: []portRange{{22, 22}, {8443, 8443}}, LitUDP: []portRange{{8443, 8443}},
+		SSH: []portRange{{22, 22}}, Ephemeral: portRange{32768, 60999}, ScanSeconds: 600}
+	if err := nft.Apply(render(p)); err != nil {
+		t.Fatal(err)
+	}
+	knock := func(src string, ports ...int) {
+		t.Helper()
+		var list []string
+		for _, p := range ports {
+			list = append(list, strconv.Itoa(p))
+		}
+		script := `
+import socket, sys
+src = sys.argv[1]
+for p in sys.argv[2].split(","):
+    s = socket.socket(); s.settimeout(0.3); s.bind((src, 0))
+    try: s.connect(("203.0.113.1", int(p)))
+    except OSError: pass
+    s.close()
+`
+		if out, err := exec.Command("ip", "netns", "exec", cli, "python3", "-c", script, src, strings.Join(list, ",")).CombinedOutput(); err != nil {
+			t.Fatalf("knock: %v: %s", err, out)
+		}
+	}
+	connects := func(src string, port int) bool {
+		t.Helper()
+		script := `
+import socket, sys
+s = socket.socket(); s.settimeout(1); s.bind((sys.argv[1], 0))
+try: s.connect(("203.0.113.1", int(sys.argv[2]))); print("yes")
+except OSError: print("no")
+`
+		out, err := exec.Command("ip", "netns", "exec", cli, "python3", "-c", script, src, strconv.Itoa(port)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("connect: %v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out)) == "yes"
+	}
+	scanner := func(addr string) bool {
+		data, err := nft.List("set", "inet", table, "scan4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(data), `"`+addr+`"`)
+	}
+
+	knock("203.0.113.7", 1001, 1002, 1003)
+	if scanner("203.0.113.7") {
+		t.Fatal("banned after three dark ports")
+	}
+	knock("203.0.113.6", 1001, 1001, 1001, 1001, 1001, 1001)
+	knock("203.0.113.5", 40001, 40002, 40003, 40004, 40005)
+	if err := nft.Apply(refresh("trust", []netip.Addr{mustAddr("203.0.113.3")}, 600)); err != nil {
+		t.Fatal(err)
+	}
+	knock("203.0.113.3", 1001, 1002, 1003, 1004, 1005, 1006)
+	for _, a := range []string{"203.0.113.6", "203.0.113.5", "203.0.113.3"} {
+		if scanner(a) {
+			t.Fatalf("%s banned (one port again and again, the ephemeral range, or trusted)", a)
+		}
+	}
+	if !connects("203.0.113.7", 8443) {
+		t.Fatal("node port refused before the ban")
+	}
+	knock("203.0.113.7", 1004)
+	if !scanner("203.0.113.7") {
+		t.Fatal("not banned after a fourth dark port")
+	}
+	if connects("203.0.113.7", 8443) {
+		t.Fatal("a banned scanner reached the node port")
+	}
+	if !connects("203.0.113.7", 22) {
+		t.Fatal("a banned scanner lost SSH")
+	}
+	if exec.Command("ip", "netns", "exec", cli, "ping", "-c1", "-W1", "-I", "203.0.113.7", "203.0.113.1").Run() == nil {
+		t.Fatal("a banned scanner got an answer to its ping")
+	}
+	if exec.Command("ip", "netns", "exec", cli, "ping", "-c1", "-W1", "-I", "203.0.113.6", "203.0.113.1").Run() != nil {
+		t.Fatal("ping from a stranger got no answer")
+	}
+	// A known user sharing a scanner's address (carrier NAT) still gets in.
+	if err := nft.Apply(refresh("scan", []netip.Addr{mustAddr("203.0.113.4")}, 600) + refresh("known", []netip.Addr{mustAddr("203.0.113.4")}, 600)); err != nil {
+		t.Fatal(err)
+	}
+	if !connects("203.0.113.4", 8443) {
+		t.Fatal("a known user was dropped with the scanner sharing their address")
+	}
+	t.Log("trap: fourth dark port bans; repeats, ephemeral ports and users never do; SSH stays open, pings go unanswered")
+
+	// The server's own connection to a banned address still works: replies
+	// are never dropped.
+	srv := exec.Command("ip", "netns", "exec", cli, "python3", "-c", `
+import socket
+l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+l.bind(("203.0.113.7", 9999)); l.listen(1)
+c, _ = l.accept(); c.sendall(c.recv(100)); c.close()
+`)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Process.Kill()
+	time.Sleep(300 * time.Millisecond)
+	c, err := net.DialTimeout("tcp", "203.0.113.7:9999", 2*time.Second)
+	if err != nil {
+		t.Fatal("the server could not reach a banned address: ", err)
+	}
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = c.Write([]byte("ping"))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("reply from a banned address dropped: %v", err)
+	}
+	c.Close()
+	t.Log("replies from a banned scanner to the server's own connection pass")
+
+	// An nmap Xmas probe (FIN, PSH, URG) to the node port marks a scanner.
+	xmas := `
+import socket, struct, sys
+src, dst = sys.argv[1], "203.0.113.1"
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b)//2), b))
+    s = (s >> 16) + (s & 0xffff); s += s >> 16
+    return ~s & 0xffff
+hdr = struct.pack("!HHIIBBHHH", 40000, 8443, 1, 0, 5 << 4, 0x29, 1024, 0, 0)
+pseudo = socket.inet_aton(src) + socket.inet_aton(dst) + struct.pack("!BBH", 0, 6, len(hdr))
+hdr = hdr[:16] + struct.pack("!H", csum(pseudo + hdr)) + hdr[18:]
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP); s.bind((src, 0))
+s.sendto(hdr, (dst, 0))
+`
+	if out, err := exec.Command("ip", "netns", "exec", cli, "python3", "-c", xmas, "203.0.113.8").CombinedOutput(); err != nil {
+		t.Fatalf("xmas: %v: %s", err, out)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if !scanner("203.0.113.8") {
+		t.Fatal("an Xmas probe did not mark a scanner")
+	}
+	t.Log("Xmas probe: dropped and its sender banned")
+	s, err := Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("\n" + s)
+}
+
+// TestKernelE2EIPv6 needs the client namespace to hold 2001:db8:1:5::a,
+// 2001:db8:1:5::b, 2001:db8:1:6::a and 2001:db8:1:7::2, the server
+// 2001:db8:1::1. A ban, a flood limit or trust holds for the whole /64.
+func TestKernelE2EIPv6(t *testing.T) {
+	cli := os.Getenv("SHIELD_E2E")
+	if cli == "" {
+		t.Skip("set SHIELD_E2E (see TestKernelE2E)")
+	}
+	for _, port := range []int{8443, 22} {
+		ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() { time.Sleep(10 * time.Second); c.Close() }()
+			}
+		}()
+	}
+	nft := execNft{}
+	defer nft.Apply("delete table inet " + table + "\n")
+	p := params{TCPPorts: []int{8443}, UDPPorts: []int{8443}, Rate: 50, Burst: 100, MaxConn: 400, BanSeconds: 60, Ban: true,
+		Trap: true, LitTCP: []portRange{{22, 22}, {8443, 8443}}, LitUDP: []portRange{{8443, 8443}},
+		SSH: []portRange{{22, 22}}, Ephemeral: portRange{32768, 60999}, ScanSeconds: 600}
+	if err := nft.Apply(render(p)); err != nil {
+		t.Fatal(err)
+	}
+	inSet := func(set, addr string) bool {
+		data, err := nft.List("set", "inet", table, set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(data), `"`+addr+`"`)
+	}
+	// What userspace writes lands in the kernel as the /64.
+	if err := nft.Apply(refresh("ban", []netip.Addr{mustAddr("2001:db8:1:9::99")}, 600)); err != nil {
+		t.Fatal(err)
+	}
+	if !inSet("ban6", "2001:db8:1:9::") {
+		t.Fatal("ban6 does not hold the /64")
+	}
+	if err := nft.Apply(remove("ban", []netip.Addr{mustAddr("2001:db8:1:9::1")})); err != nil || inSet("ban6", "2001:db8:1:9::") {
+		t.Fatal("unbanning another address of the /64 left the ban: ", err)
+	}
+	if ln, err := net.Listen("tcp6", "[::1]:0"); err != nil {
+		t.Skip("no IPv6 in this kernel; only the sets were checked")
+	} else {
+		ln.Close()
+	}
+	run := func(src, ports string) string {
+		t.Helper()
+		script := `
+import socket, sys
+src = sys.argv[1]
+for p in sys.argv[2].split(","):
+    s = socket.socket(socket.AF_INET6); s.settimeout(0.5); s.bind((src, 0))
+    try: s.connect(("2001:db8:1::1", int(p))); print("yes")
+    except OSError: print("no")
+    s.close()
+`
+		out, err := exec.Command("ip", "netns", "exec", cli, "python3", "-c", script, src, ports).CombinedOutput()
+		if err != nil {
+			t.Fatalf("connect: %v: %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	connects := func(src string, port int) bool { return run(src, strconv.Itoa(port)) == "yes" }
+
+	if !connects("2001:db8:1:5::b", 8443) {
+		t.Fatal("node port refused before the ban")
+	}
+	// Two dark ports from each of two addresses in one /64: four in all.
+	run("2001:db8:1:5::a", "1001,1002")
+	run("2001:db8:1:5::b", "1003,1004")
+	if !inSet("scan6", "2001:db8:1:5::") {
+		t.Fatal("rotating inside a /64 escaped the scanner trap")
+	}
+	if connects("2001:db8:1:5::a", 8443) || connects("2001:db8:1:5::c", 8443) {
+		t.Fatal("an address in a banned /64 reached the node port")
+	}
+	if !connects("2001:db8:1:5::a", 22) {
+		t.Fatal("a banned /64 lost SSH")
+	}
+	if !connects("2001:db8:1:6::a", 8443) {
+		t.Fatal("the neighbouring /64 was banned too")
+	}
+
+	// Trust from one address covers the user's next address.
+	if err := nft.Apply(refresh("trust", []netip.Addr{mustAddr("2001:db8:1:7::1")}, 600)); err != nil {
+		t.Fatal(err)
+	}
+	run("2001:db8:1:7::2", "1001,1002,1003,1004,1005")
+	if inSet("scan6", "2001:db8:1:7::") {
+		t.Fatal("a trusted /64 was banned")
+	}
+
+	// A ban written by userspace for one address holds for its /64.
+	if err := nft.Apply(refresh("ban", []netip.Addr{mustAddr("2001:db8:1:6::99")}, 600)); err != nil {
+		t.Fatal(err)
+	}
+	if connects("2001:db8:1:6::a", 8443) {
+		t.Fatal("a ban on 2001:db8:1:6::99 did not cover 2001:db8:1:6::a")
+	}
+	t.Log("IPv6: scanner trap, trust and bans all hold per /64")
 }

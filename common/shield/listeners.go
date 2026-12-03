@@ -247,3 +247,40 @@ func otherFirewall(data []byte) string {
 	}
 	return ""
 }
+
+// litPorts is where something listens, whatever it is, plus always: the
+// ports a knock on is not a scan. A UDP socket in the ephemeral range is left
+// out (the trap never counts that range, and V2bX opens one per relayed flow).
+func litPorts(ls []listener, always []portRangeProto, ephemeral portRange) (tcp, udp []portRange) {
+	for _, r := range always {
+		if r.tcp {
+			tcp = append(tcp, r.portRange)
+		}
+		if r.udp {
+			udp = append(udp, r.portRange)
+		}
+	}
+	for _, l := range ls {
+		if !l.udp {
+			tcp = append(tcp, portRange{l.port, l.port})
+		} else if l.port < ephemeral.from || l.port > ephemeral.to {
+			udp = append(udp, portRange{l.port, l.port})
+		}
+	}
+	return mergeRanges(tcp), mergeRanges(udp)
+}
+
+// sshPortsOf: 22, sshd_config's ports, and wherever sshd or dropbear
+// listens. A banned scanner may still open these.
+func sshPortsOf(ls []listener, configured []uint16) []portRange {
+	out := []portRange{{22, 22}}
+	for _, p := range configured {
+		out = append(out, portRange{p, p})
+	}
+	for _, l := range ls {
+		if !l.udp && (strings.HasPrefix(l.program, "sshd") || strings.HasPrefix(l.program, "dropbear")) {
+			out = append(out, portRange{l.port, l.port})
+		}
+	}
+	return mergeRanges(out)
+}

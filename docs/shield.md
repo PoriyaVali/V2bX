@@ -18,7 +18,9 @@ ICMP that keeps paths working are never dropped.
 **Before connection tracking** (so a flood never fills the kernel's tables):
 
 - Banned addresses are dropped.
-- TCP packets no real stack sends (SYN+FIN, SYN+RST, no flags) are dropped.
+- TCP packets no real stack sends, on any port, are dropped: nmap's NULL, FIN
+  and Xmas probes, SYN with FIN or RST. Their sender is banned as a scanner
+  (below) unless a user signed in from it.
 
 **New connections to a node port**, from an address no user has signed in from:
 
@@ -42,7 +44,28 @@ ICMP that keeps paths working are never dropped.
 Anything else listening (a database, an open DNS resolver, a test server) is
 closed and logged with its program name:
 `Shield: closed to the internet: ... closed="3306/tcp (mysqld)"`. Listeners are
-looked at again every 30 seconds.
+looked at again every 30 seconds; the kernel is asked for listening sockets
+only (sock_diag), so a node with tens of thousands of connections pays about a
+millisecond for it.
+
+**Scanner bots** look for servers by knocking on many ports. Where nothing
+listens, no real client has a reason to knock:
+
+- An address that knocks on a fourth port where nothing listens within a day
+  is banned as a scanner. Only distinct ports count, so retrying one mistyped
+  port never bans anyone.
+- Ports anything listens on (whatever the program, even one the port firewall
+  closes), node ports, SSH and `OpenPorts` are never counted; neither are the
+  ephemeral range (late replies to the server's own connections land there),
+  traceroute, DHCP, broadcasts, or addresses users signed in from, CDN edges and
+  `AllowList`.
+- A banned scanner opens no new connection to any port but SSH (so an admin who
+  scanned their own server keeps a way in) and gets no answer to a ping, for
+  `MaxBanHours`. Replies to connections the server made pass, and a known user
+  sharing the address (a carrier's NAT) still gets in. A user signing in from it
+  lifts the ban.
+- This works whether or not the port firewall is on, beside ufw or firewalld
+  too. `"BlockScanners": false` turns it off.
 
 By default (`"Firewall": "auto"`) the port firewall steps aside when the
 machine already has one (ufw, firewalld, an input chain that drops by default),
@@ -65,6 +88,11 @@ The limits apply to strangers only. Trust is learned, not configured:
   sign in and make it trusted first.
 - What the shield learned survives a restart (`/etc/V2bX/shield-state.json`).
 
+**IPv6.** An IPv6 subscriber holds a whole /64 and can rotate through its
+addresses at will. Bans, limits, the scanner trap and trust all apply to the
+/64, so rotating escapes no ban and a user's next address is trusted too.
+`AllowList` entries are matched as written.
+
 ## It tightens itself during an attack
 
 The shield samples its counters and the machine every 10 seconds.
@@ -85,6 +113,10 @@ The shield samples its counters and the machine every 10 seconds.
   RAM). It never lowers a setting.
 
 ## What it cannot do
+
+A scanner that spreads its knocks over many addresses, each touching fewer
+than four empty ports, or that knocks only on ports something listens on, is
+not caught: from the server it looks like ordinary visitors.
 
 No software on the server stops a flood bigger than the server's link: the
 packets fill the line before they reach the machine. Against that, only the
@@ -108,6 +140,7 @@ Every field is optional:
     "BanMinutes": 10,
     "MaxBanHours": 24,
     "TrustMinutes": 30,
+    "BlockScanners": true,
     "Hardening": true
   }
 }
@@ -119,13 +152,14 @@ Every field is optional:
   `"5000-5100/udp"`.
 - `AllowList`: addresses and networks never limited (monitoring, your relay
   servers).
+- `BlockScanners`: ban scanner bots (default on).
 - `Enable: false` turns the whole shield off. Changes take effect on restart.
 
 ## Commands
 
-- `V2bX shield status`: mode, open ports, bans, trusted addresses and dropped
-  packets.
-- `V2bX shield unban 203.0.113.7`: lift a ban now.
+- `V2bX shield status`: mode, open ports, bans, banned scanners, trusted
+  addresses and dropped packets.
+- `V2bX shield unban 203.0.113.7`: lift a ban or a scanner ban now.
 - `v2bx` menu, item 17: the same status.
 
 If V2bX was killed rather than stopped, its rules stay until it starts again

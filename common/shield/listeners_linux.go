@@ -9,23 +9,33 @@ import (
 	"strings"
 )
 
-// listeners finds the sockets the internet can reach and who owns them.
+// listeners finds the sockets the internet can reach and who owns them, or
+// nil when the kernel could not be asked (out of file descriptors, say): the
+// caller keeps what it knew rather than call every port closed.
 // V2bX's own sockets are not looked up (it holds by far the most file
 // descriptors): an inode no other process holds is V2bX's.
 func listeners() []listener {
-	var tcp, udp []procSocket
-	for _, f := range []struct {
-		path string
-		udp  bool
-	}{{"/proc/net/tcp", false}, {"/proc/net/tcp6", false}, {"/proc/net/udp", true}, {"/proc/net/udp6", true}} {
-		data, err := os.ReadFile(f.path)
-		if err != nil {
-			continue
+	tcp, udp, err := diagSockets()
+	if err != nil {
+		tcp, udp = nil, nil
+		read := 0
+		for _, f := range []struct {
+			path string
+			udp  bool
+		}{{"/proc/net/tcp", false}, {"/proc/net/tcp6", false}, {"/proc/net/udp", true}, {"/proc/net/udp6", true}} {
+			data, err := os.ReadFile(f.path)
+			if err != nil {
+				continue
+			}
+			read++
+			if f.udp {
+				udp = append(udp, parseProcNet(string(data), true)...)
+			} else {
+				tcp = append(tcp, parseProcNet(string(data), false)...)
+			}
 		}
-		if f.udp {
-			udp = append(udp, parseProcNet(string(data), true)...)
-		} else {
-			tcp = append(tcp, parseProcNet(string(data), false)...)
+		if read == 0 {
+			return nil
 		}
 	}
 	wanted := map[uint64]bool{}

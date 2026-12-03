@@ -1,6 +1,52 @@
 # AI work log and handoff
 
-## Active handoff - 2026-12-02 - Claude - Attack shield (common/shield); not released
+## Active handoff - 2026-12-03 - Claude - Shield: scanner bots, IPv6 /64, sock_diag; not released
+
+Owner asked to keep debugging and improving, and to block scanning by all
+bots. Implemented by Claude on top of v1.14.0 (dev_new ff6d78b). No Codex
+work is changed. Release notes: docs/releases/v1.15.0.md (not tagged).
+
+Files: common/shield/{rules,shield,bans,listeners,listeners_linux,admin}.go,
+new common/shield/sockdiag_linux.go and sockdiag_linux_test.go,
+common/shield/{shield_test,kernel_e2e_test}.go, conf/shield.go,
+docs/shield.md, README.md, docs/releases/v1.15.0.md.
+
+- Scanner trap (BlockScanners, default on): chain `watch` (input priority 5)
+  counts NEW unicast tcp/udp from strangers to ports in neither lit_tcp/lit_udp
+  (anything listening + node ports + SSH + OpenPorts) nor the ephemeral range;
+  traceroute and DHCP exempt. seen4/6 dedups (addr . proto . port, 1 d);
+  hits4/6 `limit rate over 3/day burst 3` adds to scan4/6 on the 4th distinct
+  port for MaxBanHours. Guard jumps `scanner` for scan-set NEW packets:
+  allow/trust/known/busy return, SSH ports return, tcp/udp and ICMP echo
+  dropped. Works with Firewall off or beside another firewall.
+- Bad TCP flags now on every port (chain tcpcheck, ACK fast path first);
+  sender added to scan set unless trust/known/busy.
+- IPv6 keyed by /64 everywhere except allow6 (`ip6 saddr & ffff:ffff:ffff:ffff::`
+  in rules; `key()` in refresh/remove/trust/trustedNow/restore).
+- Fix: banBook.review used `want` only; a longer kernel ban (defend mode,
+  restore) was counted as a fresh ban again when `want` ran out. Now uses
+  max(want, expires).
+- Low-end: listeners() asks sock_diag for LISTEN/unconnected sockets only;
+  /proc/net fallback. 9k sockets: ~160 ms -> ~1 ms per 30 s scan. A failed
+  read returns nil and scanPorts keeps the last scan (no mass "dark" ports).
+- Scan bans survive restart (savedState.Scanners); Unban and user sign-in
+  remove scan entries; status shows banned scanners and "scanners" drops.
+
+Validation (ran): go vet (linux, windows, darwin, freebsd, arm, mips64le),
+go test and -race for common/shield and conf, GOARCH=386 test, go build ./...,
+kernel e2e in netns: TestKernelE2E, Manager, Scanners (trap, repeats,
+ephemeral, trust, SSH open, ping unanswered, known user behind banned
+address, replies to server's own connection, Xmas probe), DiagSockets vs
+/proc. TestKernelE2EIPv6 checked kernel sets only and skipped the packet part:
+the test kernel has no IPv6.
+
+Risks: IPv6 packet path not run on a real IPv6 kernel. A brand-new user (not
+in trust/known) behind a carrier NAT address banned as a scanner cannot
+connect until the ban ends (MaxBanHours); users seen in the past week are
+exempt. Distributed or listening-port-only scanners are not caught. Not run on
+a production node under attack.
+
+## Handoff - 2026-12-02 - Claude - Attack shield (common/shield); released as v1.14.0
 
 Owner asked for automatic defence against attacks, including attacks meant to
 exhaust the server until it must be restarted, and for automatic closing of

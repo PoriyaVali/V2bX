@@ -108,6 +108,12 @@ type Manager struct {
 	firewall             bool
 	firewallNote         string // the last logged decision, to log changes only
 	closedNote           string
+	// The scanner trap: where anything listens (litTCP, litUDP), SSH, and
+	// the ephemeral range, from the last scan. Off until the first scan.
+	litTCP, litUDP []portRange
+	sshAll         []portRange
+	eph            portRange
+	litKnown       bool
 
 	sshPorts []uint16
 	// The machine, replaced in tests.
@@ -225,6 +231,7 @@ func (m *Manager) trust(ip, user string) {
 	if !ok || !public(a) {
 		return
 	}
+	a = key(a)
 	now := m.now().Unix()
 	v, ok := m.trusted.Load(a)
 	if !ok {
@@ -285,10 +292,18 @@ func (m *Manager) params() params {
 			exempt[n.port] = true
 		}
 	}
-	if p.Firewall {
+	if p.Firewall || m.litKnown {
 		tcp, udp, _ := portPolicy(nil, m.alwaysOpen(), portRange{})
-		p.OpenTCP = mergeRanges(append(tcp, m.listenTCP...))
-		p.OpenUDP = mergeRanges(append(udp, m.listenUDP...))
+		if p.Firewall {
+			p.OpenTCP = mergeRanges(append(slices.Clone(tcp), m.listenTCP...))
+			p.OpenUDP = mergeRanges(append(slices.Clone(udp), m.listenUDP...))
+		}
+		if m.litKnown && m.cfg.ScannersBlocked() {
+			p.Trap = true
+			p.LitTCP = mergeRanges(append(tcp, m.litTCP...))
+			p.LitUDP = mergeRanges(append(udp, m.litUDP...))
+			p.SSH, p.Ephemeral, p.ScanSeconds = m.sshAll, m.eph, m.cfg.MaxBanHours*3600
+		}
 	}
 	for port := range exempt {
 		p.Exempt = append(p.Exempt, port)
@@ -423,6 +438,7 @@ func (m *Manager) flushTrust(now time.Time) {
 	// A user signed in from it: whatever banned it was not worth cutting
 	// that user off (an attacker sharing a carrier's address, say).
 	script.WriteString(remove("ban", all))
+	script.WriteString(remove("scan", all))
 	if err := m.nft.Apply(script.String()); err != nil {
 		log.WithError(err).Debug("Shield: recording trusted addresses failed")
 	}
@@ -430,7 +446,7 @@ func (m *Manager) flushTrust(now time.Time) {
 
 // trustedNow: a user signed in from it within the trust time, or it is shared.
 func (m *Manager) trustedNow(a netip.Addr, now time.Time) bool {
-	v, ok := m.trusted.Load(a)
+	v, ok := m.trusted.Load(key(a))
 	if !ok {
 		return false
 	}
@@ -577,7 +593,7 @@ func (m *Manager) alwaysOpen() []portRangeProto {
 // its own, and marks the rules for rewriting when either changed.
 func (m *Manager) scanPorts() {
 	mode := m.cfg.FirewallMode()
-	if mode == "off" {
+	if mode == "off" && !m.cfg.ScannersBlocked() {
 		return
 	}
 	other := ""
@@ -588,16 +604,27 @@ func (m *Manager) scanPorts() {
 			other = otherFirewall(data)
 		}
 	}
-	var (
-		ls  []listener
-		ssh []uint16
-		eph portRange
-	)
-	if other == "" {
-		ls, ssh, eph = m.listeners(), m.sshConfig(), m.ephemeral()
+	ls, ssh, eph := m.listeners(), m.sshConfig(), m.ephemeral()
+	if ls == nil {
+		// The sockets could not be read (out of file descriptors in a
+		// flood, say). Nothing listening would close every port and make
+		// every visitor a scanner: keep what the last scan found.
+		log.Debug("Shield: listening sockets unreadable; keeping the last scan")
+		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	litTCP, litUDP := litPorts(ls, nil, eph)
+	sshAll := sshPortsOf(ls, ssh)
+	if !m.litKnown || !slices.Equal(litTCP, m.litTCP) || !slices.Equal(litUDP, m.litUDP) || !slices.Equal(sshAll, m.sshAll) || eph != m.eph {
+		if !m.litKnown && m.cfg.ScannersBlocked() {
+			log.Info("Shield: scanner trap on; addresses that knock on ports where nothing listens are banned")
+		}
+		m.litTCP, m.litUDP, m.sshAll, m.eph, m.litKnown, m.dirty = litTCP, litUDP, sshAll, eph, true, true
+	}
+	if mode == "off" {
+		return
+	}
 	if other != "" {
 		if m.firewall {
 			m.firewall, m.dirty = false, true
@@ -646,6 +673,8 @@ type savedState struct {
 	Bans     map[string]time.Time `json:"bans"`
 	// Busy: CDN and relay edges the kernel learned (see rules.go).
 	Busy []string `json:"busy,omitempty"`
+	// Scanners: banned scanner addresses and when their ban ends.
+	Scanners map[string]time.Time `json:"scanners,omitempty"`
 }
 
 type savedTrust struct {
@@ -680,6 +709,20 @@ func (m *Manager) save() {
 			elems, _ := parseSet(data)
 			for _, e := range elems {
 				st.Busy = append(st.Busy, e.addr.String())
+			}
+		}
+	}
+	now := m.now()
+	for _, name := range []string{"scan4", "scan6"} {
+		if data, err := m.nft.List("set", "inet", table, name); err == nil {
+			elems, _ := parseSet(data)
+			for _, e := range elems {
+				if e.expires > 60 {
+					if st.Scanners == nil {
+						st.Scanners = map[string]time.Time{}
+					}
+					st.Scanners[e.addr.String()] = now.Add(time.Duration(e.expires) * time.Second)
+				}
 			}
 		}
 	}
@@ -719,6 +762,7 @@ func (m *Manager) restore() {
 		if err != nil || !public(a) {
 			continue
 		}
+		a = key(a) // older versions saved whole IPv6 addresses
 		age := now.Sub(time.Unix(t.LastSeen, 0))
 		if age > knownFor {
 			continue
@@ -745,7 +789,7 @@ func (m *Manager) restore() {
 	}
 	for s, o := range st.Offenses {
 		if a, err := netip.ParseAddr(s); err == nil && o != nil {
-			m.book.offenses[a] = o
+			m.book.offenses[key(a)] = o
 		}
 	}
 	bans := map[int][]netip.Addr{}
@@ -754,6 +798,7 @@ func (m *Manager) restore() {
 		if err != nil || !until.After(now.Add(time.Minute)) {
 			continue
 		}
+		a = key(a)
 		m.book.active[a] = until
 		secs := int(until.Sub(now) / time.Second)
 		bans[secs] = append(bans[secs], a)
@@ -764,8 +809,20 @@ func (m *Manager) restore() {
 			busy = append(busy, a)
 		}
 	}
+	scanners := map[int][]netip.Addr{}
+	for s, until := range st.Scanners {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !public(a) || !until.After(now.Add(time.Minute)) {
+			continue
+		}
+		secs := int(until.Sub(now) / time.Second)
+		scanners[secs] = append(scanners[secs], a)
+	}
 	m.pendingRestore = func() string {
 		var b strings.Builder
+		for secs, addrs := range scanners {
+			b.WriteString(refresh("scan", addrs, secs))
+		}
 		// Half the kernel's time: it was learned before the restart.
 		b.WriteString(refresh("busy", busy, int(3*time.Hour/time.Second)))
 		for secs, addrs := range trust {

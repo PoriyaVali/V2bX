@@ -14,6 +14,7 @@ import (
 type element struct {
 	addr    netip.Addr
 	timeout int // seconds, 0 = none
+	expires int // seconds left, 0 = unknown
 }
 
 // parseSet reads `nft -j list set`.
@@ -48,11 +49,12 @@ func parseSet(data []byte) ([]element, error) {
 				Elem struct {
 					Val     string `json:"val"`
 					Timeout int    `json:"timeout"`
+					Expires int    `json:"expires"`
 				} `json:"elem"`
 			}
 			if json.Unmarshal(e, &timed) == nil {
 				if a, err := netip.ParseAddr(timed.Elem.Val); err == nil {
-					out = append(out, element{addr: a, timeout: timed.Elem.Timeout})
+					out = append(out, element{addr: a, timeout: timed.Elem.Timeout, expires: timed.Elem.Expires})
 				}
 			}
 		}
@@ -110,7 +112,9 @@ func (b *banBook) review(now time.Time, set []element, base, ceiling int, truste
 		o.Count++
 		o.Last = now
 		want := banSeconds(base, ceiling, o.Count)
-		b.active[e.addr] = now.Add(time.Duration(want) * time.Second)
+		// Known for as long as the kernel keeps it: a ban made longer than
+		// want (in defend mode, or restored) is not new again when want ends.
+		b.active[e.addr] = now.Add(time.Duration(max(want, e.expires)) * time.Second)
 		if want > e.timeout+5 {
 			raise[want] = append(raise[want], e.addr)
 		}
