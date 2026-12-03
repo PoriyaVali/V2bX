@@ -1,12 +1,19 @@
 # AI work log and handoff
 
-## Active handoff - 2026-12-03 - Claude - Shield: MDNS out of conntrack, lockdown breakdown, conntrack hash; not released
+## Active handoff - 2026-12-03 - Claude - Shield: MDNS out of conntrack, lockdown breakdown, conntrack hash; v1.15.0 release requested
 
 Owner reported MDNS (DNS tunnel) nodes pushing the shield into lockdown: the
 conntrack table fills with inbound UDP/53 queries (one 30 s entry each) and
 other nodes (TrustTunnel on 2053) lose new users. Implemented by Claude on
 dev_new 1e7b97b. No Codex work changed. Irboard PR #58 untouched. No tag,
 release or merge; one PR to dev_new.
+
+Release: afterwards the owner asked to publish a new version with the latest
+fixes. Plan: merge PR #39 into dev_new once its CI is green, then run Build
+and Release by hand on dev_new with tag v1.15.0, the body of
+docs/releases/v1.15.0.md as notes and skip_tests=false (as v1.14.0). The
+GitHub release v1.15.0 and that run are the record of the outcome; nothing
+here says it passed.
 
 Files: new common/shield/untrack.go and untrack_test.go;
 common/shield/{rules,shield,listeners_linux,platform_linux,platform_other}.go,
