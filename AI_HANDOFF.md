@@ -11,7 +11,7 @@ new common/shield/sockdiag_linux.go and sockdiag_linux_test.go,
 common/shield/{shield_test,kernel_e2e_test}.go, conf/shield.go,
 docs/shield.md, README.md, docs/releases/v1.15.0.md.
 
-- Scanner trap (BlockScanners, default on): chain `watch` (input priority 5)
+- Scanner trap (BlockScanners, default on): chain `watch` (input priority -10, before ufw/iptables/firewalld filters)
   counts NEW unicast tcp/udp from strangers to ports in neither lit_tcp/lit_udp
   (anything listening + node ports + SSH + OpenPorts) nor the ephemeral range;
   traceroute and DHCP exempt. seen4/6 dedups (addr . proto . port, 1 d);

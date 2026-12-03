@@ -254,6 +254,12 @@ func TestKernelE2EScanners(t *testing.T) {
 	if err := nft.Apply(render(p)); err != nil {
 		t.Fatal(err)
 	}
+	// The machine's own firewall drops closed ports first (ufw and iptables
+	// sit at priority 0): the trap must still see the knocks.
+	if err := nft.Apply("add table inet e2e_other\nadd chain inet e2e_other in { type filter hook input priority 0; policy accept; }\nadd rule inet e2e_other in tcp dport 1000-1010 drop\n"); err != nil {
+		t.Fatal(err)
+	}
+	defer nft.Apply("delete table inet e2e_other\n")
 	knock := func(src string, ports ...int) {
 		t.Helper()
 		var list []string

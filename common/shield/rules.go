@@ -156,7 +156,9 @@ func render(p params) string {
 	w("add chain inet %s raw { type filter hook prerouting priority -300; policy accept; }", table)
 	w("add chain inet %s guard { type filter hook prerouting priority -150; policy accept; }", table)
 	w("add chain inet %s input { type filter hook input priority 10; policy accept; }", table)
-	w("add chain inet %s watch { type filter hook input priority 5; policy accept; }", table)
+	// Before every filter chain (ufw's and iptables' sit at 0, firewalld's at
+	// 10): one that drops a probe first would hide it from the trap.
+	w("add chain inet %s watch { type filter hook input priority -10; policy accept; }", table)
 	w("add chain inet %s rawcheck", table)
 	w("add chain inet %s check", table)
 	w("add chain inet %s tcpcheck", table)
