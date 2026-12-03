@@ -2,6 +2,7 @@ package shield
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -283,4 +284,73 @@ func sshPortsOf(ls []listener, configured []uint16) []portRange {
 		}
 	}
 	return mergeRanges(out)
+}
+
+// ufwBlocked lists the node sockets ufw drops: "443/udp". ufw keeps its
+// rules as "### tuple ### allow udp 443 0.0.0.0/0 any 0.0.0.0/0 in" lines in
+// user.rules; an allow (or limit) from anywhere opens the port, any other
+// rule does not. A default incoming policy of ACCEPT opens everything.
+func ufwBlocked(rules, defaults string, ls []listener, nodePorts map[int]bool) []string {
+	for _, line := range strings.Split(defaults, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && k == "DEFAULT_INPUT_POLICY" && strings.EqualFold(strings.Trim(v, `"' `), "ACCEPT") {
+			return nil
+		}
+	}
+	type rule struct {
+		proto  string
+		ranges []portRange
+	}
+	var allowed []rule
+	for _, line := range strings.Split(rules, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "### tuple ###")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) < 6 || (f[0] != "allow" && f[0] != "limit") || (f[5] != "0.0.0.0/0" && f[5] != "::/0") {
+			continue
+		}
+		if f[len(f)-1] == "out" {
+			continue
+		}
+		r := rule{proto: f[1]}
+		if f[2] == "any" {
+			r.ranges = []portRange{{1, 65535}}
+		}
+		for _, part := range strings.Split(f[2], ",") {
+			lo, hi, _ := strings.Cut(part, ":")
+			a, err1 := strconv.ParseUint(lo, 10, 16)
+			b, err2 := strconv.ParseUint(cmp.Or(hi, lo), 10, 16)
+			if err1 == nil && err2 == nil && a <= b {
+				r.ranges = append(r.ranges, portRange{uint16(a), uint16(b)})
+			}
+		}
+		allowed = append(allowed, r)
+	}
+	open := func(port uint16, proto string) bool {
+		for _, r := range allowed {
+			if r.proto != "any" && r.proto != proto {
+				continue
+			}
+			for _, pr := range r.ranges {
+				if port >= pr.from && port <= pr.to {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, l := range ls {
+		proto := "tcp"
+		if l.udp {
+			proto = "udp"
+		}
+		if nodePorts[int(l.port)] && !open(l.port, proto) {
+			out = append(out, fmt.Sprintf("%d/%s", l.port, proto))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }

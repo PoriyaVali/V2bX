@@ -37,6 +37,10 @@ docs/shield.md, README.md, docs/releases/v1.15.0.md.
   of the scanner trap. Irboard's probe (scripts/node_port_probe.py) was run
   against a real V2bX hy2 server: plain and salamander answer Version
   Negotiation; a wrong obfs password gives no_reply.
+- ufw: when ufw is the other firewall, ufwBlocked parses /etc/ufw/user.rules
+  tuples (allow/limit from anywhere) and /etc/default/ufw policy, and warns
+  once per change about node sockets ufw drops, with the `ufw allow` command.
+  Read-only; it never edits ufw. IPv4 rules only.
 - Scan bans survive restart (savedState.Scanners); Unban and user sign-in
   remove scan entries; status shows banned scanners and "scanners" drops.
 

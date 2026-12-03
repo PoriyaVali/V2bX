@@ -69,7 +69,10 @@ listens, no real client has a reason to knock:
 
 By default (`"Firewall": "auto"`) the port firewall steps aside when the
 machine already has one (ufw, firewalld, an input chain that drops by default),
-which then keeps deciding.
+which then keeps deciding. Beside ufw, a node port ufw does not allow (often
+Hysteria's or TUIC's UDP port when only TCP was opened) stays shut whatever
+V2bX does; the shield logs it with the command that opens it:
+`Shield: ufw blocks these node ports ... blocked="443/udp"`.
 
 ## It never cuts off a subscriber
 

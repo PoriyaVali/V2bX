@@ -112,6 +112,7 @@ type Manager struct {
 	firewall             bool
 	firewallNote         string // the last logged decision, to log changes only
 	closedNote           string
+	ufwNote              string // node ports ufw blocks, last logged
 	// The scanner trap: where anything listens (litTCP, litUDP), SSH, and
 	// the ephemeral range, from the last scan. Off until the first scan.
 	litTCP, litUDP []portRange
@@ -130,6 +131,7 @@ type Manager struct {
 	// The machine, replaced in tests.
 	lookup    func(ctx context.Context, host string) ([]netip.Addr, error)
 	listeners func() []listener
+	ufwRules  func() (rules, defaults string)
 	sshConfig func() []uint16
 	ephemeral func() portRange
 
@@ -154,7 +156,7 @@ func newManager(cfg conf.ShieldConfig, statePath string, nft nftRunner, press fu
 		cfg: cfg.WithDefaults(), allow: append(slices.Clone(alwaysAllowed), allow...), extraOpen: extra,
 		nft: nft, pressure: press, now: time.Now, statePath: statePath,
 		nodes: map[string]nodePort{}, dirty: true, book: newBanBook(),
-		listeners: listeners, sshConfig: sshConfigPorts, ephemeral: ephemeralPorts,
+		listeners: listeners, ufwRules: ufwRules, sshConfig: sshConfigPorts, ephemeral: ephemeralPorts,
 		lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
@@ -645,6 +647,27 @@ func (m *Manager) scanPorts() {
 	if other != "" {
 		if m.firewall {
 			m.firewall, m.dirty = false, true
+		}
+		// Beside ufw a node port it does not allow stays shut whatever V2bX
+		// does: users cannot connect, and the panel's check gets no answer.
+		blocked := ""
+		if other == "ufw" {
+			nodePorts := map[int]bool{}
+			for _, n := range m.nodes {
+				nodePorts[n.port] = true
+			}
+			rules, defaults := m.ufwRules()
+			blocked = strings.Join(ufwBlocked(rules, defaults, ls, nodePorts), ", ")
+		}
+		if blocked != m.ufwNote {
+			m.ufwNote = blocked
+			if blocked != "" {
+				var fix []string
+				for _, b := range strings.Split(blocked, ", ") {
+					fix = append(fix, "ufw allow "+b)
+				}
+				log.WithField("blocked", blocked).Warn("Shield: ufw blocks these node ports, so users and the panel cannot reach them; to open them run: " + strings.Join(fix, "; "))
+			}
 		}
 		if note := "other:" + other; m.firewallNote != note {
 			m.firewallNote = note

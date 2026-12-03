@@ -665,7 +665,7 @@ func TestManagerAllowsThePanel(t *testing.T) {
 		if host != "panel.example.com" {
 			t.Errorf("looked up %q", host)
 		}
-		return []netip.Addr{mustAddr("198.51.100.20"), mustAddr("10.0.0.5")}, nil
+		return []netip.Addr{netip.MustParseAddr("198.51.100.20"), netip.MustParseAddr("10.0.0.5")}, nil
 	}
 	SetNode("a", 8443, "vless", "", "https://panel.example.com")
 	SetNode("b", 9443, "vless", "", "203.0.113.30")
@@ -690,5 +690,33 @@ func TestManagerAllowsThePanel(t *testing.T) {
 	m.resolvePanels(now.Add(2 * resolveEvery))
 	if len(m.panelIPs) != 0 {
 		t.Fatal("a panel no node uses stays allowed: ", m.panelIPs)
+	}
+}
+
+func TestUfwBlockedNodePorts(t *testing.T) {
+	rules := `
+### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in
+-A ufw-user-input -p tcp --dport 22 -j ACCEPT
+### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow any 8443 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow udp 5000:5100 0.0.0.0/0 any 0.0.0.0/0 in
+### tuple ### allow tcp 9443 0.0.0.0/0 any 198.51.100.7 in
+### tuple ### deny udp 7443 0.0.0.0/0 any 0.0.0.0/0 in
+`
+	ls := []listener{
+		{port: 443}, {port: 443, udp: true}, // Hysteria beside a TCP node: UDP shut
+		{port: 8443}, {port: 8443, udp: true},
+		{port: 5050, udp: true},
+		{port: 9443},                    // open to one address only
+		{port: 7443, udp: true},         // denied
+		{port: 3306, program: "mysqld"}, // not a node port: not ours to report
+	}
+	nodes := map[int]bool{443: true, 8443: true, 5050: true, 9443: true, 7443: true}
+	got := ufwBlocked(rules, `DEFAULT_INPUT_POLICY="DROP"`, ls, nodes)
+	if want := []string{"443/udp", "7443/udp", "9443/tcp"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := ufwBlocked(rules, `DEFAULT_INPUT_POLICY="ACCEPT"`, ls, nodes); got != nil {
+		t.Fatalf("an accepting ufw blocks %v", got)
 	}
 }

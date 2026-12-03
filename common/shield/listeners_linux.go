@@ -109,6 +109,13 @@ func ephemeralPorts() portRange {
 }
 
 // ufwEnabled: ufw on iptables-legacy, which nft does not show.
+// ufwRules is ufw's IPv4 rules and its defaults, as files.
+func ufwRules() (rules, defaults string) {
+	r, _ := os.ReadFile("/etc/ufw/user.rules")
+	d, _ := os.ReadFile("/etc/default/ufw")
+	return string(r), string(d)
+}
+
 func ufwEnabled() bool {
 	data, err := os.ReadFile("/etc/ufw/ufw.conf")
 	if err != nil {
