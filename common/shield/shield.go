@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -68,6 +69,7 @@ type nodePort struct {
 	exempt   bool
 	certHTTP bool   // the certificate is issued over HTTP: port 80 must answer
 	panel    string // the panel's host name or address
+	label    string // "mdns:13", for the log
 }
 
 // Timings, variables so tests can shorten them.
@@ -128,12 +130,23 @@ type Manager struct {
 	panelKey string
 	panelAt  time.Time
 
+	// MDNS and connection tracking (untrack.go): untrackSafe is the most
+	// the machine allows (NAT rules, other firewalls), untrackCap the most
+	// the kernel accepted. untrackKey is the ports untrackSafe was checked
+	// for.
+	untrackSafe, untrackCap int
+	untrackKey, untrackNote string
+	untrackAt               time.Time
+
 	// The machine, replaced in tests.
-	lookup    func(ctx context.Context, host string) ([]netip.Addr, error)
-	listeners func() []listener
-	ufwRules  func() (rules, defaults string)
-	sshConfig func() []uint16
-	ephemeral func() portRange
+	lookup       func(ctx context.Context, host string) ([]netip.Addr, error)
+	legacyTables func() []string
+	ufwOn        func() bool
+	conntrack    func() (io.ReadCloser, error)
+	listeners    func() []listener
+	ufwRules     func() (rules, defaults string)
+	sshConfig    func() []uint16
+	ephemeral    func() portRange
 
 	trusted sync.Map // netip.Addr -> *trustEntry
 	queue   chan netip.Addr
@@ -157,6 +170,11 @@ func newManager(cfg conf.ShieldConfig, statePath string, nft nftRunner, press fu
 		nft: nft, pressure: press, now: time.Now, statePath: statePath,
 		nodes: map[string]nodePort{}, dirty: true, book: newBanBook(),
 		listeners: listeners, ufwRules: ufwRules, sshConfig: sshConfigPorts, ephemeral: ephemeralPorts,
+		legacyTables: legacyTables, ufwOn: ufwEnabled,
+		conntrack: func() (io.ReadCloser, error) { return os.Open("/proc/net/nf_conntrack") },
+		// Until the machine is checked, MDNS entries are only shortened:
+		// safe beside any NAT rule or firewall.
+		untrackSafe: untrackTimeout, untrackCap: untrackNotrack,
 		lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		},
@@ -206,8 +224,12 @@ func Start(cfg conf.ShieldConfig, statePath string) {
 		m.pendingRestore = ""
 	}
 	if cfg.HardeningEnabled() {
-		for _, change := range harden() {
+		changes, warnings := harden()
+		for _, change := range changes {
 			log.Info("Shield: ", change)
+		}
+		for _, warning := range warnings {
+			log.Warn("Shield: ", warning)
 		}
 	}
 	current.Store(m)
@@ -270,15 +292,15 @@ func (m *Manager) trust(ip, user string) {
 // for every core. MDNS ports are not rate limited: their packets come from
 // the public resolvers, not from users. certMode "http" keeps port 80 open
 // for the certificate's HTTP challenge. apiHost is the panel's URL: its
-// addresses are never limited or banned.
-func SetNode(tag string, port int, nodeType, certMode, apiHost string) {
+// addresses are never limited or banned. name labels the node in the log.
+func SetNode(tag string, port int, nodeType, certMode, apiHost, name string) {
 	m := current.Load()
 	if m == nil || port <= 0 || port > 65535 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	np := nodePort{port: port, exempt: nodeType == "mdns", certHTTP: certMode == "http", panel: panelHost(apiHost)}
+	np := nodePort{port: port, exempt: nodeType == "mdns", certHTTP: certMode == "http", panel: panelHost(apiHost), label: name}
 	if m.nodes[tag] != np {
 		m.nodes[tag] = np
 		m.dirty = true
@@ -327,6 +349,9 @@ func (m *Manager) params() params {
 		p.Exempt = append(p.Exempt, port)
 	}
 	sort.Ints(p.Exempt)
+	if len(p.Exempt) > 0 && m.cfg.MDNSUntracked() {
+		p.Untrack, p.UntrackMode = p.Exempt, min(m.untrackSafe, m.untrackCap)
+	}
 	p.Rate, p.Burst, p.MaxConn, p.BanSeconds = m.cfg.NewConnPerSecond, m.cfg.NewConnBurst, m.cfg.MaxConnPerIP, m.banBase()
 	if m.adapt.defend {
 		p.Rate, p.Burst, p.MaxConn = max(p.Rate/3, 3), max(p.Burst/3, 10), max(p.MaxConn/2, 64)
@@ -372,6 +397,7 @@ func (m *Manager) loop() {
 			lastScan = now
 			m.resolvePanels(now)
 			m.scanPorts()
+			m.checkUntrack(now)
 		}
 		if now.Sub(lastSample) >= sampleEvery {
 			lastSample = now
@@ -392,10 +418,24 @@ func (m *Manager) applyIfDirty(now time.Time) {
 		m.mu.Unlock()
 		return
 	}
-	script := render(m.params())
+	p := m.params()
 	m.dirty = false
 	m.mu.Unlock()
-	if err := m.nft.Apply(script); err != nil {
+	err := m.nft.Apply(render(p))
+	// A kernel that refuses the MDNS rules (no notrack, no ct timeout) gets
+	// the next weaker kind, down to none: never the whole shield lost.
+	for mode := p.UntrackMode - 1; err != nil && len(p.Untrack) > 0 && mode >= untrackOff; mode-- {
+		weaker := p
+		weaker.UntrackMode = mode
+		if m.nft.Apply(render(weaker)) == nil {
+			log.WithError(err).WithField("now", untrackNames[mode]).Warn("Shield: the kernel refused the rule that keeps MDNS queries out of the connection tracking table; using a weaker one")
+			m.mu.Lock()
+			m.untrackCap = mode
+			m.mu.Unlock()
+			err = nil
+		}
+	}
+	if err != nil {
 		m.mu.Lock()
 		m.dirty = true // try again next tick
 		quiet := now.Sub(m.applyFailed) < time.Minute
@@ -572,10 +612,135 @@ func (m *Manager) sample(now time.Time) {
 	}
 	switch {
 	case m.adapt.lockdown && !wasLockdown:
-		log.WithField("reason", m.adapt.lockdownCause).Warn("Shield: lockdown; the server is running out of resources, so node ports take new connections only from addresses users signed in from. Connected users are not affected")
+		fields := log.Fields{"reason": m.adapt.lockdownCause}
+		if s.pressure.conntrack >= 0.85 {
+			// Which port fills the table says what to fix, in one line.
+			fields["conntrack"] = fmt.Sprintf("%.0f%% full", s.pressure.conntrack*100)
+			if top := m.conntrackTop(); top != "" {
+				fields["top"] = top
+			}
+		}
+		log.WithFields(fields).Warn("Shield: lockdown; the server is running out of resources, so node ports take new connections only from addresses users signed in from. Connected users are not affected")
 	case !m.adapt.lockdown && wasLockdown:
 		log.Info("Shield: lockdown lifted; everyone may connect again")
 	}
+}
+
+// conntrackTop is which destination ports hold the connection tracking
+// table, named by node where one listens. Called with m.mu held, once per
+// lockdown: the table can be tens of thousands of lines.
+func (m *Manager) conntrackTop() string {
+	f, err := m.conntrack()
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	labels := map[int]string{}
+	for _, n := range m.nodes {
+		if n.label != "" && !strings.Contains(labels[n.port], n.label) {
+			labels[n.port] = strings.TrimPrefix(labels[n.port]+","+n.label, ",")
+		}
+	}
+	return conntrackTop(f, labels, 300000)
+}
+
+// checkUntrack decides how far MDNS queries may skip connection tracking
+// on this machine, when the MDNS ports change and every resolveEvery: a
+// NAT rule may appear (Docker starting) or go.
+func (m *Manager) checkUntrack(now time.Time) {
+	m.mu.Lock()
+	var ports []int
+	for _, n := range m.nodes {
+		if n.exempt {
+			ports = append(ports, n.port)
+		}
+	}
+	sort.Ints(ports)
+	ports = slices.Compact(ports)
+	key := fmt.Sprint(ports)
+	if len(ports) == 0 || !m.cfg.MDNSUntracked() || key == m.untrackKey && now.Sub(m.untrackAt) < resolveEvery {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+	reason := m.untrackBlocker(ports)
+	safe := untrackNotrack
+	if reason != "" {
+		safe = untrackTimeout
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.untrackKey, m.untrackAt = key, now
+	if safe != m.untrackSafe {
+		m.untrackSafe, m.dirty = safe, true
+	}
+	mode := min(m.untrackSafe, m.untrackCap)
+	if note := fmt.Sprint(mode, reason, key); note != m.untrackNote {
+		m.untrackNote = note
+		fields := log.Fields{"ports": strings.Trim(key, "[]"), "mode": untrackNames[mode]}
+		switch {
+		case mode == untrackNotrack:
+			log.WithFields(fields).Info("Shield: MDNS queries and answers skip the connection tracking table; they cannot fill it")
+		case reason != "":
+			fields["why"] = reason
+			log.WithFields(fields).Warn(fmt.Sprintf("Shield: MDNS queries stay in the connection tracking table, for %d seconds instead of 30", untrackTimeoutSeconds))
+		}
+	}
+}
+
+// untrackBlocker is why untracked MDNS queries could break here, or "".
+func (m *Manager) untrackBlocker(ports []int) string {
+	legacy := m.legacyTables()
+	if slices.Contains(legacy, "nat") {
+		return "iptables-legacy NAT rules, which nft cannot read, may rewrite the port"
+	}
+	if slices.Contains(legacy, "filter") && !m.ufwOn() {
+		// ufw's own legacy rules are read below; anything else may accept
+		// only connections conntrack saw as new.
+		return "iptables-legacy filter rules, which nft cannot read, may accept only tracked connections"
+	}
+	data, err := m.nft.List("tables")
+	if err != nil {
+		return "the firewall could not be read"
+	}
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return "the firewall could not be read"
+	}
+	other := ""
+	for _, obj := range doc.Nftables {
+		var t struct{ Family, Name string }
+		raw, ok := obj["table"]
+		if !ok || json.Unmarshal(raw, &t) != nil || t.Name == table {
+			continue
+		}
+		data, err := m.nft.List("table", t.Family, t.Name)
+		if err != nil {
+			return "the firewall could not be read"
+		}
+		if why := natRewrites(data, ports); why != "" {
+			return why
+		}
+		if other == "" {
+			other = otherFirewall(data)
+		}
+	}
+	if m.ufwOn() {
+		other = "ufw"
+	}
+	switch other {
+	case "", "firewalld":
+		// None, or firewalld, which accepts untracked new packets.
+		return ""
+	case "ufw":
+		if rules, _ := m.ufwRules(); ufwLimits(rules, ports) {
+			return "a ufw limit rule counts only tracked connections"
+		}
+		return ""
+	}
+	return "the firewall " + other + " may accept only connections it tracked"
 }
 
 func (m *Manager) prune(now time.Time) {

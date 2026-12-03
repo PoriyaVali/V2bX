@@ -3,6 +3,7 @@ package shield
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -351,11 +352,17 @@ type fakeNft struct {
 	mu      sync.Mutex
 	scripts []string
 	lists   map[string]string
+	refuse  []string // a script holding one of these fails, like an old kernel
 }
 
 func (f *fakeNft) Apply(s string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, r := range f.refuse {
+		if strings.Contains(s, r) {
+			return fmt.Errorf("nft: unsupported: %s", r)
+		}
+	}
 	f.scripts = append(f.scripts, s)
 	return nil
 }
@@ -385,6 +392,9 @@ func testManager(t *testing.T, cfg conf.ShieldConfig, nft *fakeNft) *Manager {
 		return []listener{{port: 443}, {port: 3306, program: "mysqld"}}
 	}
 	m.sshConfig = func() []uint16 { return []uint16{2222} }
+	m.legacyTables = func() []string { return nil }
+	m.ufwOn = func() bool { return false }
+	m.ufwRules = func() (string, string) { return "", "" }
 	m.ephemeral = func() portRange { return portRange{32768, 60999} }
 	current.Store(m)
 	t.Cleanup(func() { current.Store(nil) })
@@ -394,8 +404,8 @@ func testManager(t *testing.T, cfg conf.ShieldConfig, nft *fakeNft) *Manager {
 func TestManagerOpensNodePortsAndClosesTheRest(t *testing.T) {
 	nft := &fakeNft{}
 	m := testManager(t, conf.ShieldConfig{OpenPorts: []string{"5000-5100/udp"}}, nft)
-	SetNode("a", 8443, "vless", "http", "")
-	SetNode("b", 5353, "mdns", "", "")
+	SetNode("a", 8443, "vless", "http", "", "")
+	SetNode("b", 5353, "mdns", "", "", "")
 	m.scanPorts()
 	p := m.params()
 	if !p.Firewall {
@@ -513,7 +523,7 @@ func TestRenderScannerTrap(t *testing.T) {
 		LitTCP: []portRange{{22, 22}, {443, 443}}, LitUDP: []portRange{{443, 443}}, SSH: []portRange{{22, 22}, {2222, 2222}}}
 	s := render(p)
 	for _, want := range []string{
-		"guard ct state new ip saddr @scan4 jump scanner",
+		"guard ct state { new, untracked } ip saddr @scan4 jump scanner",
 		"scanner meta l4proto { tcp, udp } th dport @sshports return",
 		`scanner icmp type echo-request counter name "scanned" drop`,
 		"add element inet v2bx_shield sshports { 22, 2222 }",
@@ -560,7 +570,7 @@ func TestManagerScannerTrapFollowsTheScan(t *testing.T) {
 	if m.params().Trap {
 		t.Fatal("trap on before the first scan")
 	}
-	SetNode("a", 8443, "vless", "", "")
+	SetNode("a", 8443, "vless", "", "", "")
 	m.scanPorts()
 	p := m.params()
 	if !p.Trap || p.Firewall {
@@ -667,8 +677,8 @@ func TestManagerAllowsThePanel(t *testing.T) {
 		}
 		return []netip.Addr{netip.MustParseAddr("198.51.100.20"), netip.MustParseAddr("10.0.0.5")}, nil
 	}
-	SetNode("a", 8443, "vless", "", "https://panel.example.com")
-	SetNode("b", 9443, "vless", "", "203.0.113.30")
+	SetNode("a", 8443, "vless", "", "https://panel.example.com", "")
+	SetNode("b", 9443, "vless", "", "203.0.113.30", "")
 	now := m.now()
 	m.resolvePanels(now)
 	allow := m.params().Allow

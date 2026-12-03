@@ -53,6 +53,12 @@ type ShieldConfig struct {
 	// MaxBanHours. Users, shared addresses and CDN edges are never counted.
 	// Default on.
 	BlockScanners *bool `json:"BlockScanners"`
+	// UntrackMDNS lets the public resolvers' queries to MDNS nodes, and
+	// their answers, skip connection tracking: each query is a new entry
+	// otherwise, and on a small server they fill the table. Where a NAT rule
+	// or another firewall needs the entries, they are kept for 5 seconds
+	// instead. Default on.
+	UntrackMDNS *bool `json:"UntrackMDNS"`
 	// Hardening raises the kernel's SYN backlog, connection tracking table
 	// and SYN cookies when they are below what a flood needs; it never lowers
 	// a setting. Default on.
@@ -62,6 +68,7 @@ type ShieldConfig struct {
 func (s ShieldConfig) Enabled() bool          { return s.Enable == nil || *s.Enable }
 func (s ShieldConfig) HardeningEnabled() bool { return s.Hardening == nil || *s.Hardening }
 func (s ShieldConfig) ScannersBlocked() bool  { return s.BlockScanners == nil || *s.BlockScanners }
+func (s ShieldConfig) MDNSUntracked() bool    { return s.UntrackMDNS == nil || *s.UntrackMDNS }
 
 // FirewallMode is Firewall normalised: "auto", "on" or "off".
 func (s ShieldConfig) FirewallMode() string {

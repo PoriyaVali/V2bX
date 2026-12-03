@@ -199,7 +199,7 @@ func TestKernelE2EManager(t *testing.T) {
 	if current.Load() == nil {
 		t.Fatal("not started")
 	}
-	SetNode("n", 8443, "vless", "", "")
+	SetNode("n", 8443, "vless", "", "", "")
 	Trust("203.0.113.3:40000", "user")
 	time.Sleep(time.Second)
 	s, err := Status()
@@ -222,6 +222,57 @@ func TestKernelE2EManager(t *testing.T) {
 	if _, err := os.Stat(state); err != nil {
 		t.Fatal("state not saved: ", err)
 	}
+}
+
+// TestKernelE2EManagerMDNS: the running shield picks how MDNS skips
+// connection tracking from the real ruleset: untracked on a clean machine,
+// the short timeout once a NAT rule rewrites an MDNS port.
+func TestKernelE2EManagerMDNS(t *testing.T) {
+	if os.Getenv("SHIELD_E2E") == "" {
+		t.Skip("set SHIELD_E2E (see TestKernelE2E)")
+	}
+	oldWarm, oldTick, oldScan := warmup, tickEvery, scanEvery
+	warmup, tickEvery, scanEvery = 0, 50*time.Millisecond, 200*time.Millisecond
+	defer func() { warmup, tickEvery, scanEvery = oldWarm, oldTick, oldScan }()
+	nft := execNft{}
+	chains := func() string {
+		out, err := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
+		if err != nil {
+			t.Fatal(err, string(out))
+		}
+		return string(out)
+	}
+	waitFor := func(want string) string {
+		var got string
+		for i := 0; i < 40; i++ {
+			if got = chains(); strings.Contains(got, want) {
+				return got
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("no %q in\n%s", want, got)
+		return ""
+	}
+	Start(conf.ShieldConfig{}, t.TempDir()+"/state.json")
+	defer Stop()
+	SetNode("m", 53, "mdns", "", "", "mdns:13")
+	got := waitFor("udp dport @untrack_udp notrack")
+	if !strings.Contains(got, `oifname != "lo" udp sport @untrack_udp notrack`) || strings.Contains(got, "ct timeout set") {
+		t.Fatalf("clean machine: not untracked both ways\n%s", got)
+	}
+	t.Log("clean machine: MDNS queries and answers untracked")
+
+	// Docker-style publishing of a second MDNS port: its entries are needed.
+	if err := nft.Apply("add table ip e2enat\nadd chain ip e2enat pre { type nat hook prerouting priority -100; }\nadd rule ip e2enat pre udp dport 5300 dnat to 203.0.113.1:53\n"); err != nil {
+		t.Fatal(err)
+	}
+	defer nft.Apply("delete table ip e2enat\n")
+	SetNode("m2", 5300, "mdns", "", "", "mdns:14")
+	got = waitFor(`ct timeout set "mdns4"`)
+	if strings.Contains(got, "notrack") {
+		t.Fatalf("NAT on an MDNS port: still untracked\n%s", got)
+	}
+	t.Log("a NAT rule on an MDNS port: tracked with the short timeout instead")
 }
 
 // TestKernelE2EScanners: the scanner trap against real traffic.
@@ -509,4 +560,192 @@ for p in sys.argv[2].split(","):
 		t.Fatal("a ban on 2001:db8:1:6::99 did not cover 2001:db8:1:6::a")
 	}
 	t.Log("IPv6: scanner trap, trust and bans all hold per /64")
+}
+
+// TestKernelE2EMDNSUntracked: resolvers' queries to an MDNS port, each
+// from a fresh source port, must not fill the connection tracking table, and
+// must still be answered, beside a tracked node whose limits still hold.
+func TestKernelE2EMDNSUntracked(t *testing.T) {
+	cli := os.Getenv("SHIELD_E2E")
+	if cli == "" {
+		t.Skip("set SHIELD_E2E (see TestKernelE2E)")
+	}
+	dns, err := net.ListenPacket("udp", ":53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := dns.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = dns.WriteTo(buf[:n], from)
+		}
+	}()
+	ln, err := net.Listen("tcp", ":2053")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { time.Sleep(10 * time.Second); c.Close() }()
+		}
+	}()
+	nft := execNft{}
+	defer nft.Apply("delete table inet " + table + "\n")
+	base := params{TCPPorts: []int{2053}, UDPPorts: []int{53, 2053}, Exempt: []int{53}, Untrack: []int{53},
+		Rate: 50, Burst: 100, MaxConn: 400, BanSeconds: 60, Ban: true,
+		Firewall: true, OpenTCP: []portRange{{22, 22}, {2053, 2053}}, OpenUDP: []portRange{{53, 53}, {2053, 2053}},
+		Trap: true, LitTCP: []portRange{{22, 22}, {2053, 2053}}, LitUDP: []portRange{{53, 53}, {2053, 2053}},
+		SSH: []portRange{{22, 22}}, Ephemeral: portRange{32768, 60999}, ScanSeconds: 600}
+	apply := func(p params) {
+		t.Helper()
+		if err := nft.Apply(render(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func() int {
+		data, err := os.ReadFile("/proc/sys/net/netfilter/nf_conntrack_count")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		return n
+	}
+	// queries sends n queries from src, each from a new socket (a new
+	// source port, as resolvers do), and counts the answers.
+	queries := func(src string, n int) int {
+		t.Helper()
+		script := `
+import socket, sys
+src, n, got = sys.argv[1], int(sys.argv[2]), 0
+for i in range(n):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.5); s.bind((src, 0))
+    try:
+        s.sendto(b"q%d" % i, ("203.0.113.1", 53))
+        if s.recv(100) == b"q%d" % i: got += 1
+    except OSError: pass
+    s.close()
+print(got)
+`
+		out, err := exec.Command("ip", "netns", "exec", cli, "python3", "-c", script, src, strconv.Itoa(n)).CombinedOutput()
+		if err != nil {
+			t.Fatalf("queries: %v: %s", err, out)
+		}
+		got, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+		return got
+	}
+	connects := func(src string, port int) bool {
+		t.Helper()
+		script := `
+import socket, sys
+s = socket.socket(); s.settimeout(1); s.bind((sys.argv[1], 0))
+try: s.connect(("203.0.113.1", int(sys.argv[2]))); print("yes")
+except OSError: print("no")
+`
+		out, _ := exec.Command("ip", "netns", "exec", cli, "python3", "-c", script, src, strconv.Itoa(port)).CombinedOutput()
+		return strings.TrimSpace(string(out)) == "yes"
+	}
+
+	// Tracked, as before: every query is an entry for 30 seconds.
+	p := base
+	p.UntrackMode = untrackOff
+	apply(p)
+	before := count()
+	if got := queries("203.0.113.2", 300); got != 300 {
+		t.Fatalf("tracked: %d of 300 answered", got)
+	}
+	tracked := count() - before
+	if tracked < 290 {
+		t.Fatalf("tracked: only %d new entries for 300 queries; the measurement is wrong", tracked)
+	}
+
+	// Untracked: no entry at all, every query answered, through the port
+	// firewall and the scanner trap.
+	p.UntrackMode = untrackNotrack
+	apply(p)
+	before = count()
+	if got := queries("203.0.113.3", 1000); got != 1000 {
+		t.Fatalf("untracked: %d of 1000 answered", got)
+	}
+	if grew := count() - before; grew > 10 {
+		t.Fatalf("untracked: 1000 queries still made %d entries", grew)
+	}
+	t.Logf("300 tracked queries made %d entries; 1000 untracked queries made %d", tracked, count()-before)
+	// Banned addresses and scanners stay out, untracked or not.
+	if err := nft.Apply(refresh("ban", []netip.Addr{mustAddr("203.0.113.4")}, 600) + refresh("scan", []netip.Addr{mustAddr("203.0.113.5")}, 600)); err != nil {
+		t.Fatal(err)
+	}
+	if got := queries("203.0.113.4", 5); got != 0 {
+		t.Fatalf("a banned address got %d answers", got)
+	}
+	if got := queries("203.0.113.5", 5); got != 0 {
+		t.Fatalf("a scanner got %d answers", got)
+	}
+	// The tracked node beside it is unchanged: connects, and lockdown
+	// shuts it to strangers but not to the allow list (the panel).
+	if !connects("203.0.113.6", 2053) {
+		t.Fatal("the TCP node beside the MDNS one refused a connection")
+	}
+	p.Lockdown = true
+	p.Allow = []netip.Prefix{netip.MustParsePrefix("203.0.113.8/32")}
+	apply(p)
+	if connects("203.0.113.6", 2053) {
+		t.Fatal("lockdown let a stranger in")
+	}
+	if !connects("203.0.113.8", 2053) {
+		t.Fatal("lockdown shut out the panel")
+	}
+	if got := queries("203.0.113.6", 20); got != 20 {
+		t.Fatalf("lockdown: MDNS answered %d of 20", got)
+	}
+	t.Log("banned and scanner addresses dropped; lockdown shuts strangers out of the TCP node but not the panel, and MDNS keeps answering")
+
+	// The fallback: tracked, but gone in seconds.
+	p.Lockdown, p.Allow = false, nil
+	p.UntrackMode = untrackTimeout
+	apply(p)
+	time.Sleep(time.Second)
+	before = count()
+	if got := queries("203.0.113.7", 300); got != 300 {
+		t.Fatalf("short timeout: %d of 300 answered", got)
+	}
+	if grew := count() - before; grew < 290 {
+		t.Fatalf("short timeout: %d entries; the queries were not tracked", grew)
+	}
+	// nf_conntrack_count still counts an expired entry until the garbage
+	// collector reaps it, so count the MDNS entries the kernel still lists
+	// (the other tests leave TCP entries from the same addresses).
+	listed := func(src string) int {
+		data, err := os.ReadFile("/proc/net/nf_conntrack")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, " udp ") && strings.Contains(line, " src="+src+" ") && strings.Contains(line, " dport=53 ") {
+				n++
+			}
+		}
+		return n
+	}
+	if n := listed("203.0.113.7"); n < 290 {
+		t.Fatalf("short timeout: %d listed entries for 300 queries", n)
+	}
+	time.Sleep(time.Duration(untrackTimeoutSeconds+2) * time.Second)
+	if left := listed("203.0.113.7"); left > 0 {
+		t.Fatalf("short timeout: %d entries left after %d seconds", left, untrackTimeoutSeconds+2)
+	}
+	if listed("203.0.113.2") < 290 {
+		t.Fatal("the tracked entries from before expired too; the measurement is wrong")
+	}
+	t.Logf("short timeout: 300 entries gone within %d seconds", untrackTimeoutSeconds+2)
 }
