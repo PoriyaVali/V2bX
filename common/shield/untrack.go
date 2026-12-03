@@ -42,9 +42,13 @@ const untrackTimeoutSeconds = 5
 // natRewrites reports why a NAT rule in the ruleset may rewrite one of
 // ports ("" when none can). data is `nft -j list table` output of tables
 // other than the shield's. A dnat or redirect rule in a table with a NAT
-// chain counts unless it matches a destination port outside ports; a rule
-// whose ports come from a named set or a map counts too (unknown).
-func natRewrites(data []byte, ports []int) string {
+// chain counts when it matches one of ports, or sends traffic to one of them
+// (5353 redirected to 53: the reply leaves from 53 and must be translated
+// back). A rule whose ports come from a named set or a map counts too
+// (unknown). iptables-nft's DNAT and REDIRECT targets (Docker's) show no
+// destination in JSON; xtTo has it from the text listing, by rule handle
+// (xtTargets), and a target missing there counts as unknown.
+func natRewrites(data []byte, xtTo map[int]string, ports []int) string {
 	var doc struct {
 		Nftables []map[string]json.RawMessage `json:"nftables"`
 	}
@@ -67,6 +71,7 @@ func natRewrites(data []byte, ports []int) string {
 		}
 		var r struct {
 			Family, Table, Chain string
+			Handle               int
 			Expr                 []map[string]json.RawMessage
 		}
 		if json.Unmarshal(raw, &r) != nil || !natTables[r.Family+" "+r.Table] {
@@ -74,17 +79,36 @@ func natRewrites(data []byte, ports []int) string {
 		}
 		rewrites, matched, unknown := false, []int(nil), false
 		dportSeen := false
+		var targets []int
+		targetUnknown := false
 		for _, e := range r.Expr {
-			if _, ok := e["dnat"]; ok {
+			for _, kind := range []string{"dnat", "redirect"} {
+				raw, ok := e[kind]
+				if !ok {
+					continue
+				}
 				rewrites = true
-			}
-			if _, ok := e["redirect"]; ok {
-				rewrites = true
+				var to struct{ Port json.RawMessage }
+				if json.Unmarshal(raw, &to) != nil {
+					targetUnknown = true
+				} else if len(to.Port) > 0 {
+					got, ok := portValues(to.Port, ports)
+					targetUnknown = targetUnknown || !ok
+					targets = append(targets, got...)
+				}
 			}
 			if x, ok := e["xt"]; ok {
 				var xt struct{ Type, Name string }
 				if json.Unmarshal(x, &xt) == nil && xt.Type == "target" && (xt.Name == "DNAT" || xt.Name == "REDIRECT") {
 					rewrites = true
+					dest, listed := xtTo[r.Handle]
+					from, to, has, ok := targetPort(dest)
+					switch {
+					case !listed || !ok:
+						targetUnknown = true
+					case has:
+						targets = append(targets, within(ports, from, to)...)
+					}
 				}
 			}
 			if m, ok := e["match"]; ok {
@@ -113,6 +137,10 @@ func natRewrites(data []byte, ports []int) string {
 		}
 		where := fmt.Sprintf("%s %s %s", r.Family, r.Table, r.Chain)
 		switch {
+		case targetUnknown:
+			return "a NAT rule in " + where + " sends traffic to a port nft does not show"
+		case len(targets) > 0:
+			return fmt.Sprintf("a NAT rule in %s sends traffic to port %d", where, targets[0])
 		case !dportSeen:
 			return "a NAT rule in " + where + " rewrites every port"
 		case unknown:
@@ -122,6 +150,73 @@ func natRewrites(data []byte, ports []int) string {
 		}
 	}
 	return ""
+}
+
+// xtTargets reads `nft -a list table` text: the destination of each dnat
+// and redirect rule ("172.17.0.2:53", ":53"), by rule handle.
+func xtTargets(text string) map[int]string {
+	out := map[int]string{}
+	for _, line := range strings.Split(text, "\n") {
+		_, h, ok := strings.Cut(line, "# handle ")
+		if !ok {
+			continue
+		}
+		handle, err := strconv.Atoi(strings.TrimSpace(h))
+		if err != nil {
+			continue
+		}
+		f := strings.Fields(line)
+		for i, word := range f {
+			if word != "dnat" && word != "redirect" {
+				continue
+			}
+			to := "" // "redirect" alone keeps the port
+			for j := i + 1; j < len(f); j++ {
+				if f[j] == "ip" || f[j] == "ip6" {
+					continue // dnat ip to …
+				}
+				if f[j] == "to" && j+1 < len(f) {
+					to = f[j+1]
+				}
+				break
+			}
+			out[handle] = to
+			break
+		}
+	}
+	return out
+}
+
+// targetPort reads the port of a NAT destination: "172.17.0.2:53",
+// "[2001:db8::1]:53", ":53-60". has is false when it names no port (the
+// port is kept); ok is false when it cannot be read.
+func targetPort(to string) (from, upto int, has, ok bool) {
+	if to == "" {
+		return 0, 0, false, true
+	}
+	if strings.HasPrefix(to, "[") {
+		_, rest, found := strings.Cut(to, "]")
+		if !found {
+			return 0, 0, false, false
+		}
+		to = rest
+	} else if strings.Count(to, ":") > 1 {
+		return 0, 0, false, true // a bare IPv6 address: no port
+	}
+	i := strings.LastIndex(to, ":")
+	if i < 0 {
+		return 0, 0, false, !strings.ContainsAny(to, "@{$") // an address alone, or a map
+	}
+	lo, hi, isRange := strings.Cut(to[i+1:], "-")
+	a, err1 := strconv.Atoi(lo)
+	b, err2 := a, error(nil)
+	if isRange {
+		b, err2 = strconv.Atoi(hi)
+	}
+	if err1 != nil || err2 != nil {
+		return 0, 0, false, false
+	}
+	return a, b, true, true
 }
 
 // portValues is which of ports a match's right side holds: a number, a
@@ -168,6 +263,24 @@ func within(ports []int, from, to int) []int {
 		}
 	}
 	return out
+}
+
+// ufwTable reports whether a table holds ufw's chains (ufw on iptables-nft):
+// its rules are read from ufw's own files instead.
+func ufwTable(data []byte) bool {
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return false
+	}
+	for _, obj := range doc.Nftables {
+		var c struct{ Name string }
+		if raw, ok := obj["chain"]; ok && json.Unmarshal(raw, &c) == nil && strings.HasPrefix(c.Name, "ufw-") {
+			return true
+		}
+	}
+	return false
 }
 
 // ufwLimits reports whether a ufw rule rate-limits one of ports: "limit"

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"slices"
@@ -23,7 +24,7 @@ func TestRenderUntrackModes(t *testing.T) {
 	s := render(p)
 	for _, want := range []string{
 		"add element inet v2bx_shield untrack_udp { 53 }",
-		"raw udp dport @untrack_udp notrack",
+		"raw udp dport @untrack_udp fib daddr type local notrack",
 		`rawout oifname != "lo" udp sport @untrack_udp notrack`,
 		"hook output priority -300",
 	} {
@@ -32,7 +33,7 @@ func TestRenderUntrackModes(t *testing.T) {
 		}
 	}
 	// Banned addresses are dropped before anything skips tracking.
-	if strings.Index(s, "raw udp dport @uports jump rawcheck") > strings.Index(s, "raw udp dport @untrack_udp notrack") {
+	if strings.Index(s, "raw udp dport @uports jump rawcheck") > strings.Index(s, "raw udp dport @untrack_udp fib daddr type local notrack") {
 		t.Error("notrack comes before the ban check")
 	}
 	if strings.Contains(s, "ct timeout") {
@@ -44,8 +45,8 @@ func TestRenderUntrackModes(t *testing.T) {
 	for _, want := range []string{
 		"add ct timeout inet v2bx_shield mdns4 { protocol udp; l3proto ip; policy = { unreplied: 5, replied: 5 }; }",
 		"add ct timeout inet v2bx_shield mdns6 { protocol udp; l3proto ip6;",
-		`guard meta nfproto ipv4 udp dport @untrack_udp ct timeout set "mdns4"`,
-		`guard meta nfproto ipv6 udp dport @untrack_udp ct timeout set "mdns6"`,
+		`guard meta nfproto ipv4 udp dport @untrack_udp fib daddr type local ct timeout set "mdns4"`,
+		`guard meta nfproto ipv6 udp dport @untrack_udp fib daddr type local ct timeout set "mdns6"`,
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("timeout: missing %q", want)
@@ -69,36 +70,111 @@ func TestRenderUntrackModes(t *testing.T) {
 	}
 }
 
+// dockerDNS: Docker (iptables-nft) publishing a UDP port to a container.
+// Its DNAT target shows no destination in JSON, only in the text listing.
 const dockerDNS = `{"nftables":[
  {"table":{"family":"ip","name":"nat"}},
  {"chain":{"family":"ip","table":"nat","name":"PREROUTING","type":"nat","hook":"prerouting","prio":-100,"policy":"accept"}},
  {"chain":{"family":"ip","table":"nat","name":"DOCKER"}},
- {"rule":{"family":"ip","table":"nat","chain":"PREROUTING","expr":[{"match":{"op":"==","left":{"fib":{"result":"type","flags":["daddr"]}},"right":"local"}},{"jump":{"target":"DOCKER"}}]}},
- {"rule":{"family":"ip","table":"nat","chain":"DOCKER","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":%s}},{"xt":{"type":"target","name":"DNAT"}}]}}
+ {"rule":{"family":"ip","table":"nat","chain":"PREROUTING","handle":4,"expr":[{"match":{"op":"==","left":{"fib":{"result":"type","flags":["daddr"]}},"right":"local"}},{"jump":{"target":"DOCKER"}}]}},
+ {"rule":{"family":"ip","table":"nat","chain":"DOCKER","handle":7,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":%s}},{"counter":{"packets":0,"bytes":0}},{"xt":{"type":"target","name":"DNAT"}}]}}
 ]}`
+
+// nft -a list table ip nat for the same rules (from a real iptables-nft).
+const dockerText = `table ip nat { # handle 1
+	chain DOCKER { # handle 2
+		udp dport 8080 counter packets 0 bytes 0 dnat to 172.17.0.2:8080 # handle 7
+	}
+}`
 
 func TestNatRewrites(t *testing.T) {
 	ports := []int{53}
+	xtTo := xtTargets(dockerText)
 	for right, want := range map[string]bool{
 		`53`: true, `8080`: false, `{"range":[50,60]}`: true, `{"range":[80,90]}`: false,
 		`{"set":[80,53]}`: true, `{"set":[80,443]}`: false, `"@published"`: true,
 	} {
-		got := natRewrites([]byte(strings.Replace(dockerDNS, "%s", right, 1)), ports)
+		got := natRewrites([]byte(strings.Replace(dockerDNS, "%s", right, 1)), xtTo, ports)
 		if (got != "") != want {
 			t.Errorf("dport %s: %q, want rewrite=%v", right, got, want)
+		}
+	}
+	// An iptables target whose destination the text did not give: unknown.
+	if natRewrites([]byte(strings.Replace(dockerDNS, "%s", "8080", 1)), nil, ports) == "" {
+		t.Error("an unreadable DNAT target counted as safe")
+	}
+	// Another port sent to an MDNS one: its reply leaves from 53 and must be
+	// translated back, so 53 stays tracked.
+	for name, c := range map[string]struct{ json, to string }{
+		"iptables REDIRECT 5353 to 53": {strings.Replace(dockerDNS, "%s", "5353", 1), ":53"},
+		"iptables DNAT 5353 to :53":    {strings.Replace(dockerDNS, "%s", "5353", 1), "203.0.113.1:53"},
+		"iptables DNAT to a range":     {strings.Replace(dockerDNS, "%s", "5353", 1), "203.0.113.1:50-60"},
+		"nft redirect 5353 to 53": {`{"nftables":[
+ {"chain":{"family":"inet","table":"t","name":"pre","type":"nat","hook":"prerouting"}},
+ {"rule":{"family":"inet","table":"t","chain":"pre","handle":3,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":5353}},{"redirect":{"port":53}}]}}]}`, ""},
+		"nft dnat 5353 to [2001:db8::1]:53": {`{"nftables":[
+ {"chain":{"family":"inet","table":"t","name":"pre","type":"nat","hook":"prerouting"}},
+ {"rule":{"family":"inet","table":"t","chain":"pre","handle":3,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":5353}},{"dnat":{"family":"ip6","addr":"2001:db8::1","port":53}}]}}]}`, ""},
+	} {
+		xt := map[int]string{7: c.to}
+		if natRewrites([]byte(c.json), xt, ports) == "" {
+			t.Errorf("%s: not seen", name)
+		}
+	}
+	// Elsewhere: 8080 to a container's 8080, 5353 to 5300.
+	for name, c := range map[string]struct{ json, to string }{
+		"iptables DNAT to a container": {strings.Replace(dockerDNS, "%s", "8080", 1), "172.17.0.2"},
+		"nft dnat 5353 to 5300": {`{"nftables":[
+ {"chain":{"family":"inet","table":"t","name":"pre","type":"nat","hook":"prerouting"}},
+ {"rule":{"family":"inet","table":"t","chain":"pre","handle":3,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":5353}},{"dnat":{"family":"ip","addr":"203.0.113.1","port":5300}}]}}]}`, ""},
+	} {
+		if why := natRewrites([]byte(c.json), map[int]string{7: c.to}, ports); why != "" {
+			t.Errorf("%s: %s", name, why)
 		}
 	}
 	redirectAll := `{"nftables":[
  {"chain":{"family":"inet","table":"t","name":"pre","type":"nat","hook":"prerouting"}},
  {"rule":{"family":"inet","table":"t","chain":"pre","expr":[{"redirect":{"port":5353}}]}}]}`
-	if natRewrites([]byte(redirectAll), ports) == "" {
+	if natRewrites([]byte(redirectAll), nil, ports) == "" {
 		t.Error("a redirect of every port is not seen")
 	}
 	filterOnly := `{"nftables":[
  {"chain":{"family":"inet","table":"f","name":"in","type":"filter","hook":"input"}},
  {"rule":{"family":"inet","table":"f","chain":"in","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":53}},{"accept":null}]}}]}`
-	if why := natRewrites([]byte(filterOnly), ports); why != "" {
+	if why := natRewrites([]byte(filterOnly), nil, ports); why != "" {
 		t.Errorf("a filter rule counted as NAT: %s", why)
+	}
+}
+
+func TestXtTargets(t *testing.T) {
+	text := `table ip nat { # handle 1
+	chain PREROUTING { # handle 1
+		type nat hook prerouting priority dstnat; policy accept;
+		udp dport 8080 counter packets 0 bytes 0 dnat to 172.17.0.2:53 # handle 2
+		udp dport 5353 counter packets 0 bytes 0 redirect to :53 # handle 3
+		udp dport 5000 redirect # handle 4
+		udp dport 6000 dnat ip to [2001:db8::1]:53 # handle 5
+		udp dport 7000 accept # handle 6
+	}
+}`
+	got := xtTargets(text)
+	want := map[int]string{2: "172.17.0.2:53", 3: ":53", 4: "", 5: "[2001:db8::1]:53"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v\nwant %v", got, want)
+	}
+	for to, w := range map[string][4]any{
+		"172.17.0.2:53":    {53, 53, true, true},
+		":50-60":           {50, 60, true, true},
+		"[2001:db8::1]:53": {53, 53, true, true},
+		"172.17.0.2":       {0, 0, false, true},
+		"2001:db8::1":      {0, 0, false, true},
+		"":                 {0, 0, false, true},
+		"172.17.0.2:x":     {0, 0, false, false},
+	} {
+		a, b, has, ok := targetPort(to)
+		if [4]any{a, b, has, ok} != w {
+			t.Errorf("targetPort(%q) = %v %v %v %v", to, a, b, has, ok)
+		}
 	}
 }
 
@@ -150,7 +226,7 @@ func TestManagerUntracksMDNSWhereSafe(t *testing.T) {
 		t.Fatalf("nothing in the way, mode %d", p.UntrackMode)
 	}
 	m.applyIfDirty(m.now())
-	if !strings.Contains(nft.all(), "udp dport @untrack_udp notrack") {
+	if !strings.Contains(nft.all(), "udp dport @untrack_udp fib daddr type local notrack") {
 		t.Fatal("notrack not applied")
 	}
 	if s := render(m.params()); !strings.Contains(s, "untrack_udp { 53 }") || strings.Contains(s, "untrack_udp { 53, 2053 }") {
@@ -199,6 +275,25 @@ func TestManagerUntracksMDNSWhereSafe(t *testing.T) {
 	m.checkUntrack(m.now())
 	if p := m.params(); p.UntrackMode != untrackNotrack {
 		t.Fatalf("ufw on iptables-legacy without limit: mode %d", p.UntrackMode)
+	}
+	// ufw on iptables-nft: its own table drops by default, and is read
+	// from ufw's files instead.
+	m.legacyTables = func() []string { return nil }
+	ufwTableJSON := `{"nftables":[{"chain":{"family":"ip","table":"filter","name":"INPUT","type":"filter","hook":"input","policy":"drop"}},{"chain":{"family":"ip","table":"filter","name":"ufw-before-input"}}]}`
+	nft.lists["tables"] = `{"nftables":[{"table":{"family":"ip","name":"filter"}}]}`
+	nft.lists["table ip filter"] = ufwTableJSON
+	m.untrackKey = ""
+	m.checkUntrack(m.now())
+	if p := m.params(); p.UntrackMode != untrackNotrack {
+		t.Fatalf("ufw on iptables-nft without limit: mode %d", p.UntrackMode)
+	}
+	// ufw beside another firewall that drops by default: that one decides.
+	nft.lists["tables"] = `{"nftables":[{"table":{"family":"ip","name":"filter"}},{"table":{"family":"inet","name":"custom"}}]}`
+	nft.lists["table inet custom"] = `{"nftables":[{"chain":{"family":"inet","table":"custom","name":"in","type":"filter","hook":"input","policy":"drop"}}]}`
+	m.untrackKey = ""
+	m.checkUntrack(m.now())
+	if p := m.params(); p.UntrackMode != untrackTimeout {
+		t.Fatalf("ufw beside an unknown dropping chain: mode %d", p.UntrackMode)
 	}
 	m.cfg.UntrackMDNS = new(bool)
 	if p := m.params(); len(p.Untrack) != 0 {

@@ -226,7 +226,8 @@ func TestKernelE2EManager(t *testing.T) {
 
 // TestKernelE2EManagerMDNS: the running shield picks how MDNS skips
 // connection tracking from the real ruleset: untracked on a clean machine,
-// the short timeout once a NAT rule rewrites an MDNS port.
+// the short timeout once an iptables-nft rule redirects another port to the
+// MDNS one, and answers through the redirect then arrive.
 func TestKernelE2EManagerMDNS(t *testing.T) {
 	if os.Getenv("SHIELD_E2E") == "" {
 		t.Skip("set SHIELD_E2E (see TestKernelE2E)")
@@ -234,7 +235,6 @@ func TestKernelE2EManagerMDNS(t *testing.T) {
 	oldWarm, oldTick, oldScan := warmup, tickEvery, scanEvery
 	warmup, tickEvery, scanEvery = 0, 50*time.Millisecond, 200*time.Millisecond
 	defer func() { warmup, tickEvery, scanEvery = oldWarm, oldTick, oldScan }()
-	nft := execNft{}
 	chains := func() string {
 		out, err := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
 		if err != nil {
@@ -253,26 +253,171 @@ func TestKernelE2EManagerMDNS(t *testing.T) {
 		t.Fatalf("no %q in\n%s", want, got)
 		return ""
 	}
+	dns, err := net.ListenPacket("udp", ":53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dns.Close()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := dns.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = dns.WriteTo(buf[:n], from)
+		}
+	}()
+	// ask sends 20 queries to port from a connected socket, which takes an
+	// answer only from that port, and counts the answers.
+	ask := func(port int) int {
+		t.Helper()
+		script := `
+import socket, sys
+got = 0
+for i in range(20):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.5)
+    s.bind(("203.0.113.2", 0)); s.connect(("203.0.113.1", int(sys.argv[1])))
+    try:
+        s.send(b"q%d" % i)
+        if s.recv(100) == b"q%d" % i: got += 1
+    except OSError: pass
+    s.close()
+print(got)
+`
+		out, err := exec.Command("ip", "netns", "exec", os.Getenv("SHIELD_E2E"), "python3", "-c", script, strconv.Itoa(port)).CombinedOutput()
+		if err != nil {
+			t.Fatal(err, string(out))
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+		return n
+	}
 	Start(conf.ShieldConfig{}, t.TempDir()+"/state.json")
 	defer Stop()
 	SetNode("m", 53, "mdns", "", "", "mdns:13")
-	got := waitFor("udp dport @untrack_udp notrack")
+	got := waitFor("udp dport @untrack_udp fib daddr type local notrack")
 	if !strings.Contains(got, `oifname != "lo" udp sport @untrack_udp notrack`) || strings.Contains(got, "ct timeout set") {
 		t.Fatalf("clean machine: not untracked both ways\n%s", got)
 	}
 	t.Log("clean machine: MDNS queries and answers untracked")
 
-	// Docker-style publishing of a second MDNS port: its entries are needed.
-	if err := nft.Apply("add table ip e2enat\nadd chain ip e2enat pre { type nat hook prerouting priority -100; }\nadd rule ip e2enat pre udp dport 5300 dnat to 203.0.113.1:53\n"); err != nil {
-		t.Fatal(err)
+	if got := ask(53); got != 20 {
+		t.Fatalf("untracked: %d of 20 queries to 53 answered", got)
 	}
-	defer nft.Apply("delete table ip e2enat\n")
+
+	// iptables-nft (as Docker or a port forward writes it) sends 5353 to the
+	// MDNS port. The query arrives tracked on 5353, so its answer from 53
+	// must stay tracked to be translated back to 5353.
+	if out, err := exec.Command("iptables-nft", "-t", "nat", "-A", "PREROUTING", "-p", "udp", "--dport", "5353", "-j", "REDIRECT", "--to-ports", "53").CombinedOutput(); err != nil {
+		t.Skipf("iptables-nft unavailable: %v %s", err, out)
+	}
+	defer exec.Command("nft", "delete", "table", "ip", "nat").Run()
+	if got := ask(5353); got != 0 {
+		t.Fatalf("the answer through a redirect arrived although untracked (%d); the test proves nothing", got)
+	}
+	// A new MDNS port makes the shield check again; it finds the redirect.
 	SetNode("m2", 5300, "mdns", "", "", "mdns:14")
 	got = waitFor(`ct timeout set "mdns4"`)
 	if strings.Contains(got, "notrack") {
-		t.Fatalf("NAT on an MDNS port: still untracked\n%s", got)
+		t.Fatalf("a redirect to the MDNS port: still untracked\n%s", got)
 	}
-	t.Log("a NAT rule on an MDNS port: tracked with the short timeout instead")
+	if got := ask(5353); got != 20 {
+		t.Fatalf("through the redirect: %d of 20 answered", got)
+	}
+	if got := ask(53); got != 20 {
+		t.Fatalf("direct, short timeout: %d of 20 answered", got)
+	}
+	t.Log("a redirect to the MDNS port: kept tracked (5 s), and answers come back through it")
+}
+
+// TestKernelE2EMDNSForwarded: a DNS query the server only routes (a VPN
+// client's or a container's, to a resolver elsewhere) keeps its entry, which
+// masquerade needs; only queries to the server itself skip tracking.
+func TestKernelE2EMDNSForwarded(t *testing.T) {
+	cli := os.Getenv("SHIELD_E2E")
+	if cli == "" {
+		t.Skip("set SHIELD_E2E (see TestKernelE2E)")
+	}
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatal(args, err, string(out))
+		}
+	}
+	// A resolver at 198.51.100.2 behind the server, with no route back to the
+	// client: only a masqueraded query can be answered.
+	run("ip", "netns", "add", "e2eup")
+	defer exec.Command("ip", "netns", "del", "e2eup").Run()
+	run("ip", "link", "add", "vu", "type", "veth", "peer", "name", "vup")
+	run("ip", "link", "set", "vup", "netns", "e2eup")
+	run("ip", "addr", "add", "198.51.100.1/24", "dev", "vu")
+	run("ip", "link", "set", "vu", "up")
+	run("ip", "-n", "e2eup", "addr", "add", "198.51.100.2/24", "dev", "vup")
+	run("ip", "-n", "e2eup", "link", "set", "vup", "up")
+	run("sysctl", "-qw", "net.ipv4.ip_forward=1")
+	run("ip", "-n", cli, "route", "add", "198.51.100.0/24", "via", "203.0.113.1")
+	defer exec.Command("ip", "-n", cli, "route", "del", "198.51.100.0/24").Run()
+	nft := execNft{}
+	if err := nft.Apply("add table ip e2emasq\nadd chain ip e2emasq post { type nat hook postrouting priority 100; }\nadd rule ip e2emasq post oifname \"vu\" masquerade\n"); err != nil {
+		t.Fatal(err)
+	}
+	defer nft.Apply("delete table ip e2emasq\n")
+	echo := exec.Command("ip", "netns", "exec", "e2eup", "python3", "-c", `
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("198.51.100.2", 53))
+while True:
+    d, a = s.recvfrom(1500)
+    try: s.sendto(d, a)
+    except OSError: pass  # an unmasqueraded query: no route back
+`)
+	if err := echo.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Process.Kill()
+	time.Sleep(300 * time.Millisecond)
+	ask := func() int {
+		t.Helper()
+		out, err := exec.Command("ip", "netns", "exec", cli, "python3", "-c", `
+import socket
+got = 0
+for i in range(10):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.5)
+    s.bind(("203.0.113.2", 0)); s.connect(("198.51.100.2", 53))
+    try:
+        s.send(b"q%d" % i)
+        if s.recv(100) == b"q%d" % i: got += 1
+    except OSError: pass
+    s.close()
+print(got)
+`).CombinedOutput()
+		if err != nil {
+			t.Fatal(err, string(out))
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+		return n
+	}
+	if got := ask(); got != 10 {
+		t.Fatalf("without the shield: %d of 10 forwarded queries answered; the setup is wrong", got)
+	}
+	defer nft.Apply("delete table inet " + table + "\n")
+	p := params{UDPPorts: []int{53}, Exempt: []int{53}, Untrack: []int{53}, UntrackMode: untrackNotrack,
+		Rate: 50, Burst: 100, MaxConn: 400, BanSeconds: 60, Ban: true}
+	rendered := render(p)
+	// Untracking every packet to port 53, the forwarded query loses its
+	// masquerade: this is what the rule must not do.
+	if err := nft.Apply(strings.Replace(rendered, " fib daddr type local notrack", " notrack", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if got := ask(); got != 0 {
+		t.Fatalf("untracked forwarded queries were answered (%d); the test proves nothing", got)
+	}
+	if err := nft.Apply(rendered); err != nil {
+		t.Fatal(err)
+	}
+	if got := ask(); got != 10 {
+		t.Fatalf("forwarded DNS through the shield: %d of 10 answered", got)
+	}
+	t.Log("a routed DNS query stays tracked and masqueraded; only queries to the server skip tracking")
 }
 
 // TestKernelE2EScanners: the scanner trap against real traffic.

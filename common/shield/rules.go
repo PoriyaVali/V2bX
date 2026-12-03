@@ -223,8 +223,8 @@ func render(p params) string {
 	if len(untrack) > 0 && p.UntrackMode == untrackTimeout {
 		// After conntrack: the kernel sets a timeout only on the entry of a
 		// brand-new connection, which does not exist yet in the raw hook.
-		rule("guard", `meta nfproto ipv4 udp dport @untrack_udp ct timeout set "mdns4"`)
-		rule("guard", `meta nfproto ipv6 udp dport @untrack_udp ct timeout set "mdns6"`)
+		rule("guard", `meta nfproto ipv4 udp dport @untrack_udp fib daddr type local ct timeout set "mdns4"`)
+		rule("guard", `meta nfproto ipv6 udp dport @untrack_udp fib daddr type local ct timeout set "mdns6"`)
 	}
 	trusted := func(chain string) {
 		rule(chain, "ip saddr @allow4 return")
@@ -264,7 +264,10 @@ func render(p params) string {
 	switch {
 	case len(untrack) == 0:
 	case p.UntrackMode == untrackNotrack:
-		rule("raw", "udp dport @untrack_udp notrack")
+		// Only queries to this machine: a container's or a VPN client's own
+		// DNS query passing through to port 53 elsewhere needs its entry
+		// for masquerade.
+		rule("raw", "udp dport @untrack_udp fib daddr type local notrack")
 		rule("rawout", `oifname != "lo" udp sport @untrack_udp notrack`)
 	}
 

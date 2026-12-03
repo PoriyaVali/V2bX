@@ -14,18 +14,22 @@ common/shield/{shield_test,kernel_e2e_test}.go, conf/shield.go,
 node/controller.go, docs/shield.md, README.md, docs/releases/v1.15.0.md.
 
 - Root cause fix: set untrack_udp = exempt (MDNS) ports. Mode notrack:
-  `raw udp dport @untrack_udp notrack` and new chain `rawout` (output -300)
+  `raw udp dport @untrack_udp fib daddr type local notrack` (local only: a
+  routed DNS query keeps its entry for masquerade) and new chain `rawout` (output -300)
   `oifname != "lo" udp sport @untrack_udp notrack`. Untracked packets skip
   flood/conncap (`ct state != new return`; MDNS was exempt anyway), still hit
   raw bans and the scanner guard (now `ct state { new, untracked }`), and pass
   the input firewall (`udp dport @open_udp`).
 - Safety (untrackBlocker, every 5 min and when MDNS ports change): notrack only
-  when no NAT may rewrite the port (nft -j tables with a nat chain:
-  dnat/redirect/xt DNAT|REDIRECT matching the port, no dport, named sets,
-  `!=`; any iptables-legacy nat table), no iptables-legacy filter table unless
+  when no NAT may rewrite the port or send another port to it (nft -j tables
+  with a nat chain: dnat/redirect/xt DNAT|REDIRECT matching the port or whose
+  target port is one, no dport, named sets, `!=`; iptables-nft xt targets
+  read from `nft -a list table` text by handle, unreadable = unsafe; any
+  iptables-legacy nat table), no iptables-legacy filter table unless
   ufw is on (legacyTables reads /proc/net/ip{,6}_tables_names), no ufw
   `limit` on it, and no unknown nft input chain with policy drop
-  (ufw/firewalld OK). Otherwise mode timeout:
+  (firewalld OK; ufw's own table, with ufw-* chains, OK; another dropping
+  chain beside ufw still blocks). Otherwise mode timeout:
   ct timeout objects mdns4/mdns6 (5 s) set in the guard chain (-150; the
   kernel applies `ct timeout set` only to an unconfirmed new entry, so it is
   ineffective at -300 - found by the kernel test). If nft refuses the rendered
@@ -42,6 +46,11 @@ node/controller.go, docs/shield.md, README.md, docs/releases/v1.15.0.md.
 - Panel in lockdown: already allowed via resolved ApiHost (6b9c82b); proven by
   TestPanelPassesLockdown and in the kernel test (.8 allowed connects to 2053
   in lockdown, stranger refused).
+- Review round 1 (Codex P1, P2) fixed in a follow-up commit: target ports of
+  NAT rules (5353 redirected to 53 broke the reply under notrack - shown in
+  the kernel), and ufw no longer hides another dropping chain. Found while
+  fixing: notrack also hit routed DNS queries (masquerade lost) - now
+  `fib daddr type local`, shown in the kernel.
 - Not done (design in PR body only): reporting "shield locked" to Irboard
   instead of "Unreachable". Not done: per-port lockdown (table is shared).
 
@@ -53,7 +62,10 @@ TestKernelE2E, Manager, Scanners, new MDNSUntracked (300 tracked queries ->
 answer; lockdown: stranger refused, allow-listed panel connects, MDNS
 answers; timeout mode: 300 entries gone in 7 s) and new ManagerMDNS (real
 manager picks notrack on a clean ruleset, switches to timeout after a real
-DNAT rule on an MDNS port). raiseBuckets run once against the real kernel in
+iptables-nft REDIRECT 5353->53: answers via 5353 fail under notrack, and
+after the switch to timeout all arrive) and new MDNSForwarded (routed DNS
+with masquerade: 0/10 with an unconditional notrack, 10/10 with the local
+one). raiseBuckets run once against the real kernel in
 the init netns (4096 -> 16384) and in a netns (read-only sysctl). Note:
 nf_conntrack_count keeps expired entries until GC; tests count listed ones.
 

@@ -5,6 +5,7 @@
 package shield
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,6 +55,14 @@ func (execNft) List(args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("nft list: %v", err)
 	}
 	return out, nil
+}
+
+// nftTableText lists a table as text with rule handles: iptables-nft's
+// targets show their arguments only there.
+func nftTableText(family, name string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "nft", "-a", "list", "table", family, name).Output()
 }
 
 func firstLines(b []byte, n int) string {
@@ -141,6 +150,7 @@ type Manager struct {
 	// The machine, replaced in tests.
 	lookup       func(ctx context.Context, host string) ([]netip.Addr, error)
 	legacyTables func() []string
+	nftText      func(family, name string) ([]byte, error) // nft -a list table, as text
 	ufwOn        func() bool
 	conntrack    func() (io.ReadCloser, error)
 	listeners    func() []listener
@@ -170,7 +180,7 @@ func newManager(cfg conf.ShieldConfig, statePath string, nft nftRunner, press fu
 		nft: nft, pressure: press, now: time.Now, statePath: statePath,
 		nodes: map[string]nodePort{}, dirty: true, book: newBanBook(),
 		listeners: listeners, ufwRules: ufwRules, sshConfig: sshConfigPorts, ephemeral: ephemeralPorts,
-		legacyTables: legacyTables, ufwOn: ufwEnabled,
+		legacyTables: legacyTables, nftText: nftTableText, ufwOn: ufwEnabled,
 		conntrack: func() (io.ReadCloser, error) { return os.Open("/proc/net/nf_conntrack") },
 		// Until the machine is checked, MDNS entries are only shortened:
 		// safe beside any NAT rule or firewall.
@@ -709,6 +719,7 @@ func (m *Manager) untrackBlocker(ports []int) string {
 	if json.Unmarshal(data, &doc) != nil {
 		return "the firewall could not be read"
 	}
+	ufw := m.ufwOn()
 	other := ""
 	for _, obj := range doc.Nftables {
 		var t struct{ Family, Name string }
@@ -720,27 +731,31 @@ func (m *Manager) untrackBlocker(ports []int) string {
 		if err != nil {
 			return "the firewall could not be read"
 		}
-		if why := natRewrites(data, ports); why != "" {
+		var xtTo map[int]string
+		if bytes.Contains(data, []byte(`"xt"`)) {
+			// iptables-nft rules: their NAT destinations show only as text.
+			if text, err := m.nftText(t.Family, t.Name); err == nil {
+				xtTo = xtTargets(string(text))
+			}
+		}
+		if why := natRewrites(data, xtTo, ports); why != "" {
 			return why
 		}
-		if other == "" {
-			other = otherFirewall(data)
+		if other == "" && !(ufw && ufwTable(data)) {
+			other = otherFirewall(data) // firewalld, or a chain that drops by default
 		}
 	}
-	if m.ufwOn() {
-		other = "ufw"
+	// Every firewall here must accept untracked packets: firewalld does, ufw
+	// does unless it rate-limits the port, and anything else may not.
+	if other != "" && other != "firewalld" {
+		return "the firewall " + other + " may accept only connections it tracked"
 	}
-	switch other {
-	case "", "firewalld":
-		// None, or firewalld, which accepts untracked new packets.
-		return ""
-	case "ufw":
+	if ufw {
 		if rules, _ := m.ufwRules(); ufwLimits(rules, ports) {
 			return "a ufw limit rule counts only tracked connections"
 		}
-		return ""
 	}
-	return "the firewall " + other + " may accept only connections it tracked"
+	return ""
 }
 
 func (m *Manager) prune(now time.Time) {

@@ -133,8 +133,10 @@ entry for 30 seconds for one question and one answer; on a small server those
 entries alone filled the table, and the shield took the full table for an
 attack and locked every other node.
 
-So the queries to an MDNS node's port and its answers skip connection tracking
-(`notrack`): they never enter the table. Nothing is lost: MDNS ports are never
+So the queries to an MDNS node's port on this server and its answers skip
+connection tracking (`notrack`): they never enter the table. A DNS query the
+server only routes (a VPN client's or a container's, to a resolver elsewhere)
+stays tracked, since masquerade needs it. Nothing is lost: MDNS ports are never
 limited anyway, bans and the scanner trap still drop their senders, and the port
 firewall still lets them in. The log says
 `Shield: MDNS queries and answers skip the connection tracking table`.
@@ -144,14 +146,15 @@ seconds instead of 30, and the log says why
 (`MDNS queries stay in the connection tracking table, for 5 seconds instead of
 30 ... why="..."`):
 
-- a NAT rule that may rewrite the port (Docker publishing it, a redirect, any
-  iptables nat table);
+- a NAT rule that may rewrite the port, or send another port to it (Docker
+  publishing it, a redirect from 5353 to 53, any iptables-legacy nat table);
 - ufw rate-limiting the port (`ufw limit`);
 - another firewall whose input chain drops by default, or iptables-legacy
   filter rules other than ufw's (they may accept only connections they
   tracked).
 
-ufw's and firewalld's usual rules accept untracked packets. The shield checks
+ufw's and firewalld's usual rules accept untracked packets; beside them, any
+other firewall is still checked. The shield checks
 again every 5 minutes and when MDNS ports change. If the kernel refuses either
 rule, the shield runs without it, as before, and logs a warning; no port is
 closed. `"UntrackMDNS": false` keeps MDNS tracked as before.

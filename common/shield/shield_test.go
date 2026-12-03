@@ -393,6 +393,7 @@ func testManager(t *testing.T, cfg conf.ShieldConfig, nft *fakeNft) *Manager {
 	}
 	m.sshConfig = func() []uint16 { return []uint16{2222} }
 	m.legacyTables = func() []string { return nil }
+	m.nftText = func(family, name string) ([]byte, error) { return []byte(nft.lists["text "+family+" "+name]), nil }
 	m.ufwOn = func() bool { return false }
 	m.ufwRules = func() (string, string) { return "", "" }
 	m.ephemeral = func() portRange { return portRange{32768, 60999} }
