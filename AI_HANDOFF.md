@@ -7,6 +7,7 @@ bots. Implemented by Claude on top of v1.14.0 (dev_new ff6d78b). No Codex
 work is changed. Release notes: docs/releases/v1.15.0.md (not tagged).
 
 Files: common/shield/{rules,shield,bans,listeners,listeners_linux,admin}.go,
+node/controller.go,
 new common/shield/sockdiag_linux.go and sockdiag_linux_test.go,
 common/shield/{shield_test,kernel_e2e_test}.go, conf/shield.go,
 docs/shield.md, README.md, docs/releases/v1.15.0.md.
@@ -29,6 +30,13 @@ docs/shield.md, README.md, docs/releases/v1.15.0.md.
 - Low-end: listeners() asks sock_diag for LISTEN/unconnected sockets only;
   /proc/net fallback. 9k sockets: ~160 ms -> ~1 ms per 30 s scan. A failed
   read returns nil and scanPorts keeps the last scan (no mass "dark" ports).
+- Panel allow: SetNode takes the node's ApiHost; resolvePanels (every scan,
+  re-looked-up every 5 min or when hosts change, 3 s timeout, failures keep the
+  previous addresses) adds the panel's public addresses to params.Allow. Fixes
+  Irboard's port check showing "unreachable" during lockdown and keeps it out
+  of the scanner trap. Irboard's probe (scripts/node_port_probe.py) was run
+  against a real V2bX hy2 server: plain and salamander answer Version
+  Negotiation; a wrong obfs password gives no_reply.
 - Scan bans survive restart (savedState.Scanners); Unban and user sign-in
   remove scan entries; status shows banned scanners and "scanners" drops.
 

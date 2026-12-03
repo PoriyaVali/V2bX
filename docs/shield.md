@@ -83,6 +83,11 @@ The limits apply to strangers only. Trust is learned, not configured:
   forwarded address, never the edge's. Instead the kernel marks an address busy
   once one of its connections has carried real traffic (2,000 packets from the
   client, megabytes), and busy addresses are never limited.
+- **The panel.** Every node's `ApiHost` is looked up (again every 5
+  minutes) and its addresses are never limited, banned or locked out, so the
+  panel's port checks keep working during an attack and never trip the scanner
+  trap on a node that is not running yet. A panel behind a CDN is seen by its
+  CDN address: add the panel server's own address to `AllowList`.
 - **Warm-up.** For the first 3 minutes after a start nothing is banned (an
   address over the limit only loses the excess), so users behind a relay can
   sign in and make it trusted first.

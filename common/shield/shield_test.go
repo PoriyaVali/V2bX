@@ -1,6 +1,8 @@
 package shield
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"slices"
@@ -392,8 +394,8 @@ func testManager(t *testing.T, cfg conf.ShieldConfig, nft *fakeNft) *Manager {
 func TestManagerOpensNodePortsAndClosesTheRest(t *testing.T) {
 	nft := &fakeNft{}
 	m := testManager(t, conf.ShieldConfig{OpenPorts: []string{"5000-5100/udp"}}, nft)
-	SetNode("a", 8443, "vless", "http")
-	SetNode("b", 5353, "mdns", "")
+	SetNode("a", 8443, "vless", "http", "")
+	SetNode("b", 5353, "mdns", "", "")
 	m.scanPorts()
 	p := m.params()
 	if !p.Firewall {
@@ -558,7 +560,7 @@ func TestManagerScannerTrapFollowsTheScan(t *testing.T) {
 	if m.params().Trap {
 		t.Fatal("trap on before the first scan")
 	}
-	SetNode("a", 8443, "vless", "")
+	SetNode("a", 8443, "vless", "", "")
 	m.scanPorts()
 	p := m.params()
 	if !p.Trap || p.Firewall {
@@ -637,5 +639,56 @@ func TestManagerKeepsTheLastScanWhenSocketsAreUnreadable(t *testing.T) {
 	after := m.params()
 	if m.dirty || !slices.Equal(before.OpenTCP, after.OpenTCP) || !slices.Equal(before.LitTCP, after.LitTCP) {
 		t.Fatalf("an unreadable socket list changed the ports: %v -> %v", before.LitTCP, after.LitTCP)
+	}
+}
+
+// The panel checks every node's port; a node it lists that is not running
+// yet is a port nothing listens on. Its addresses are always allowed.
+func TestManagerAllowsThePanel(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Panel.Example.com:8443/": "panel.example.com",
+		"panel.example.com":               "panel.example.com",
+		"http://[2001:db8::1]:80":         "2001:db8::1",
+		"":                                "",
+	} {
+		if got := panelHost(in); got != want {
+			t.Errorf("panelHost(%q) = %q, want %q", in, got, want)
+		}
+	}
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	fail := false
+	m.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if fail {
+			return nil, errors.New("resolver down")
+		}
+		if host != "panel.example.com" {
+			t.Errorf("looked up %q", host)
+		}
+		return []netip.Addr{mustAddr("198.51.100.20"), mustAddr("10.0.0.5")}, nil
+	}
+	SetNode("a", 8443, "vless", "", "https://panel.example.com")
+	SetNode("b", 9443, "vless", "", "203.0.113.30")
+	now := m.now()
+	m.resolvePanels(now)
+	allow := m.params().Allow
+	for _, want := range []string{"198.51.100.20/32", "203.0.113.30/32"} {
+		if !slices.Contains(allow, netip.MustParsePrefix(want)) {
+			t.Fatalf("%s not allowed: %v", want, allow)
+		}
+	}
+	if !strings.Contains(render(m.params()), "allow4 { ") || !strings.Contains(render(m.params()), "198.51.100.20") {
+		t.Fatal("the panel is not in the allow set")
+	}
+	fail = true
+	m.resolvePanels(now.Add(resolveEvery))
+	if !slices.Contains(m.params().Allow, netip.MustParsePrefix("198.51.100.20/32")) {
+		t.Fatal("a failed lookup dropped the panel")
+	}
+	RemoveNode("a")
+	RemoveNode("b")
+	m.resolvePanels(now.Add(2 * resolveEvery))
+	if len(m.panelIPs) != 0 {
+		t.Fatal("a panel no node uses stays allowed: ", m.panelIPs)
 	}
 }

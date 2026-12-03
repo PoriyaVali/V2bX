@@ -199,7 +199,7 @@ func TestKernelE2EManager(t *testing.T) {
 	if current.Load() == nil {
 		t.Fatal("not started")
 	}
-	SetNode("n", 8443, "vless", "")
+	SetNode("n", 8443, "vless", "", "")
 	Trust("203.0.113.3:40000", "user")
 	time.Sleep(time.Second)
 	s, err := Status()

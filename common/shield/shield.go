@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -64,7 +66,8 @@ func firstLines(b []byte, n int) string {
 type nodePort struct {
 	port     int
 	exempt   bool
-	certHTTP bool // the certificate is issued over HTTP: port 80 must answer
+	certHTTP bool   // the certificate is issued over HTTP: port 80 must answer
+	panel    string // the panel's host name or address
 }
 
 // Timings, variables so tests can shorten them.
@@ -75,6 +78,7 @@ var (
 	reviewEvery  = 30 * time.Second
 	persistEvery = 5 * time.Minute
 	scanEvery    = 30 * time.Second
+	resolveEvery = 5 * time.Minute
 )
 
 type Manager struct {
@@ -116,7 +120,15 @@ type Manager struct {
 	litKnown       bool
 
 	sshPorts []uint16
+	// The panels' addresses, always allowed: a panel checks every node's
+	// port, and a node it lists that is not running yet is a port nothing
+	// listens on. panelKey is the host list they were resolved for.
+	panelIPs []netip.Prefix
+	panelKey string
+	panelAt  time.Time
+
 	// The machine, replaced in tests.
+	lookup    func(ctx context.Context, host string) ([]netip.Addr, error)
 	listeners func() []listener
 	sshConfig func() []uint16
 	ephemeral func() portRange
@@ -143,6 +155,9 @@ func newManager(cfg conf.ShieldConfig, statePath string, nft nftRunner, press fu
 		nft: nft, pressure: press, now: time.Now, statePath: statePath,
 		nodes: map[string]nodePort{}, dirty: true, book: newBanBook(),
 		listeners: listeners, sshConfig: sshConfigPorts, ephemeral: ephemeralPorts,
+		lookup: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		},
 		queue: make(chan netip.Addr, trustQueueCap),
 		stop:  make(chan struct{}), done: make(chan struct{}),
 	}, nil
@@ -252,15 +267,16 @@ func (m *Manager) trust(ip, user string) {
 // SetNode tells the shield a node's port, which stays open on TCP and UDP
 // for every core. MDNS ports are not rate limited: their packets come from
 // the public resolvers, not from users. certMode "http" keeps port 80 open
-// for the certificate's HTTP challenge.
-func SetNode(tag string, port int, nodeType, certMode string) {
+// for the certificate's HTTP challenge. apiHost is the panel's URL: its
+// addresses are never limited or banned.
+func SetNode(tag string, port int, nodeType, certMode, apiHost string) {
 	m := current.Load()
 	if m == nil || port <= 0 || port > 65535 {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	np := nodePort{port: port, exempt: nodeType == "mdns", certHTTP: certMode == "http"}
+	np := nodePort{port: port, exempt: nodeType == "mdns", certHTTP: certMode == "http", panel: panelHost(apiHost)}
 	if m.nodes[tag] != np {
 		m.nodes[tag] = np
 		m.dirty = true
@@ -283,7 +299,7 @@ func RemoveNode(tag string) {
 // params is the rendering for the current state. Called with m.mu held, or
 // before the loop starts.
 func (m *Manager) params() params {
-	p := params{Allow: m.allow, Ban: m.warmed, Lockdown: m.adapt.lockdown, Firewall: m.firewall, NoConnCap: m.noConnCap}
+	p := params{Allow: append(slices.Clone(m.allow), m.panelIPs...), Ban: m.warmed, Lockdown: m.adapt.lockdown, Firewall: m.firewall, NoConnCap: m.noConnCap}
 	exempt := map[int]bool{}
 	for _, n := range m.nodes {
 		p.TCPPorts = append(p.TCPPorts, n.port)
@@ -352,6 +368,7 @@ func (m *Manager) loop() {
 		}
 		if now.Sub(lastScan) >= scanEvery {
 			lastScan = now
+			m.resolvePanels(now)
 			m.scanPorts()
 		}
 		if now.Sub(lastSample) >= sampleEvery {
@@ -653,6 +670,84 @@ func (m *Manager) scanPorts() {
 		m.closedNote = note
 		if note != "" {
 			log.WithField("closed", note).Warn("Shield: closed to the internet: programs listening on ports no node uses. To open one, add it to Shield.OpenPorts")
+		}
+	}
+}
+
+// panelHost is the host of a panel URL ("https://panel.example.com:8443/"),
+// or "" when there is none.
+func panelHost(apiHost string) string {
+	apiHost = strings.TrimSpace(apiHost)
+	if !strings.Contains(apiHost, "://") {
+		apiHost = "https://" + apiHost
+	}
+	u, err := url.Parse(apiHost)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+// resolvePanels looks the panels' addresses up when the hosts change and
+// every resolveEvery. A lookup that fails keeps what that host had: a
+// resolver hiccup must not make the panel a stranger.
+func (m *Manager) resolvePanels(now time.Time) {
+	m.mu.Lock()
+	var hosts []string
+	for _, n := range m.nodes {
+		if n.panel != "" {
+			hosts = append(hosts, n.panel)
+		}
+	}
+	slices.Sort(hosts)
+	hosts = slices.Compact(hosts)
+	key := strings.Join(hosts, " ")
+	if key == m.panelKey && now.Sub(m.panelAt) < resolveEvery {
+		m.mu.Unlock()
+		return
+	}
+	old, oldKey := m.panelIPs, m.panelKey
+	m.mu.Unlock()
+
+	var found []netip.Prefix
+	failed := false
+	for _, h := range hosts {
+		addrs := []netip.Addr{}
+		if a, err := netip.ParseAddr(h); err == nil {
+			addrs = append(addrs, a)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			got, err := m.lookup(ctx, h)
+			cancel()
+			if err != nil {
+				failed = true
+				continue
+			}
+			addrs = got
+		}
+		for _, a := range addrs {
+			if a = a.Unmap(); public(a) {
+				found = append(found, netip.PrefixFrom(a, a.BitLen()))
+			}
+		}
+	}
+	if failed && key == oldKey {
+		found = append(found, old...)
+	}
+	slices.SortFunc(found, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	found = slices.Compact(found)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.panelKey, m.panelAt = key, now
+	if !slices.Equal(found, m.panelIPs) {
+		m.panelIPs, m.dirty = found, true
+		if len(found) > 0 {
+			parts := make([]string, len(found))
+			for i, p := range found {
+				parts[i] = p.Addr().String()
+			}
+			log.WithField("panel", strings.Join(parts, ",")).Info("Shield: the panel's addresses are never limited or banned")
 		}
 	}
 }
