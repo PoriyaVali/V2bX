@@ -116,9 +116,48 @@ The shield samples its counters and the machine every 10 seconds.
   week (and CDN edges). Everyone connected keeps going. It lifts after two calm
   minutes. This is what keeps a flood from leaving the server unreachable until
   someone restarts it.
+  The lockdown message names what fills the connection tracking table, for
+  example `top="97% udp/53 (mdns:13), 2% tcp/2053 (trusttunnel:7) of 28000
+  entries"`, so a flood and a node that simply needs more room look different.
 - At start it raises kernel settings a flood leans on when they are lower (SYN
   cookies, SYN backlog, accept queue, connection tracking table sized to the
-  RAM). It never lowers a setting.
+  RAM, and its hash to a quarter of the table so a full table is still searched
+  quickly). It never lowers a setting. A setting it cannot raise (the hash,
+  inside a container) is logged with the command that raises it.
+
+## MDNS skips the connection tracking table
+
+An MDNS (DNS tunnel) node receives the public resolvers' queries on its port:
+hundreds a second, each from a new source port. Tracked, each one is a table
+entry for 30 seconds for one question and one answer; on a small server those
+entries alone filled the table, and the shield took the full table for an
+attack and locked every other node.
+
+So the queries to an MDNS node's port on this server and its answers skip
+connection tracking (`notrack`): they never enter the table. A DNS query the
+server only routes (a VPN client's or a container's, to a resolver elsewhere)
+stays tracked, since masquerade needs it. Nothing is lost: MDNS ports are never
+limited anyway, bans and the scanner trap still drop their senders, and the port
+firewall still lets them in. The log says
+`Shield: MDNS queries and answers skip the connection tracking table`.
+
+Some setups need those entries. Then the queries stay in the table but for 5
+seconds instead of 30, and the log says why
+(`MDNS queries stay in the connection tracking table, for 5 seconds instead of
+30 ... why="..."`):
+
+- a NAT rule that may rewrite the port, or send another port to it (Docker
+  publishing it, a redirect from 5353 to 53, any iptables-legacy nat table);
+- ufw rate-limiting the port (`ufw limit`);
+- another firewall whose input chain drops by default, or iptables-legacy
+  filter rules other than ufw's (they may accept only connections they
+  tracked).
+
+ufw's and firewalld's usual rules accept untracked packets; beside them, any
+other firewall is still checked. The shield checks
+again every 5 minutes and when MDNS ports change. If the kernel refuses either
+rule, the shield runs without it, as before, and logs a warning; no port is
+closed. `"UntrackMDNS": false` keeps MDNS tracked as before.
 
 ## What it cannot do
 
@@ -149,6 +188,7 @@ Every field is optional:
     "MaxBanHours": 24,
     "TrustMinutes": 30,
     "BlockScanners": true,
+    "UntrackMDNS": true,
     "Hardening": true
   }
 }
@@ -161,6 +201,8 @@ Every field is optional:
 - `AllowList`: addresses and networks never limited (monitoring, your relay
   servers).
 - `BlockScanners`: ban scanner bots (default on).
+- `UntrackMDNS`: keep MDNS queries out of the connection tracking table
+  (default on).
 - `Enable: false` turns the whole shield off. Changes take effect on restart.
 
 ## Commands

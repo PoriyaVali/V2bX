@@ -1,6 +1,91 @@
 # AI work log and handoff
 
-## Active handoff - 2026-12-03 - Claude - Shield: scanner bots, IPv6 /64, sock_diag; not released
+## Active handoff - 2026-12-03 - Claude - Shield: MDNS out of conntrack, lockdown breakdown, conntrack hash; v1.15.0 release requested
+
+Owner reported MDNS (DNS tunnel) nodes pushing the shield into lockdown: the
+conntrack table fills with inbound UDP/53 queries (one 30 s entry each) and
+other nodes (TrustTunnel on 2053) lose new users. Implemented by Claude on
+dev_new 1e7b97b. No Codex work changed. Irboard PR #58 untouched. No tag,
+release or merge; one PR to dev_new.
+
+Release: afterwards the owner asked to publish a new version with the latest
+fixes. Plan: merge PR #39 into dev_new once its CI is green, then run Build
+and Release by hand on dev_new with tag v1.15.0, the body of
+docs/releases/v1.15.0.md as notes and skip_tests=false (as v1.14.0). The
+GitHub release v1.15.0 and that run are the record of the outcome; nothing
+here says it passed.
+
+Files: new common/shield/untrack.go and untrack_test.go;
+common/shield/{rules,shield,listeners_linux,platform_linux,platform_other}.go,
+common/shield/{shield_test,kernel_e2e_test}.go, conf/shield.go,
+node/controller.go, docs/shield.md, README.md, docs/releases/v1.15.0.md.
+
+- Root cause fix: set untrack_udp = exempt (MDNS) ports. Mode notrack:
+  `raw udp dport @untrack_udp fib daddr type local notrack` (local only: a
+  routed DNS query keeps its entry for masquerade) and new chain `rawout` (output -300)
+  `oifname != "lo" udp sport @untrack_udp notrack`. Untracked packets skip
+  flood/conncap (`ct state != new return`; MDNS was exempt anyway), still hit
+  raw bans and the scanner guard (now `ct state { new, untracked }`), and pass
+  the input firewall (`udp dport @open_udp`).
+- Safety (untrackBlocker, every 5 min and when MDNS ports change): notrack only
+  when no NAT may rewrite the port or send another port to it (nft -j tables
+  with a nat chain: dnat/redirect/xt DNAT|REDIRECT matching the port or whose
+  target port is one, no dport, named sets, `!=`; iptables-nft xt targets
+  read from `nft -a list table` text by handle, unreadable = unsafe; any
+  iptables-legacy nat table), no iptables-legacy filter table unless
+  ufw is on (legacyTables reads /proc/net/ip{,6}_tables_names), no ufw
+  `limit` on it, and no unknown nft input chain with policy drop
+  (firewalld OK; ufw's own table, with ufw-* chains, OK; another dropping
+  chain beside ufw still blocks). Otherwise mode timeout:
+  ct timeout objects mdns4/mdns6 (5 s) set in the guard chain (-150; the
+  kernel applies `ct timeout set` only to an unconfirmed new entry, so it is
+  ineffective at -300 - found by the kernel test). If nft refuses the rendered
+  ruleset, applyIfDirty retries weaker modes (notrack -> timeout -> off) and
+  warns; untrackCap remembers. Config `UntrackMDNS` (default on).
+- Lockdown log: at lockdown with conntrack >= 85 % adds `conntrack` and
+  `top` (proto/dport share of /proc/net/nf_conntrack, max 300k lines, node
+  label "type:id" from SetNode).
+- harden(): conntrack max unchanged (RAM rule; bigger table only feeds a
+  flood). New raiseBuckets: hash to max/4 (cap 262144), never lowered, via
+  nf_conntrack_buckets then /sys/module/nf_conntrack/parameters/hashsize;
+  if neither writable, a Warn with the exact `echo N > .../hashsize` command.
+  harden now returns (changes, warnings).
+- Panel in lockdown: already allowed via resolved ApiHost (6b9c82b); proven by
+  TestPanelPassesLockdown and in the kernel test (.8 allowed connects to 2053
+  in lockdown, stranger refused).
+- Review round 1 (Codex P1, P2) fixed in a follow-up commit: target ports of
+  NAT rules (5353 redirected to 53 broke the reply under notrack - shown in
+  the kernel), and ufw no longer hides another dropping chain. Found while
+  fixing: notrack also hit routed DNS queries (masquerade lost) - now
+  `fib daddr type local`, shown in the kernel.
+- Not done (design in PR body only): reporting "shield locked" to Irboard
+  instead of "Unreachable". Not done: per-port lockdown (table is shared).
+
+Validation (ran): gofmt; go vet linux/windows/darwin/freebsd/arm/mips64le;
+go build ./...; go test common/shield conf node; -race common/shield;
+GOARCH=386 common/shield. Kernel e2e in netns (all pass, IPv6 skipped):
+TestKernelE2E, Manager, Scanners, new MDNSUntracked (300 tracked queries ->
+~300 entries; 1000 untracked -> 0, all answered; banned and scanner get no
+answer; lockdown: stranger refused, allow-listed panel connects, MDNS
+answers; timeout mode: 300 entries gone in 7 s) and new ManagerMDNS (real
+manager picks notrack on a clean ruleset, switches to timeout after a real
+iptables-nft REDIRECT 5353->53: answers via 5353 fail under notrack, and
+after the switch to timeout all arrive) and new MDNSForwarded (routed DNS
+with masquerade: 0/10 with an unconditional notrack, 10/10 with the local
+one). raiseBuckets run once against the real kernel in
+the init netns (4096 -> 16384) and in a netns (read-only sysctl). Note:
+nf_conntrack_count keeps expired entries until GC; tests count listed ones.
+
+Risks: IPv6 packet path not run (no IPv6 in the test kernel). Custom
+firewalls that accept only `ct state new` are detected only by a drop-policy
+input chain; an accept-policy chain with a trailing drop rule is not
+detected (then MDNS would be dropped; `UntrackMDNS: false` restores). NAT
+detection is heuristic (e.g. a nat rule matching a port through a map).
+The `top` breakdown groups by the first dport, so outbound connections
+count under the remote port. Hash resize inside containers usually needs
+the host. Not run on a production node.
+
+## Handoff - 2026-12-03 - Claude - Shield: scanner bots, IPv6 /64, sock_diag; not released
 
 Owner asked to keep debugging and improving, and to block scanning by all
 bots. Implemented by Claude on top of v1.14.0 (dev_new ff6d78b). No Codex

@@ -86,7 +86,8 @@ func readPressure() pressure {
 
 // harden raises kernel settings a flood leans on. It never lowers one, and
 // the change lasts until reboot (V2bX applies it again at every start).
-func harden() []string {
+// warnings are settings it could not raise, with the command that would.
+func harden() (changes, warnings []string) {
 	ceiling, _, _ := memguard.Resources()
 	// A conntrack entry is about 320 bytes: 1/32 of the RAM pays for a table
 	// a flood is far less likely to fill, within sane bounds.
@@ -94,7 +95,6 @@ func harden() []string {
 	if ceiling > 0 {
 		conntrack = min(max(ceiling/32/320, 65536), 2097152)
 	}
-	var changes []string
 	for _, s := range []struct {
 		key  string
 		want uint64
@@ -118,7 +118,16 @@ func harden() []string {
 			changes = append(changes, fmt.Sprintf("raised %s from %d to %d: %s", s.key, have, s.want, s.why))
 		}
 	}
-	return changes
+	change, warning := raiseBuckets(readUint, func(path string, v uint64) error {
+		return os.WriteFile(path, []byte(strconv.FormatUint(v, 10)), 0644)
+	})
+	if change != "" {
+		changes = append(changes, change)
+	}
+	if warning != "" {
+		warnings = append(warnings, warning)
+	}
+	return changes, warnings
 }
 
 // enableAccounting turns on conntrack's per-connection counters, which the

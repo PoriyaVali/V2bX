@@ -5,6 +5,7 @@ package shield
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -128,4 +129,17 @@ func ufwEnabled() bool {
 		}
 	}
 	return false
+}
+
+// legacyTables lists the iptables-legacy tables in use ("nat", "filter"),
+// whose rules nft cannot read.
+func legacyTables() []string {
+	var out []string
+	for _, path := range []string{"/proc/net/ip_tables_names", "/proc/net/ip6_tables_names"} {
+		if data, err := os.ReadFile(path); err == nil {
+			out = append(out, strings.Fields(string(data))...)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }

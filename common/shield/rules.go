@@ -56,6 +56,11 @@ type params struct {
 	SSH            []portRange
 	Ephemeral      portRange
 	ScanSeconds    int
+	// Untrack are the MDNS nodes' UDP ports, whose queries and answers skip
+	// connection tracking (untrackNotrack) or are tracked briefly
+	// (untrackTimeout); see untrack.go.
+	Untrack     []int
+	UntrackMode int
 }
 
 // scanDistinct dark ports a day are forgiven (a mistyped port, a client
@@ -122,13 +127,14 @@ var setDefs = []string{
 	"sshports { type inet_service; flags interval; }",
 	"open_tcp { type inet_service; flags interval; }",
 	"open_udp { type inet_service; flags interval; }",
+	"untrack_udp { type inet_service; }",
 }
 
 var counters = []string{"banned", "invalid", "new", "flood", "conncap", "lockdown", "closed", "scan", "scanned"}
 
 // Sets refilled on every rendering. The ban, trust and known sets are not:
 // they carry state the rendering must not lose.
-var refilled = []string{"tports", "uports", "exempt", "allow4", "allow6", "flood4", "flood6", "conn4", "conn6", "open_tcp", "open_udp", "lit_tcp", "lit_udp", "sshports"}
+var refilled = []string{"tports", "uports", "exempt", "allow4", "allow6", "flood4", "flood6", "conn4", "conn6", "open_tcp", "open_udp", "lit_tcp", "lit_udp", "sshports", "untrack_udp"}
 
 func elements(ports []int) string {
 	ports = slices.Clone(ports)
@@ -164,13 +170,25 @@ func render(p params) string {
 	w("add chain inet %s tcpcheck", table)
 	w("add chain inet %s badflags", table)
 	w("add chain inet %s scanner", table)
-	for _, c := range []string{"raw", "guard", "input", "watch", "rawcheck", "check", "tcpcheck", "badflags", "scanner"} {
+	// The answers to untracked queries leave untracked too.
+	w("add chain inet %s rawout { type filter hook output priority -300; policy accept; }", table)
+	for _, c := range []string{"raw", "guard", "input", "watch", "rawcheck", "check", "tcpcheck", "badflags", "scanner", "rawout"} {
 		w("flush chain inet %s %s", table, c)
 	}
 	for _, s := range refilled {
 		w("flush set inet %s %s", table, s)
 	}
-	for name, ports := range map[string][]int{"tports": p.TCPPorts, "uports": p.UDPPorts, "exempt": p.Exempt} {
+	untrack := p.Untrack
+	if p.UntrackMode == untrackOff {
+		untrack = nil
+	}
+	if p.UntrackMode == untrackTimeout && len(untrack) > 0 {
+		for _, f := range [][2]string{{"4", "ip"}, {"6", "ip6"}} {
+			w("add ct timeout inet %s mdns%s { protocol udp; l3proto %s; policy = { unreplied: %d, replied: %d }; }",
+				table, f[0], f[1], untrackTimeoutSeconds, untrackTimeoutSeconds)
+		}
+	}
+	for name, ports := range map[string][]int{"tports": p.TCPPorts, "uports": p.UDPPorts, "exempt": p.Exempt, "untrack_udp": untrack} {
 		if len(ports) > 0 {
 			w("add element inet %s %s { %s }", table, name, elements(ports))
 		}
@@ -202,6 +220,12 @@ func render(p params) string {
 	rule("raw", `iifname "lo" return`)
 	rule("raw", "meta l4proto tcp jump tcpcheck")
 	rule("guard", `iifname "lo" return`)
+	if len(untrack) > 0 && p.UntrackMode == untrackTimeout {
+		// After conntrack: the kernel sets a timeout only on the entry of a
+		// brand-new connection, which does not exist yet in the raw hook.
+		rule("guard", `meta nfproto ipv4 udp dport @untrack_udp fib daddr type local ct timeout set "mdns4"`)
+		rule("guard", `meta nfproto ipv6 udp dport @untrack_udp fib daddr type local ct timeout set "mdns6"`)
+	}
 	trusted := func(chain string) {
 		rule(chain, "ip saddr @allow4 return")
 		rule(chain, "ip6 saddr @allow6 return")
@@ -216,8 +240,10 @@ func render(p params) string {
 		// ping. Replies to the server's own connections are established and
 		// pass: a wrong ban never cuts traffic already flowing. A user who
 		// shares the address (carrier NAT) and is known still gets in.
-		rule("guard", "ct state new ip saddr @scan4 jump scanner")
-		rule("guard", "ct state new ip6 saddr & ffff:ffff:ffff:ffff:: @scan6 jump scanner")
+		// Untracked: an MDNS query is never "new", yet a scanner's still
+		// counts as one.
+		rule("guard", "ct state { new, untracked } ip saddr @scan4 jump scanner")
+		rule("guard", "ct state { new, untracked } ip6 saddr & ffff:ffff:ffff:ffff:: @scan6 jump scanner")
 		trusted("scanner")
 		rule("scanner", "meta l4proto { tcp, udp } th dport @sshports return")
 		rule("scanner", `meta l4proto { tcp, udp } counter name "scanned" drop`)
@@ -234,6 +260,16 @@ func render(p params) string {
 	}
 	rule("rawcheck", `ip saddr @ban4 counter name "banned" drop`)
 	rule("rawcheck", `ip6 saddr & ffff:ffff:ffff:ffff:: @ban6 counter name "banned" drop`)
+	// After the ban check, so a banned address stays dropped.
+	switch {
+	case len(untrack) == 0:
+	case p.UntrackMode == untrackNotrack:
+		// Only queries to this machine: a container's or a VPN client's own
+		// DNS query passing through to port 53 elsewhere needs its entry
+		// for masquerade.
+		rule("raw", "udp dport @untrack_udp fib daddr type local notrack")
+		rule("rawout", `oifname != "lo" udp sport @untrack_udp notrack`)
+	}
 
 	// Probes no real stack sends, on every port: nmap's NULL, FIN and Xmas
 	// scans, SYN with FIN or RST. Their sender is a scanner. Nearly every
