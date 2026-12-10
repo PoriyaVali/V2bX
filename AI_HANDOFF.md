@@ -1,6 +1,35 @@
 # AI work log and handoff
 
-## Active handoff - 2026-12-03 - Claude - Shield: MDNS out of conntrack, lockdown breakdown, conntrack hash; v1.15.0 release requested
+## Active handoff - 2026-12-10 - Antigravity - Owner deep-audit patch applied on fix/deep-audit; PR to dev_new
+
+Owner supplied fix-deep-audit.patch (git format-patch, author PoriyaVali,
+subject "fix: resolve concurrency, security, lifecycle, and CLI bugs from
+deep audit"). Antigravity did NOT write this code; it only applied it with
+`git am` (authorship kept) on new branch fix/deep-audit from origin/dev_new
+2b53463, added this handoff entry, pushed, and opened a PR to dev_new. No
+merge, tag or release.
+
+Scope (from the patch): 103 files, +4834/-644 across api/panel, cmd, common
+(certmanager, counter, decoy, memguard, metrics, serverstatus, shield,
+smartdns), conf, core (hy2, mdns, mihomo, selector, sing, trusttunnel, xray),
+install.sh, limiter, node, scripts/enable-tunnel-realip.sh and the vendored
+third_party sing-quic/hysteria2, sing-shadowsocks/shadowaead, sing-vmess
+(+ vless) with new race tests and an updated upstream-manifest.json.
+
+Validation on Windows, Go 1.27.1 (cached toolchain):
+- `go build ./...`: passed.
+- `GOOS=linux go vet` on api, cmd, common, conf, core, limiter, node: passed.
+- `go test` on the changed packages: all passed except core/xray
+  TestXHTTPSettingsAsPanelsSendThem and TestXHTTPClientsMustMatchTheNodesExtra
+  (mihomo client errors). The same two tests also fail on unpatched
+  origin/dev_new 2b53463 on this Windows host, so they are pre-existing and
+  not caused by this patch.
+- Not run: Linux tests, `-race`, kernel/e2e shield tests, install.sh on a
+  real host. GitHub CI on the PR is the record for those.
+
+Risks: big patch that also changes vendored third_party code and install.sh.
+Needs review and a green CI before merge.
+## Handoff - 2026-12-03 - Claude - Shield: MDNS out of conntrack, lockdown breakdown, conntrack hash; v1.15.0 release requested
 
 Owner reported MDNS (DNS tunnel) nodes pushing the shield into lockdown: the
 conntrack table fills with inbound UDP/53 queries (one 30 s entry each) and
