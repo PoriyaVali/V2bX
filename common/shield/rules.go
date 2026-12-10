@@ -98,6 +98,60 @@ func mergeRanges(in []portRange) []portRange {
 	return out
 }
 
+// mergePrefixes normalizes, deduplicates, drops prefixes covered by wider ones,
+// and coalesces adjacent sibling CIDRs so interval sets (allow4/allow6) never
+// receive duplicate or overlapping elements.
+func mergePrefixes(in []netip.Prefix) []netip.Prefix {
+	var v4, v6 []netip.Prefix
+	for _, p := range in {
+		if !p.IsValid() {
+			continue
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		p = p.Masked()
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+	return append(mergePrefixFamily(v4), mergePrefixFamily(v6)...)
+}
+
+func mergePrefixFamily(ps []netip.Prefix) []netip.Prefix {
+	if len(ps) <= 1 {
+		return ps
+	}
+	slices.SortFunc(ps, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	out := make([]netip.Prefix, 0, len(ps))
+	for _, p := range ps {
+		if n := len(out); n > 0 && out[n-1].Overlaps(p) {
+			continue
+		}
+		out = append(out, p)
+		for len(out) >= 2 {
+			a, b := out[len(out)-2], out[len(out)-1]
+			if a.Bits() != b.Bits() || a.Bits() == 0 {
+				break
+			}
+			parent := netip.PrefixFrom(a.Addr(), a.Bits()-1).Masked()
+			if parent.Addr() != a.Addr() || !parent.Contains(b.Addr()) {
+				break
+			}
+			out[len(out)-2] = parent
+			out = out[:len(out)-1]
+		}
+	}
+	return out
+}
+
 var setDefs = []string{
 	"ban4 { type ipv4_addr; flags timeout; size 262144; }",
 	"ban6 { type ipv6_addr; flags timeout; size 262144; }",
@@ -194,7 +248,7 @@ func render(p params) string {
 		}
 	}
 	var v4, v6 []string
-	for _, prefix := range p.Allow {
+	for _, prefix := range mergePrefixes(p.Allow) {
 		if prefix.Addr().Is4() {
 			v4 = append(v4, prefix.String())
 		} else {

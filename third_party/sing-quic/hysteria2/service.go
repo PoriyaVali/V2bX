@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -51,6 +52,23 @@ type ServerHandler interface {
 	N.UDPConnectionHandlerEx
 }
 
+// errUserRemoved closes the connection of a user taken off the service or
+// whose credential changed. It is not an error to report.
+var errUserRemoved = E.Cause(net.ErrClosed, "user removed")
+
+type userTable[U comparable] struct {
+	userMap   map[string]U
+	passwords map[U]string
+}
+
+func (t *userTable[U]) isActive(user U, password string) bool {
+	if t == nil {
+		return false
+	}
+	current, found := t.userMap[password]
+	return found && current == user
+}
+
 type Service[U comparable] struct {
 	ctx                   context.Context
 	logger                logger.Logger
@@ -61,12 +79,15 @@ type Service[U comparable] struct {
 	salamanderPassword    string
 	tlsConfig             aTLS.ServerConfig
 	quicConfig            *quic.Config
-	userMap               map[string]U
+	users                 atomic.Pointer[userTable[U]]
 	udpDisabled           bool
 	udpTimeout            time.Duration
 	handler               ServerHandler
 	masqueradeHandler     http.Handler
 	quicListener          io.Closer
+	// sessions are the connections being served, so that a removed or
+	// rotated user's session can be closed.
+	sessions sync.Map
 }
 
 func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
@@ -85,10 +106,10 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 	if options.MasqueradeHandler == nil {
 		options.MasqueradeHandler = http.NotFoundHandler()
 	}
-	if len(options.TLSConfig.NextProtos()) == 0 {
+	if options.TLSConfig != nil && len(options.TLSConfig.NextProtos()) == 0 {
 		options.TLSConfig.SetNextProtos([]string{http3.NextProtoH3})
 	}
-	return &Service[U]{
+	s := &Service[U]{
 		ctx:                   options.Context,
 		logger:                options.Logger,
 		brutalDebug:           options.BrutalDebug,
@@ -98,20 +119,48 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		salamanderPassword:    options.SalamanderPassword,
 		tlsConfig:             options.TLSConfig,
 		quicConfig:            quicConfig,
-		userMap:               make(map[string]U),
 		udpDisabled:           options.UDPDisabled,
 		udpTimeout:            options.UDPTimeout,
 		handler:               options.Handler,
 		masqueradeHandler:     options.MasqueradeHandler,
-	}, nil
+	}
+	s.users.Store(&userTable[U]{
+		userMap:   make(map[string]U),
+		passwords: make(map[U]string),
+	})
+	return s, nil
 }
 
 func (s *Service[U]) UpdateUsers(userList []U, passwordList []string) {
-	userMap := make(map[string]U)
+	userMap := make(map[string]U, len(userList))
+	passwords := make(map[U]string, len(userList))
 	for i, user := range userList {
 		userMap[passwordList[i]] = user
+		passwords[user] = passwordList[i]
 	}
-	s.userMap = userMap
+	table := &userTable[U]{userMap: userMap, passwords: passwords}
+	s.users.Store(table)
+	s.sessions.Range(func(key, _ any) bool {
+		session := key.(*serverSession[U])
+		if session.authenticated.Load() && !table.isActive(session.authUser, session.authPassword) {
+			go session.closeWithError(errUserRemoved)
+		}
+		return true
+	})
+}
+
+func (s *Service[U]) lookupUser(password string) (U, bool) {
+	var zero U
+	table := s.users.Load()
+	if table == nil {
+		return zero, false
+	}
+	user, found := table.userMap[password]
+	return user, found
+}
+
+func (s *Service[U]) isActiveUser(user U, password string) bool {
+	return s.users.Load().isActive(user, password)
 }
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
@@ -160,6 +209,15 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
 		connDone:   make(chan struct{}),
 		udpConnMap: make(map[uint32]*udpPacketConn),
 	}
+	s.sessions.Store(session, struct{}{})
+	go func() {
+		select {
+		case <-session.connDone:
+		case <-connection.Context().Done():
+		}
+		s.sessions.Delete(session)
+	}()
+	defer s.sessions.Delete(session)
 	httpServer := http3.Server{
 		Handler:          session,
 		StreamDispatcher: session.dispatchStream,
@@ -175,15 +233,19 @@ type serverSession[U comparable] struct {
 	connAccess    sync.Mutex
 	connDone      chan struct{}
 	connErr       error
-	authenticated bool
+	authAccess    sync.Mutex
+	authenticated atomic.Bool
 	authUser      U
+	authPassword  string
 	udpAccess     sync.RWMutex
 	udpConnMap    map[uint32]*udpPacketConn
 }
 
 func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
-		if s.authenticated {
+		s.authAccess.Lock()
+		if s.authenticated.Load() {
+			s.authAccess.Unlock()
 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 				UDPEnabled: !s.udpDisabled,
 				Rx:         s.receiveBPS,
@@ -193,15 +255,17 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		request := protocol.AuthRequestFromHeader(r.Header)
-		user, loaded := s.userMap[request.Auth]
+		user, loaded := s.lookupUser(request.Auth)
 		if !loaded {
+			s.authAccess.Unlock()
 			s.masqueradeHandler.ServeHTTP(w, r)
 			return
 		}
 		s.authUser = user
-		s.authenticated = true
+		s.authPassword = request.Auth
 		var rxAuto bool
 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
+			s.authAccess.Unlock()
 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
 			s.masqueradeHandler.ServeHTTP(w, r)
 			return
@@ -210,19 +274,33 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s.sendBPS > 0 && rx > s.sendBPS {
 				rx = s.sendBPS
 			}
-			s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(rx, s.brutalDebug, s.logger))
+			if s.quicConn != nil {
+				s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(rx, s.brutalDebug, s.logger))
+			}
 		} else {
 			timeFunc := ntp.TimeFuncFromContext(s.ctx)
 			if timeFunc == nil {
 				timeFunc = time.Now
 			}
-			s.quicConn.SetCongestionControl(congestion_meta2.NewBbrSender(
-				congestion_meta2.DefaultClock{TimeFunc: timeFunc},
-				congestion.ByteCount(s.quicConn.Config().InitialPacketSize),
-				congestion.ByteCount(congestion_meta1.InitialCongestionWindow),
-			))
+			if s.quicConn != nil {
+				s.quicConn.SetCongestionControl(congestion_meta2.NewBbrSender(
+					congestion_meta2.DefaultClock{TimeFunc: timeFunc},
+					congestion.ByteCount(s.quicConn.Config().InitialPacketSize),
+					congestion.ByteCount(congestion_meta1.InitialCongestionWindow),
+				))
+			}
 			rxAuto = true
 		}
+		s.authenticated.Store(true)
+		// Removed or rotated while this was being checked: UpdateUsers may have
+		// scanned sessions before authenticated became true.
+		if !s.isActiveUser(user, request.Auth) {
+			s.authAccess.Unlock()
+			s.closeWithError(errUserRemoved)
+			s.masqueradeHandler.ServeHTTP(w, r)
+			return
+		}
+		s.authAccess.Unlock()
 		protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
 			UDPEnabled: !s.udpDisabled,
 			Rx:         s.receiveBPS,
@@ -238,7 +316,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 		}
-		if !s.udpDisabled {
+		if !s.udpDisabled && s.quicConn != nil {
 			go s.loopMessages()
 		}
 	} else {
@@ -247,7 +325,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if !s.authenticated || err != nil {
+	if !s.authenticated.Load() || err != nil {
 		return false, nil
 	}
 	if frameType != protocol.FrameTypeTCPRequest {
@@ -288,10 +366,13 @@ func (s *serverSession[U]) closeWithError(err error) {
 		s.connErr = err
 		close(s.connDone)
 	}
-	if E.IsClosedOrCanceled(err) {
-		s.logger.Debug(E.Cause(err, "connection failed"))
-	} else {
-		s.logger.Error(E.Cause(err, "connection failed"))
+	s.sessions.Delete(s)
+	if s.logger != nil {
+		if E.IsClosedOrCanceled(err) {
+			s.logger.Debug(E.Cause(err, "connection failed"))
+		} else {
+			s.logger.Error(E.Cause(err, "connection failed"))
+		}
 	}
 	s.udpAccess.Lock()
 	udpConnMap := s.udpConnMap
@@ -300,7 +381,9 @@ func (s *serverSession[U]) closeWithError(err error) {
 	for _, udpConn := range udpConnMap {
 		udpConn.closeWithError(err)
 	}
-	_ = s.quicConn.CloseWithError(0, "")
+	if s.quicConn != nil {
+		_ = s.quicConn.CloseWithError(0, "")
+	}
 }
 
 type serverConn struct {

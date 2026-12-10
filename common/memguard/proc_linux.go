@@ -1,9 +1,6 @@
 package memguard
 
-import (
-	"os"
-	"strings"
-)
+import "os"
 
 func readFile(path string) string {
 	b, err := os.ReadFile(path)
@@ -15,51 +12,28 @@ func readFile(path string) string {
 
 // cgroupDir finds this process's cgroup v2 directory, if any.
 func cgroupDir() string {
-	for _, line := range strings.Split(readFile("/proc/self/cgroup"), "\n") {
-		if strings.HasPrefix(line, "0::") {
-			return "/sys/fs/cgroup" + strings.TrimPrefix(line, "0::")
-		}
-	}
-	return ""
+	return cgroupDirFrom(readFile("/proc/self/cgroup"))
 }
 
-func cgroupMax() uint64 {
-	if dir := cgroupDir(); dir != "" {
-		if v := cgroupLimit(readFile(dir + "/memory.max")); v != 0 {
-			return v
-		}
-	}
-	if v := cgroupLimit(readFile("/sys/fs/cgroup/memory.max")); v != 0 {
-		return v
-	}
-	return cgroupLimit(readFile("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
-}
-
-func cgroupUsage() uint64 {
-	if dir := cgroupDir(); dir != "" {
-		if v := cgroupLimit(readFile(dir + "/memory.current")); v != 0 {
-			return v
-		}
-	}
-	return cgroupLimit(readFile("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+// cgroupMemory returns the cgroup memory limit and usage from the same cgroup
+// directory where a finite limit is set.
+func cgroupMemory() (limit, usage uint64) {
+	return cgroupMemoryFrom(readFile)
 }
 
 // ceilingBytes is the RAM this process can actually have: the cgroup limit if
 // one is set (a container, or a systemd MemoryMax=), otherwise the machine's.
 func ceilingBytes() uint64 {
-	return smaller(cgroupMax(), meminfoField(readFile("/proc/meminfo"), "MemTotal"))
+	max, _ := cgroupMemory()
+	return smaller(max, meminfoField(readFile("/proc/meminfo"), "MemTotal"))
 }
 
 // availableBytes is what can still be allocated: the kernel's MemAvailable,
 // or the cgroup's headroom when that is tighter.
 func availableBytes() uint64 {
 	avail := meminfoField(readFile("/proc/meminfo"), "MemAvailable")
-	if max := cgroupMax(); max != 0 {
-		if used := cgroupUsage(); used != 0 && used < max {
-			avail = smaller(avail, max-used)
-		}
-	}
-	return avail
+	max, used := cgroupMemory()
+	return availableFrom(avail, max, used)
 }
 
 func rssBytes() uint64 {

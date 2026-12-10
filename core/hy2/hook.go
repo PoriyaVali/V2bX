@@ -46,15 +46,6 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		return false
 	}
 
-	userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(h.Tag, id))
-	if ok {
-		// Atomic test-and-clear: the flag is set from the connection loggers on
-		// other goroutines, so read-then-write would be a lost update.
-		if userLimit.(*limiter.UserLimitInfo).OverLimit.Swap(false) {
-			return false
-		}
-	}
-
 	// LoadOrStore: two first connections on a fresh node each stored their
 	// own counter with Load-then-Store, and the traffic counted into the one
 	// overwritten was never reported.

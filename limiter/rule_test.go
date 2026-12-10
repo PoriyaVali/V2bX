@@ -105,3 +105,40 @@ func TestCheckDestinationRule(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckDomainRule_TrailingDotAndCaseNormalization(t *testing.T) {
+	l := &Limiter{}
+	_ = l.UpdateRule(&panel.Rules{
+		Regexp: []string{"*.example.com", `^ads\.blocked\.org$`},
+		Domain: []string{"domain:tracker.example", "full:exact.example"},
+	})
+	shouldReject := []string{
+		"tracker.example.",
+		"TRACKER.EXAMPLE.",
+		"a.TRACKER.EXAMPLE.",
+		"exact.example.",
+		"EXACT.EXAMPLE.",
+		"SUB.EXAMPLE.COM.",
+		"EXAMPLE.COM.",
+		"  sub.example.com.  ",
+		"ADS.BLOCKED.ORG.",
+		"ads.blocked.org.",
+	}
+	for _, dest := range shouldReject {
+		if !l.CheckDomainRule(dest) {
+			t.Errorf("CheckDomainRule(%q) = false, want true", dest)
+		}
+	}
+	shouldAllow := []string{
+		"",
+		".",
+		"   ",
+		"sub.exact.example.",
+		"notexample.com.",
+	}
+	for _, dest := range shouldAllow {
+		if l.CheckDomainRule(dest) {
+			t.Errorf("CheckDomainRule(%q) = true, want false", dest)
+		}
+	}
+}

@@ -126,6 +126,7 @@
     "version": "v0.2.8",
     "directory": "sing-shadowsocks",
     "modified_files": [
+      "shadowaead/service_multi.go",
       "shadowaead_2022/service_multi.go"
     ],
     "files": [
@@ -202,7 +203,7 @@
       {
         "path": "shadowaead/service_multi.go",
         "upstream_sha256": "5173c5a663d11395ce9a50c69153a53b47640bddde11bb43906e5714debbf12c",
-        "patched_sha256": "5173c5a663d11395ce9a50c69153a53b47640bddde11bb43906e5714debbf12c"
+        "patched_sha256": "5f65bad8f6f231bcde5ac22deca1e2fc730aed245ccb63d4b33187e09df901e4"
       },
       {
         "path": "shadowaead_2022/protocol.go",
@@ -265,7 +266,12 @@
         "patched_sha256": "7624e67d4dcbd19efb95e8231ce39749f034b3f1161ebf206f373396b59ac829"
       }
     ],
-    "added_files": []
+    "added_files": [
+      {
+        "path": "shadowaead/service_multi_race_test.go",
+        "patched_sha256": "11ebc98ce3aeb1919866793608c084b07d782738fda1a98e48753bf17620dc3c"
+      }
+    ]
   },
   {
     "module": "github.com/sagernet/sing-quic",
@@ -273,6 +279,7 @@
     "directory": "sing-quic",
     "modified_files": [
       "hysteria/service.go",
+      "hysteria2/service.go",
       "tuic/service.go"
     ],
     "files": [
@@ -619,7 +626,7 @@
       {
         "path": "hysteria2/service.go",
         "upstream_sha256": "685cc74cc1d7a61ee990d5e890621751f3a17a08f2973fa67d99348e54fd4514",
-        "patched_sha256": "685cc74cc1d7a61ee990d5e890621751f3a17a08f2973fa67d99348e54fd4514"
+        "patched_sha256": "a6d183039d962049e3c2e53ef712f40c6433cf9dcdd35967aa2cd5a80aab1a90"
       },
       {
         "path": "hysteria2/service_packet.go",
@@ -704,6 +711,10 @@
     ],
     "added_files": [
       {
+        "path": "hysteria2/service_race_test.go",
+        "patched_sha256": "3a244fd4625720710a247df58c9260149f94d8708055f88b6de1586bd16d57cb"
+      },
+      {
         "path": "tuic/auth_snapshot_test.go",
         "patched_sha256": "1971ab162a3d3a76fd10cb593fa934cc43691dd8f1ddc90308798a662850685a"
       }
@@ -716,10 +727,20 @@
     "modified_files": [
       "go.mod",
       "go.sum",
+      "service.go",
+      "vless/service.go",
       "vless/vision.go",
       "vless/vision_utls.go"
     ],
     "added_files": [
+      {
+        "path": "service_race_test.go",
+        "patched_sha256": "aad85dc2f91f90d22a9e7436e8c1c140b72a8f99be7feb77ef03f80fea665708"
+      },
+      {
+        "path": "vless/service_race_test.go",
+        "patched_sha256": "1f12c2e76bef576f6318d935181ddf1833ab861c94b1f3914d77f6ff82fd3bd9"
+      },
       {
         "path": "vless/vision_test.go",
         "patched_sha256": "56131ba6e662e18aa3082419aa73ed29c506cc0956246d2f66e7451f6a6bcd2f"
@@ -853,7 +874,7 @@
       {
         "path": "service.go",
         "upstream_sha256": "0ddcf3e1f4e22e4ead52a8b5f2f2723e2b0733d1dd421f950aa583f67ceee57d",
-        "patched_sha256": "0ddcf3e1f4e22e4ead52a8b5f2f2723e2b0733d1dd421f950aa583f67ceee57d"
+        "patched_sha256": "c4f56e8f53cb92d3abb57ea4eb88539f0f7bf4c711683b54b50c7d171cc535dd"
       },
       {
         "path": "service_option.go",
@@ -878,7 +899,7 @@
       {
         "path": "vless/service.go",
         "upstream_sha256": "1e0183d67b4564c86f0c8405bdf109ec84db08a03d43d0e079276fb18875cdeb",
-        "patched_sha256": "1e0183d67b4564c86f0c8405bdf109ec84db08a03d43d0e079276fb18875cdeb"
+        "patched_sha256": "15c2dc09f41731edb54c431d82cae22aaa7dd5fa468c91b2a9f935b4a38dae49"
       },
       {
         "path": "vless/vision.go",

@@ -120,3 +120,24 @@ func TestRenewCert_DamagedCertificateIsAnError(t *testing.T) {
 		t.Fatal("renewal said nothing about a certificate it could not read")
 	}
 }
+
+func TestGenerateSelf_DomainPlaceholderSubdir(t *testing.T) {
+	dir := t.TempDir()
+	certTmpl := filepath.Join(dir, "{domain}", "fullchain.pem")
+	keyTmpl := filepath.Join(dir, "{domain}", "privkey.key")
+	domain := "sub.example.test"
+	if err := GenerateSelf(domain, certTmpl, keyTmpl); err != nil {
+		t.Fatalf("GenerateSelf with {domain} subdir failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "{domain}")); !os.IsNotExist(err) {
+		t.Fatalf("literal {domain} directory was created: err=%v", err)
+	}
+	certPath := filepath.Join(dir, domain, "fullchain.pem")
+	keyPath := filepath.Join(dir, domain, "privkey.key")
+	if _, err := os.Stat(certPath); err != nil {
+		t.Fatalf("cert missing at %s: %v", certPath, err)
+	}
+	if m := mode(t, keyPath); runtime.GOOS != "windows" && m != 0600 {
+		t.Fatalf("key mode = %o, want 600", m)
+	}
+}

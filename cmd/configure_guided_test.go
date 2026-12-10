@@ -386,3 +386,81 @@ func TestSetupChoosesXrayForVLESSOverXHTTP(t *testing.T) {
 		t.Fatalf("guided setup wrote %+v", parsed.NodeConfig)
 	}
 }
+
+func TestGuidedEditMihomoTrustTunnelCertAndSNIWarning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("node_type") == "trusttunnel" && r.URL.Query().Get("node_id") == "8" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"server_port":443,"host":"tt.example.test","server_name":"different-sni.example.test","cert_type":"letsencrypt","acme_email":"admin@example.test","base_config":{"push_interval":60,"pull_interval":60}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("V2BX_TEST_API_KEY", "guided-key")
+	output := filepath.Join(t.TempDir(), "config.json")
+	// Choose node 8 on core 6 (mihomo), edit [e], keep listen IP, change cert domain, choose HTTP (1), keep default webroot (-), confirm, no more nodes.
+	input := strings.Join([]string{"none", "", "", "n", "8", "6", "e", "", "edited.example.test", "1", "-", "", "n", ""}, "\n")
+	text, err := executeGuidedTest(srv.URL, output, input)
+	if err != nil {
+		t.Fatalf("%v:\n%s", err, text)
+	}
+	if !strings.Contains(text, "SNI differs from the certificate domain") {
+		t.Fatalf("expected SNI mismatch warning for Mihomo TrustTunnel:\n%s", text)
+	}
+	parsed := conf.New()
+	if err := parsed.LoadFromPath(output); err != nil {
+		t.Fatal(err)
+	}
+	cert := parsed.NodeConfig[0].Options.CertConfig
+	if cert == nil || cert.CertDomain != "edited.example.test" || cert.CertMode != "http" {
+		t.Fatalf("Mihomo TrustTunnel cert edit not applied: %+v", cert)
+	}
+}
+
+func TestGuidedEditShadowQUICJLSAndInvalidListenIPLoop(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("node_type") == "shadowquic" && r.URL.Query().Get("node_id") == "5" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"server_port":443,"host":"sq.example.test","base_config":{"push_interval":60,"pull_interval":60}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("V2BX_TEST_API_KEY", "guided-key")
+	output := filepath.Join(t.TempDir(), "config.json")
+	// Enter invalid JLS upstream initially ("bad-upstream"), confirm -> build fails -> editSetupNode runs:
+	// enter invalid listen IP ("not-an-ip") -> loops -> enter "0.0.0.0" -> fix JLS upstream "decoy.example.test:443" and SNI "decoy.example.test" -> confirm -> finish.
+	input := strings.Join([]string{
+		"none", "", "", "n",
+		"5", "6",
+		"bad-upstream", "old-sni.example.test",
+		"", // confirm triggers build error -> editSetupNode
+		"not-an-ip", "0.0.0.0",
+		"decoy.example.test:443", "decoy.example.test",
+		"", // confirm now succeeds
+		"n",
+		"",
+	}, "\n")
+	text, err := executeGuidedTest(srv.URL, output, input)
+	if err != nil {
+		t.Fatalf("%v:\n%s", err, text)
+	}
+	if !strings.Contains(text, "Invalid listen IP") {
+		t.Fatalf("expected invalid listen IP reprompt:\n%s", text)
+	}
+	parsed := conf.New()
+	if err := parsed.LoadFromPath(output); err != nil {
+		t.Fatal(err)
+	}
+	n := parsed.NodeConfig[0]
+	if n.Options.ListenIP != "0.0.0.0" {
+		t.Fatalf("ListenIP = %q, want 0.0.0.0", n.Options.ListenIP)
+	}
+	if n.Options.MihomoOptions == nil ||
+		n.Options.MihomoOptions.JLSUpstream.Addr != "decoy.example.test:443" ||
+		n.Options.MihomoOptions.JLSUpstream.SNI != "decoy.example.test" {
+		t.Fatalf("ShadowQUIC JLSUpstream not updated: %+v", n.Options.MihomoOptions)
+	}
+}

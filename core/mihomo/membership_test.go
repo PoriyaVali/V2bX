@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -255,8 +256,8 @@ func TestReturningNameWithAnotherPasswordEndsHTTPKeepAlive(t *testing.T) {
 		if e != nil {
 			return 0, e
 		}
-		defer resp.Body.Close()
-		_, _ = reader.Discard(reader.Buffered())
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
 		return resp.StatusCode, nil
 	}
 	credential := base64.StdEncoding.EncodeToString([]byte("u" + strconv.Itoa(subscriber.Id) + ":" + subscriber.Uuid))

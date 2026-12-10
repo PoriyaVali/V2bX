@@ -26,7 +26,9 @@ func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (w *ManagedWriter) Close() error {
-	w.manager.RemoveWriter(w)
+	if w.manager != nil {
+		w.manager.RemoveWriter(w)
+	}
 	return common.Close(w.writer)
 }
 

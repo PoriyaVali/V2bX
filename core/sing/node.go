@@ -57,6 +57,15 @@ type HttpupgradeNetworkConfig struct {
 }
 
 func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (option.Inbound, error) {
+	if info == nil || info.Common == nil {
+		return option.Inbound{}, fmt.Errorf("node info is missing common settings")
+	}
+	if c == nil {
+		return option.Inbound{}, fmt.Errorf("node options are missing")
+	}
+	if c.SingOptions == nil {
+		c.SingOptions = conf.NewSingOptions()
+	}
 	if info.Common.ServerPort < 0 || info.Common.ServerPort > 65535 {
 		return option.Inbound{}, fmt.Errorf("server_port %d is outside 0-65535", info.Common.ServerPort)
 	}
@@ -181,6 +190,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 	switch info.Type {
 	case "vmess", "vless":
 		n := info.VAllss
+		if n == nil {
+			return option.Inbound{}, fmt.Errorf("%s node info is missing protocol settings", info.Type)
+		}
 		t := option.V2RayTransportOptions{
 			Type: n.Network,
 		}
@@ -295,6 +307,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 	case "shadowsocks":
 		in.Type = "shadowsocks"
 		n := info.Shadowsocks
+		if n == nil {
+			return option.Inbound{}, fmt.Errorf("shadowsocks node info is missing protocol settings")
+		}
 		var keyLength int
 		switch n.Cipher {
 		case "2022-blake3-aes-128-gcm":
@@ -322,6 +337,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 		in.Options = ssoption
 	case "trojan":
 		n := info.Trojan
+		if n == nil {
+			return option.Inbound{}, fmt.Errorf("trojan node info is missing protocol settings")
+		}
 		t := option.V2RayTransportOptions{
 			Type: n.Network,
 		}
@@ -401,6 +419,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 		}
 		in.Options = trojanoption
 	case "tuic":
+		if info.Tuic == nil {
+			return option.Inbound{}, fmt.Errorf("tuic node info is missing protocol settings")
+		}
 		in.Type = "tuic"
 		tls.ALPN = append(tls.ALPN, "h3")
 		in.Options = &option.TUICInboundOptions{
@@ -412,6 +433,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			},
 		}
 	case "anytls":
+		if info.AnyTls == nil {
+			return option.Inbound{}, fmt.Errorf("anytls node info is missing protocol settings")
+		}
 		in.Type = "anytls"
 		in.Options = &option.AnyTLSInboundOptions{
 			ListenOptions: listen,
@@ -421,6 +445,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			},
 		}
 	case "hysteria":
+		if info.Hysteria == nil {
+			return option.Inbound{}, fmt.Errorf("hysteria node info is missing protocol settings")
+		}
 		in.Type = "hysteria"
 		in.Options = &option.HysteriaInboundOptions{
 			ListenOptions: listen,
@@ -432,6 +459,9 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 			},
 		}
 	case "hysteria2":
+		if info.Hysteria2 == nil {
+			return option.Inbound{}, fmt.Errorf("hysteria2 node info is missing protocol settings")
+		}
 		in.Type = "hysteria2"
 		var obfs *option.Hysteria2Obfs
 		if info.Hysteria2.ObfsType != "" && info.Hysteria2.ObfsPassword != "" {
@@ -580,7 +610,7 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	// A failure to start it is deliberately NOT fatal: losing the disguise is
 	// worse than nothing, but refusing to bring the node up would cost every
 	// user their connection over a cosmetic listener.
-	coverTCP := config.SingOptions.DecoyEnabled() && config.Decoy.TCPEnabled() && config.CertConfig != nil && info.Common != nil && info.Common.ServerPort > 0 && info.Security == panel.Tls && (info.Type == "tuic" || info.Type == "hysteria" || info.Type == "hysteria2")
+	coverTCP := config.SingOptions.DecoyEnabled() && config.Decoy.TCPEnabled() && config.CertConfig != nil && config.CertConfig.CertMode != "none" && config.CertConfig.CertMode != "" && info.Common != nil && info.Common.ServerPort > 0 && info.Security == panel.Tls && (info.Type == "tuic" || info.Type == "hysteria" || info.Type == "hysteria2")
 	if config.SingOptions.DecoyEnabled() && (wantsDecoy(c) || coverTCP) {
 		if d, derr := decoy.StartWithConfig(config.DecoyIdentity(tag), config.Decoy); derr != nil {
 			if config.Decoy != nil {

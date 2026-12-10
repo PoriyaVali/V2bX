@@ -92,6 +92,9 @@ func isSupported(protocol string, protocols []string) bool {
 // pick is the core AddNode places a node on. It only reads: placing and
 // pinning the choice is AddNode's.
 func (s *Selector) pick(info *panel.NodeInfo, option *conf.Options) Core {
+	if option == nil {
+		return nil
+	}
 	if len(option.CoreName) > 0 {
 		// use name to select core
 		return s.cores[option.CoreName]
@@ -102,7 +105,7 @@ func (s *Selector) pick(info *panel.NodeInfo, option *conf.Options) Core {
 	for _, name := range s.order {
 		c := s.cores[name]
 		if len(option.Core) == 0 {
-			if !isSupported(info.Type, c.Protocols()) {
+			if info == nil || !isSupported(info.Type, c.Protocols()) {
 				continue
 			}
 		} else if option.Core != c.Type() {
@@ -111,6 +114,15 @@ func (s *Selector) pick(info *panel.NodeInfo, option *conf.Options) Core {
 		return c
 	}
 	return nil
+}
+
+// CoreType returns the type of the core AddNode would place this node on, or ""
+// when no configured core serves it.
+func (s *Selector) CoreType(info *panel.NodeInfo, option *conf.Options) string {
+	if c := s.pick(info, option); c != nil {
+		return c.Type()
+	}
+	return ""
 }
 
 // PrepareNode runs the preparation of the core AddNode would place this node
@@ -137,6 +149,7 @@ func (s *Selector) AddNode(tag string, info *panel.NodeInfo, option *conf.Option
 		option.Core = core.Type()
 		err := option.UnmarshalJSON(raw)
 		if err != nil {
+			option.Core = ""
 			return fmt.Errorf("unmarshal option error: %s", err)
 		}
 		option.RawOptions = nil

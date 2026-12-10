@@ -355,7 +355,7 @@ func guidedPanelConfig(cmd *cobra.Command, defaults configureOptions, key string
 				transport = " — transport=" + t
 			}
 			fmt.Fprintf(p.out, "Detected | شناسایی شد: %s — core=%s — port=%d%s — %s\n", label, core, selected.Common.ServerPort, transport, setupSecuritySummary(selected, o))
-			if sni := panelTLSName(selected); selected.Security == panel.Tls && selected.Type != "trusttunnel" && sni != "" && !sameSetupDomain(sni, o.certDomain) {
+			if sni := panelTLSName(selected); selected.Security == panel.Tls && (selected.Type != "trusttunnel" || core == "mihomo") && sni != "" && !sameSetupDomain(sni, o.certDomain) {
 				fmt.Fprintln(p.out, "SNI differs from the certificate domain. The client's verification name must be covered by the certificate | SNI متفاوت است؛ نام مورد بررسی کلاینت باید در گواهی باشد. تنظیم SNI پنل را بررسی کنید")
 			}
 			answer, err := p.ask("Continue [Enter], edit [e], cancel [n] | ادامه با Enter، ویرایش e، لغو n", "Enter")
@@ -505,15 +505,27 @@ func setupSecuritySummary(info *panel.NodeInfo, o configureOptions) string {
 }
 
 func editSetupNode(p setupPrompter, o *configureOptions, info *panel.NodeInfo) error {
-	value, err := p.ask("Listen IP | آدرس شنود", o.listen)
-	if err != nil {
-		return err
+	var err error
+	for {
+		value, askErr := p.ask("Listen IP | آدرس شنود", o.listen)
+		if askErr != nil {
+			return askErr
+		}
+		if net.ParseIP(value) != nil {
+			o.listen = value
+			break
+		}
+		fmt.Fprintln(p.out, "Invalid listen IP | آدرس شنود نامعتبر است")
 	}
-	if net.ParseIP(value) == nil {
-		return fmt.Errorf("invalid listen IP")
+	if o.core == "mihomo" && info.Type == "shadowquic" {
+		if o.mihomoJLSAddr, err = p.ask("ShadowQUIC JLS decoy host:port | نشانی سرویس QUIC استتار", o.mihomoJLSAddr); err != nil {
+			return err
+		}
+		if o.mihomoJLSSNI, err = p.ask("JLS decoy SNI | نام دامنهٔ سرویس استتار", o.mihomoJLSSNI); err != nil {
+			return err
+		}
 	}
-	o.listen = value
-	if info.Security != panel.Tls || info.Type == "trusttunnel" {
+	if info.Security != panel.Tls || (info.Type == "trusttunnel" && o.core != "mihomo") {
 		return nil
 	}
 	original := o.existingCert
@@ -544,6 +556,9 @@ func editSetupNode(p setupPrompter, o *configureOptions, info *panel.NodeInfo) e
 		if o.dnsEnvFile, err = p.ask("DNS credentials JSON file (0600) | فایل مشخصات DNS", o.dnsEnvFile); err != nil {
 			return err
 		}
+	} else {
+		o.provider = ""
+		o.dnsEnvFile = ""
 	}
 	if o.certMode == "http" {
 		if o.webroot, err = p.ask("HTTP webroot, or '-' for built-in listener | مسیر وب‌سرور موجود", firstNonempty(o.webroot, "-")); err != nil {
@@ -552,6 +567,8 @@ func editSetupNode(p setupPrompter, o *configureOptions, info *panel.NodeInfo) e
 		if o.webroot == "-" {
 			o.webroot = ""
 		}
+	} else {
+		o.webroot = ""
 	}
 	if o.certMode == "file" {
 		if o.certFile, err = p.ask("Certificate file | فایل گواهی", o.certFile); err != nil {
@@ -570,6 +587,13 @@ func editSetupNode(p setupPrompter, o *configureOptions, info *panel.NodeInfo) e
 	if original != nil {
 		copy := *original
 		copy.CertMode, copy.Provider, copy.HTTPWebRoot = o.certMode, o.provider, o.webroot
+		if o.certMode != "dns" {
+			copy.Provider = ""
+			copy.DNSEnv = nil
+		}
+		if o.certMode != "http" {
+			copy.HTTPWebRoot = ""
+		}
 		if original.CertMode == "file" && o.certMode != "file" {
 			copy.CertFile, copy.KeyFile = "", ""
 		}

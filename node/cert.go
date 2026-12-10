@@ -32,8 +32,35 @@ func generateSelfSslCertificate(domain, certPath, keyPath string) error {
 	return certmanager.GenerateSelf(domain, certPath, keyPath)
 }
 
+func (c *Controller) effectiveCoreType(n *panel.NodeInfo) string {
+	if c.Options != nil && strings.TrimSpace(c.Options.Core) != "" && strings.TrimSpace(c.Options.CoreName) == "" {
+		return strings.TrimSpace(c.Options.Core)
+	}
+	if c.server != nil {
+		if typed, ok := c.server.(interface {
+			CoreType(*panel.NodeInfo, *conf.Options) string
+		}); ok {
+			if coreType := strings.TrimSpace(typed.CoreType(n, c.Options)); coreType != "" {
+				return coreType
+			}
+		} else if c.Options == nil || strings.TrimSpace(c.Options.Core) == "" {
+			return strings.TrimSpace(c.server.Type())
+		}
+	}
+	if c.Options != nil {
+		return strings.TrimSpace(c.Options.Core)
+	}
+	return ""
+}
+
 // The standalone TrustTunnel core manages certificates itself; its embedded
 // Mihomo listener uses the same certificate lifecycle as other TLS nodes.
 func (c *Controller) needsCertificate(n *panel.NodeInfo) bool {
-	return n != nil && n.Security == panel.Tls && (n.Type != "trusttunnel" || (c.Options != nil && strings.EqualFold(c.Options.Core, "mihomo")))
+	if n == nil || n.Security != panel.Tls {
+		return false
+	}
+	if !strings.EqualFold(n.Type, "trusttunnel") {
+		return true
+	}
+	return strings.EqualFold(c.effectiveCoreType(n), "mihomo")
 }

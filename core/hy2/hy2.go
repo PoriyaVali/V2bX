@@ -9,7 +9,10 @@ import (
 	"go.uber.org/zap"
 )
 
-var _ vCore.Core = (*Hysteria2)(nil)
+var (
+	_ vCore.Core        = (*Hysteria2)(nil)
+	_ vCore.NodeRetirer = (*Hysteria2)(nil)
+)
 
 type Hysteria2 struct {
 	// mu guards Hy2nodes and hooks. Nodes are added and removed by one node's
@@ -32,6 +35,9 @@ func init() {
 }
 
 func New(c *conf.CoreConfig) (vCore.Core, error) {
+	if c == nil || c.Hysteria2Config == nil {
+		return nil, errors.New("hysteria2 configuration is required")
+	}
 	loglever := "error"
 	if c.Hysteria2Config.LogConfig.Level != "" {
 		loglever = c.Hysteria2Config.LogConfig.Level

@@ -29,19 +29,27 @@ func Start(addr string) error {
 	if addr == listen && (addr == "" || server != nil) {
 		return nil
 	}
-	if server != nil {
-		if err := server.Close(); err != nil {
-			return fmt.Errorf("close metrics server: %w", err)
-		}
-		server = nil
-		listen = ""
-	}
 	if addr == "" {
+		if server != nil {
+			if err := server.Close(); err != nil {
+				return fmt.Errorf("close metrics server: %w", err)
+			}
+			server = nil
+			listen = ""
+		}
 		return nil
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen for metrics on %s: %w", addr, err)
+	}
+	if server != nil {
+		if err := server.Close(); err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("close metrics server: %w", err)
+		}
+		server = nil
+		listen = ""
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", handleMetrics)

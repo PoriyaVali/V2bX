@@ -125,6 +125,11 @@ func (n *Node) retryStart(i int, cfg *conf.NodeConfig, core vCore.Core, stop cha
 			}
 			c := NewController(core, p, &cfg.Options)
 			if err = c.Start(); err != nil {
+				select {
+				case <-stop:
+					return
+				default:
+				}
 				if errors.Is(err, panel.ErrNodeNotFound) {
 					// Said once at startup; a deleted node is not news every few minutes.
 					log.WithField("node", desc).Debugf("Start attempt %d: the panel still has no such node", attempt)

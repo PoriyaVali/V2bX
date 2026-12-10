@@ -216,3 +216,140 @@ func TestNodeConfig_IncludeFromFile(t *testing.T) {
 		t.Fatalf("include from file not applied: %+v", n.ApiConfig)
 	}
 }
+
+func TestCoreConfig_NormalizesMixedCaseType(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantType string
+		check    func(*testing.T, *CoreConfig)
+	}{
+		{`{"Type":" Sing "}`, "sing", func(t *testing.T, c *CoreConfig) {
+			if c.SingConfig == nil {
+				t.Fatal("SingConfig not initialized")
+			}
+		}},
+		{`{"Type":"Xray"}`, "xray", func(t *testing.T, c *CoreConfig) {
+			if c.XrayConfig == nil {
+				t.Fatal("XrayConfig not initialized")
+			}
+		}},
+		{`{"Type":"Hysteria2"}`, "hysteria2", func(t *testing.T, c *CoreConfig) {
+			if c.Hysteria2Config == nil {
+				t.Fatal("Hysteria2Config not initialized")
+			}
+		}},
+		{`{"Type":"Mihomo"}`, "mihomo", func(t *testing.T, c *CoreConfig) {
+			if c.MihomoConfig == nil {
+				t.Fatal("MihomoConfig not initialized")
+			}
+		}},
+		{`{"Type":"Mdns"}`, "mdns", func(*testing.T, *CoreConfig) {}},
+		{`{"Type":"TrustTunnel"}`, "trusttunnel", func(*testing.T, *CoreConfig) {}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.wantType, func(t *testing.T) {
+			var cc CoreConfig
+			if err := json.Unmarshal([]byte(tc.raw), &cc); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.raw, err)
+			}
+			if cc.Type != tc.wantType {
+				t.Fatalf("Type = %q, want %q", cc.Type, tc.wantType)
+			}
+			tc.check(t, &cc)
+		})
+	}
+}
+
+func TestOptions_CoreNormalizationAndPresetPreservation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantCore string
+	}{
+		{"mixed sing", `{"Core":" Sing ","NodeID":1,"EnableTFO":true}`, "sing"},
+		{"mixed trusttunnel", `{"Core":"TrustTunnel","NodeID":1}`, "trusttunnel"},
+		{"mixed mdns", `{"Core":" Mdns ","NodeID":1}`, "mdns"},
+		{"unknown cleared", `{"Core":"unknown","NodeID":1}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := parseNode(t, tc.raw)
+			if n.Options.Core != tc.wantCore {
+				t.Fatalf("Core = %q, want %q", n.Options.Core, tc.wantCore)
+			}
+			if tc.wantCore == "sing" && (n.Options.SingOptions == nil || !n.Options.SingOptions.TCPFastOpen) {
+				t.Fatalf("SingOptions not populated: %+v", n.Options.SingOptions)
+			}
+		})
+	}
+
+	for _, raw := range []string{
+		`{"EnableTFO":true}`,
+		`{"Core":"","EnableTFO":true}`,
+		`{"Core":"unknown","EnableTFO":true}`,
+	} {
+		o := Options{Core: " Sing "}
+		if err := json.Unmarshal([]byte(raw), &o); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if o.Core != "sing" {
+			t.Fatalf("raw=%s: preset Core lost, got %q", raw, o.Core)
+		}
+		if o.SingOptions == nil || !o.SingOptions.TCPFastOpen {
+			t.Fatalf("raw=%s: SingOptions not populated from preset core", raw)
+		}
+	}
+}
+
+func TestNodeConfig_IncludeRejectsOversizedRemoteResponse(t *testing.T) {
+	if maxIncludeBytes != 16<<20 {
+		t.Fatalf("default maxIncludeBytes = %d, want 16 MiB", maxIncludeBytes)
+	}
+	oldLimit := maxIncludeBytes
+	maxIncludeBytes = 256
+	t.Cleanup(func() { maxIncludeBytes = oldLimit })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oversized" {
+			// Exceed the cap with comments so comment trimming alone cannot hide it.
+			padding := make([]byte, 300)
+			for i := range padding {
+				padding[i] = 'a'
+			}
+			_, _ = w.Write([]byte("// "))
+			_, _ = w.Write(padding)
+			_, _ = w.Write([]byte("\n{\"NodeID\":1}"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"NodeID":9,"NodeType":"vless"}`))
+	}))
+	defer srv.Close()
+
+	var oversized NodeConfig
+	if err := json.Unmarshal([]byte(`{"Include":"`+srv.URL+`/oversized"}`), &oversized); err == nil {
+		t.Fatal("oversized remote include must return an error")
+	}
+
+	okNode := parseNode(t, `{"Include":"`+srv.URL+`/ok"}`)
+	if okNode.ApiConfig.NodeID != 9 {
+		t.Fatalf("valid remote include NodeID = %d, want 9", okNode.ApiConfig.NodeID)
+	}
+}
+
+func TestNodeConfig_IncludeResetsOuterNestedBlocks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "flat.json")
+	if err := os.WriteFile(path, []byte(`{"ApiHost":"https://included.test","NodeID":77,"NodeType":"trojan","ListenIP":"127.0.0.1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outer, err := json.Marshal(map[string]any{
+		"Include":   path,
+		"ApiConfig": map[string]any{"ApiHost": "https://stale.test", "NodeID": 999, "NodeType": "vless"},
+		"Options":   map[string]any{"ListenIP": "10.0.0.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := parseNode(t, string(outer))
+	if n.ApiConfig.NodeID != 77 || n.ApiConfig.APIHost != "https://included.test" || n.Options.ListenIP != "127.0.0.1" {
+		t.Fatalf("stale outer ApiConfig/Options shadowed included flat keys: api=%+v opt=%+v", n.ApiConfig, n.Options)
+	}
+}

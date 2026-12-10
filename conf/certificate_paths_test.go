@@ -24,7 +24,18 @@ func TestCertificateRenewalPathOwnership(t *testing.T) {
 		{"managed and different reader identity", []NodeConfig{node("http", "a.test", "c", "k"), node("file", "b.test", "c", "k")}, true},
 		{"reader must not hide managed owner", []NodeConfig{node("http", "a.test", "c", "k"), node("file", "", "c", "k"), node("http", "b.test", "c", "k")}, true},
 		{"combined same pair", []NodeConfig{node("http", "a.test", "combined", "combined"), node("http", "a.test", "combined", "combined")}, false},
+		{"combined and split collision", []NodeConfig{node("http", "a.test", "combined", "combined"), node("http", "a.test", "combined", "k")}, true},
+		{"two file readers must not hide earlier conflict from managed owner", []NodeConfig{node("file", "b.test", "c", "k"), node("file", "a.test", "c", "k"), node("http", "a.test", "c", "k")}, true},
+		{"two file readers partial key conflict with managed owner", []NodeConfig{node("file", "a.test", "c1", "k"), node("file", "a.test", "c2", "k"), node("http", "a.test", "c2", "k")}, true},
 		{"expanded domains separate", []NodeConfig{node("http", "a.test", "{domain}.cert", "{domain}.key"), node("http", "b.test", "{domain}.cert", "{domain}.key")}, false},
+		{"standalone trusttunnel skipped case-insensitively", []NodeConfig{
+			{ApiConfig: ApiConfig{NodeType: "TrustTunnel"}, Options: Options{CertConfig: &CertConfig{CertMode: "http", CertDomain: "a.test", CertFile: filepath.Join(dir, "c"), KeyFile: filepath.Join(dir, "k")}}},
+			node("http", "b.test", "c", "k"),
+		}, false},
+		{"mihomo trusttunnel is validated for path collisions", []NodeConfig{
+			{ApiConfig: ApiConfig{NodeType: "TrustTunnel"}, Options: Options{Core: "Mihomo", CertConfig: &CertConfig{CertMode: "http", CertDomain: "a.test", CertFile: filepath.Join(dir, "c"), KeyFile: filepath.Join(dir, "k")}}},
+			node("http", "b.test", "c", "k"),
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateCertificatePaths(tc.nodes)

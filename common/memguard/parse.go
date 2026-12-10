@@ -54,3 +54,47 @@ func smaller(a, b uint64) uint64 {
 	}
 	return b
 }
+
+// cgroupDirFrom parses /proc/self/cgroup for the cgroup v2 directory.
+func cgroupDirFrom(procCgroup string) string {
+	for _, line := range strings.Split(procCgroup, "\n") {
+		if strings.HasPrefix(line, "0::") {
+			return "/sys/fs/cgroup" + strings.TrimPrefix(line, "0::")
+		}
+	}
+	return ""
+}
+
+// cgroupMemoryFrom reads the cgroup memory limit and current usage from the
+// same cgroup hierarchy level where a finite limit is found: the process's
+// cgroup v2 directory, then the root v2 cgroup, then cgroup v1.
+func cgroupMemoryFrom(read func(string) string) (limit, usage uint64) {
+	if dir := cgroupDirFrom(read("/proc/self/cgroup")); dir != "" {
+		if v := cgroupLimit(read(dir + "/memory.max")); v != 0 {
+			return v, cgroupLimit(read(dir + "/memory.current"))
+		}
+	}
+	if v := cgroupLimit(read("/sys/fs/cgroup/memory.max")); v != 0 {
+		return v, cgroupLimit(read("/sys/fs/cgroup/memory.current"))
+	}
+	if v := cgroupLimit(read("/sys/fs/cgroup/memory/memory.limit_in_bytes")); v != 0 {
+		return v, cgroupLimit(read("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+	}
+	return 0, 0
+}
+
+// availableFrom combines MemAvailable with cgroup headroom. When cgroup usage
+// has reached or exceeded the limit, headroom is clamped to 1 byte so callers
+// see critical pressure rather than 0 ("unknown").
+func availableFrom(avail, limit, usage uint64) uint64 {
+	if limit > 0 && usage > 0 {
+		var headroom uint64
+		if usage >= limit {
+			headroom = 1
+		} else {
+			headroom = limit - usage
+		}
+		avail = smaller(avail, headroom)
+	}
+	return avail
+}

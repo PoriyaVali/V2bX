@@ -60,3 +60,37 @@ func TestMetricsEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestStartFailureKeepsExistingServerServing(t *testing.T) {
+	reserve, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := reserve.Addr().String()
+	reserve.Close()
+
+	if err := Start(addr); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = Start("") })
+
+	// Occupy another port so moving to it fails.
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+
+	if err := Start(busy.Addr().String()); err == nil {
+		t.Fatal("Start succeeded on an already-bound address")
+	}
+
+	resp, err := http.Get("http://" + addr + "/metrics")
+	if err != nil {
+		t.Fatalf("existing metrics server stopped after failed Start: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}

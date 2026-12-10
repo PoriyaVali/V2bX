@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/PoriyaVali/V2bX/common/crypt"
@@ -25,26 +28,38 @@ func init() {
 }
 
 func executeX25519() {
+	executeX25519WithIO(os.Stdin, os.Stdout)
+}
+
+func executeX25519WithIO(in io.Reader, out io.Writer) {
 	var output string
 	var err error
 	defer func() {
-		fmt.Println(output)
+		fmt.Fprintln(out, output)
 	}()
+	reader := bufio.NewReader(in)
+	readLine := func() (string, bool) {
+		line, rerr := reader.ReadString('\n')
+		if rerr != nil && len(line) == 0 {
+			return "", false
+		}
+		return strings.TrimSpace(line), true
+	}
 	var privateKey []byte
 	var publicKey []byte
-	var yes, key string
-	fmt.Println("Generate key based on node info? | تولید کلید بر اساس اطلاعات نود؟ (Y/n)")
-	fmt.Scan(&yes)
-	if strings.ToLower(yes) == "y" {
-		var temp string
-		fmt.Println("Enter node ID: | شناسه نود را وارد کنید:")
-		fmt.Scan(&temp)
+	var key string
+	fmt.Fprintln(out, "Generate key based on node info? | تولید کلید بر اساس اطلاعات نود؟ (Y/n)")
+	yes, ok := readLine()
+	ans := strings.ToLower(yes)
+	if ok && (ans == "" || ans == "y" || ans == "yes") {
+		fmt.Fprintln(out, "Enter node ID: | شناسه نود را وارد کنید:")
+		temp, _ := readLine()
 		key = temp
-		fmt.Println("Enter node type: | نوع نود را وارد کنید:")
-		fmt.Scan(&temp)
+		fmt.Fprintln(out, "Enter node type: | نوع نود را وارد کنید:")
+		temp, _ = readLine()
 		key += strings.ToLower(temp)
-		fmt.Println("Enter Token: | توکن را وارد کنید:")
-		fmt.Scan(&temp)
+		fmt.Fprintln(out, "Enter Token: | توکن را وارد کنید:")
+		temp, _ = readLine()
 		key += temp
 		privateKey = crypt.GenX25519Private([]byte(key))
 	} else {

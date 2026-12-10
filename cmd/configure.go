@@ -159,6 +159,12 @@ func newConfigureCommand() *cobra.Command {
 		if err := json.Unmarshal(data, parsed); err != nil {
 			return fmt.Errorf("validate generated configuration: %w", err)
 		}
+		if err := parsed.ShieldConfig.Validate(); err != nil {
+			return fmt.Errorf("validate generated configuration: %w", err)
+		}
+		if err := conf.ValidateCertificatePaths(parsed.NodeConfig); err != nil {
+			return fmt.Errorf("validate generated configuration: %w", err)
+		}
 		if err := savePanelConfig(o.output, append(data, '\n')); err != nil {
 			return err
 		}
@@ -322,6 +328,13 @@ func buildPanelConfig(o configureOptions, key string, askDomain func(string) (st
 				if o.dnsEnvFile != "" {
 					cert.DNSEnv = dnsEnv
 				}
+			}
+			if cert.CertMode != "dns" {
+				cert.Provider = ""
+				cert.DNSEnv = nil
+			}
+			if cert.CertMode != "http" {
+				cert.HTTPWebRoot = ""
 			}
 			if mode == "file" {
 				if o.existingCert == nil && (o.certFile == "" || o.keyPath == "") {

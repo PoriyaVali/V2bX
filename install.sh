@@ -38,23 +38,25 @@ fi
 
 os_version=""
 if [[ -f /etc/os-release ]]; then
-    os_version=$(awk -F'[= ."]' '/VERSION_ID/{print $3}' /etc/os-release)
+    os_version=$(awk -F'[= ."]+' '/^VERSION_ID=/{print $2}' /etc/os-release)
 fi
 if [[ -z "$os_version" && -f /etc/lsb-release ]]; then
-    os_version=$(awk -F'[= ."]+' '/DISTRIB_RELEASE/{print $2}' /etc/lsb-release)
+    os_version=$(awk -F'[= ."]+' '/^DISTRIB_RELEASE=/{print $2}' /etc/lsb-release)
 fi
 
-if [[ x"${release}" == x"centos" ]]; then
-    if [[ ${os_version} -le 6 ]]; then
-        echo -e "${red}CentOS 7+ required | نیاز به CentOS 7 یا بالاتر است${plain}" && exit 1
-    fi
-elif [[ x"${release}" == x"ubuntu" ]]; then
-    if [[ ${os_version} -lt 16 ]]; then
-        echo -e "${red}Ubuntu 16+ required | نیاز به Ubuntu 16 یا بالاتر است${plain}" && exit 1
-    fi
-elif [[ x"${release}" == x"debian" ]]; then
-    if [[ ${os_version} -lt 8 ]]; then
-        echo -e "${red}Debian 8+ required | نیاز به Debian 8 یا بالاتر است${plain}" && exit 1
+if [[ "$os_version" =~ ^[0-9]+$ ]]; then
+    if [[ x"${release}" == x"centos" ]]; then
+        if [[ ${os_version} -le 6 ]]; then
+            echo -e "${red}CentOS 7+ required | نیاز به CentOS 7 یا بالاتر است${plain}" && exit 1
+        fi
+    elif [[ x"${release}" == x"ubuntu" ]]; then
+        if [[ ${os_version} -lt 16 ]]; then
+            echo -e "${red}Ubuntu 16+ required | نیاز به Ubuntu 16 یا بالاتر است${plain}" && exit 1
+        fi
+    elif [[ x"${release}" == x"debian" ]]; then
+        if [[ ${os_version} -lt 8 ]]; then
+            echo -e "${red}Debian 8+ required | نیاز به Debian 8 یا بالاتر است${plain}" && exit 1
+        fi
     fi
 fi
 
@@ -90,7 +92,7 @@ install_base() {
     elif [[ x"${release}" == x"alpine" ]]; then
         apk add --no-cache wget curl unzip tar socat gzip nftables
     else
-        apt-get install -y wget curl unzip tar socat gzip nftables
+        apt-get update -qq && apt-get install -y wget curl unzip tar socat gzip nftables
     fi
 }
 
@@ -259,13 +261,14 @@ trusttunnel_cert_prereqs() {
 install_trusttunnel_bins() {
     local tt_repo="PoriyaVali/TrustTunnel"
     local tt_marker="/usr/local/V2bX/.trusttunnel_version"
-    local tt_version
-    tt_version=$(curl -s "https://api.github.com/repos/${tt_repo}/releases/latest" \
-        | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-    if [[ -z "${tt_version}" ]]; then
+    local tt_version tt_stage tt_binary tt_tmp
+    tt_version=$(curl -fsSL --connect-timeout 10 --max-time 15 "https://api.github.com/repos/${tt_repo}/releases/latest" \
+        | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
+        | head -n 1 | sed -E 's/.*:[[:space:]]*"([^"]+)"/\1/' || true)
+    if ! [[ "${tt_version}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
         echo -e "${red}Could not find a TrustTunnel release | نسخه‌ای پیدا نشد${plain}"
         # An existing install still works; only a first install is fatal.
-        [[ -x /usr/local/V2bX/trusttunnel_endpoint ]] && return 0
+        [[ -x /usr/local/V2bX/trusttunnel_endpoint && -x /usr/local/V2bX/setup_wizard ]] && return 0
         return 1
     fi
 
@@ -279,18 +282,44 @@ install_trusttunnel_bins() {
     fi
 
     echo -e "${green}Installing TrustTunnel endpoint ${tt_version} | در حال نصب هستهٔ TrustTunnel...${plain}"
+    tt_stage=$(mktemp -d /tmp/v2bx-trusttunnel.XXXXXX) || return 1
     local tt_url="https://github.com/${tt_repo}/releases/download/${tt_version}/TrustTunnel-${arch}.zip"
     echo -e "Downloading | دانلود: ${tt_url}"
-    if ! wget -nv --show-progress -O /tmp/TrustTunnel.zip "${tt_url}"; then
+    if ! wget -nv --show-progress -O "${tt_stage}/TrustTunnel.zip" "${tt_url}"; then
+        rm -rf -- "${tt_stage}"
         echo -e "${red}TrustTunnel download failed | دانلود ناموفق${plain}"
         echo -e "  ${yellow}This architecture may not be published yet | شاید برای این معماری منتشر نشده${plain}"
         return 1
     fi
 
-    unzip -o /tmp/TrustTunnel.zip -d /usr/local/V2bX
-    rm -f /tmp/TrustTunnel.zip
-    chmod +x /usr/local/V2bX/trusttunnel_endpoint /usr/local/V2bX/setup_wizard
-    echo "${tt_version}" > "${tt_marker}"
+    if ! unzip -tq "${tt_stage}/TrustTunnel.zip" ||
+       ! unzip -q "${tt_stage}/TrustTunnel.zip" -d "${tt_stage}/unpacked"; then
+        rm -rf -- "${tt_stage}"
+        echo -e "${red}Invalid TrustTunnel archive | فایل انتشار نامعتبر است${plain}"
+        return 1
+    fi
+
+    for tt_binary in trusttunnel_endpoint setup_wizard; do
+        if [[ ! -f "${tt_stage}/unpacked/${tt_binary}" || ! -s "${tt_stage}/unpacked/${tt_binary}" || -L "${tt_stage}/unpacked/${tt_binary}" ]] ||
+           ! chmod 0755 "${tt_stage}/unpacked/${tt_binary}"; then
+            rm -rf -- "${tt_stage}"
+            echo -e "${red}Missing or invalid TrustTunnel binary: ${tt_binary}${plain}"
+            return 1
+        fi
+    done
+
+    mkdir -p /usr/local/V2bX || { rm -rf -- "${tt_stage}"; return 1; }
+    for tt_binary in trusttunnel_endpoint setup_wizard; do
+        tt_tmp=$(mktemp "/usr/local/V2bX/.${tt_binary}.new.XXXXXX") || { rm -rf -- "${tt_stage}"; return 1; }
+        if ! cp -p -- "${tt_stage}/unpacked/${tt_binary}" "${tt_tmp}" ||
+           ! mv -f -- "${tt_tmp}" "/usr/local/V2bX/${tt_binary}"; then
+            rm -f -- "${tt_tmp}"
+            rm -rf -- "${tt_stage}"
+            return 1
+        fi
+    done
+    rm -rf -- "${tt_stage}"
+    printf '%s\n' "${tt_version}" > "${tt_marker}" || return 1
 
     echo -e "${green}TrustTunnel endpoint installed | نصب شد: $(/usr/local/V2bX/trusttunnel_endpoint --version 2>/dev/null || echo unknown)${plain}"
 }
@@ -303,9 +332,10 @@ install_trusttunnel_bins() {
 # or invalid new pair must abort the update before its stop boundary.
 stage_trusttunnel_bins() {
     local tt_stage="$1" tt_repo="PoriyaVali/TrustTunnel" tt_version tt_binary
-    tt_version=$(curl -fsSL --max-time 15 "https://api.github.com/repos/${tt_repo}/releases/latest" \
-        | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/' || true)
-    if [[ -z "${tt_version}" ]]; then
+    tt_version=$(curl -fsSL --connect-timeout 10 --max-time 15 "https://api.github.com/repos/${tt_repo}/releases/latest" \
+        | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
+        | head -n 1 | sed -E 's/.*:[[:space:]]*"([^"]+)"/\1/' || true)
+    if ! [[ "${tt_version}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
         echo -e "${yellow}TrustTunnel release lookup failed; keeping the installed endpoint.${plain}" >&2
         [[ -x /usr/local/V2bX/trusttunnel_endpoint && -x /usr/local/V2bX/setup_wizard ]]
         return $?
@@ -598,7 +628,7 @@ ensure_nftables() {
     elif [[ x"${release}" == x"alpine" ]]; then
         apk add --no-cache nftables >/dev/null 2>&1
     else
-        apt-get install -y nftables >/dev/null 2>&1
+        apt-get update -qq >/dev/null 2>&1 && apt-get install -y nftables >/dev/null 2>&1
     fi
     command -v nft &>/dev/null || echo -e "${yellow}nftables could not be installed; the attack shield stays off | نصب nftables نشد؛ سپر حمله خاموش می‌ماند${plain}"
 }
@@ -652,12 +682,22 @@ generate_config() {
 	if [[ "${V2BX_MANUAL_WIZARD:-0}" != "1" ]] && [[ -x /usr/local/V2bX/V2bX ]] &&
 	   /usr/local/V2bX/V2bX configure --help 2>/dev/null | grep -F -- '--guided' >/dev/null; then
 	    /usr/local/V2bX/V2bX configure --guided --output /etc/V2bX/config.json || return $?
-	    if grep -q '"trusttunnel"' /etc/V2bX/config.json; then
+	    if grep -qE '"Type"[[:space:]]*:[[:space:]]*"trusttunnel"' /etc/V2bX/config.json; then
 	        install_trusttunnel_bins || return $?
 	    fi
 	    echo -e "${green}Restart to apply | اعمال تغییرات: v2bx restart${plain}"
 	    return 0
 	fi
+    json_escape() {
+        local s="$1"
+        s="${s//\\/\\\\}"
+        s="${s//\"/\\\"}"
+        s="${s//$'\t'/\\t}"
+        s="${s//$'\r'/\\r}"
+        s="${s//$'\n'/\\n}"
+        printf '%s' "$s"
+    }
+
     echo -e "${green}V2bX Config Wizard | راهنمای ساخت تنظیمات${plain}"
     echo -e "${yellow}Config will be saved to /etc/V2bX/config.json${plain}"
     echo -e "${yellow}Old config backed up to /etc/V2bX/config.json.bak${plain}"
@@ -675,10 +715,16 @@ generate_config() {
     # ── Blocked countries (core-level, applies to all nodes) ──────
     read -rp "Block countries (comma separated, e.g. ir,cn) [default: ir, 'none' to disable]: " BLOCKED
     BLOCKED="${BLOCKED:-ir}"
-    if [[ "${BLOCKED}" == "none" ]]; then
+    if [[ "${BLOCKED,,}" == "none" ]]; then
         BLOCKED_JSON=""
     else
-        BLOCKED_JSON=$(echo "$BLOCKED" | tr -d ' ' | sed 's/,/","/g')
+        BLOCKED_JSON=""
+        IFS=',' read -ra _b_items <<< "${BLOCKED// /}"
+        for _b in "${_b_items[@]}"; do
+            [[ -z "${_b}" ]] && continue
+            [[ -n "${BLOCKED_JSON}" ]] && BLOCKED_JSON="${BLOCKED_JSON}, "
+            BLOCKED_JSON="${BLOCKED_JSON}\"$(json_escape "${_b}")\""
+        done
     fi
 
     # ── Log level ─────────────────────────────────────────────────
@@ -708,23 +754,25 @@ generate_config() {
 
     # ── Core-block builder (sets CB for a given core type) ────────
     build_core_block() {
+        local core_log_esc
+        core_log_esc="$(json_escape "${CORE_LOG_LEVEL}")"
         case "$1" in
             sing)
                 local BLOCKED_FIELD=""
                 if [[ -n "${BLOCKED_JSON}" ]]; then
                     BLOCKED_FIELD=",
-      \"BlockedCountries\": [\"${BLOCKED_JSON}\"]"
+      \"BlockedCountries\": [${BLOCKED_JSON}]"
                 fi
                 CB="{
       \"Type\": \"sing\",
-      \"Log\": { \"Level\": \"${CORE_LOG_LEVEL}\", \"Timestamp\": true },
+      \"Log\": { \"Level\": \"${core_log_esc}\", \"Timestamp\": true },
       \"NTP\": { \"Enable\": false, \"Server\": \"time.apple.com\", \"ServerPort\": 0 },
       \"OriginalPath\": \"/etc/V2bX/sing_origin.json\"${BLOCKED_FIELD}
     }" ;;
             xray)
                 CB="{
       \"Type\": \"xray\",
-      \"Log\": { \"Level\": \"${CORE_LOG_LEVEL}\" }
+      \"Log\": { \"Level\": \"${core_log_esc}\" }
     }" ;;
             mdns)
                 # mdns core takes no core-level config; every param (domain, UDP
@@ -756,7 +804,13 @@ generate_config() {
         echo ""
         echo -e "${green}━━━ Node ${NODE_NUM} | نود ${NODE_NUM} ━━━${plain}"
 
-        read -rp "Node ID: " NODE_ID
+        while true; do
+            read -rp "Node ID: " NODE_ID || return 1
+            if [[ "${NODE_ID}" =~ ^[1-9][0-9]*$ ]]; then
+                break
+            fi
+            echo -e "${red}Node ID must be a positive integer | شناسه نود باید عدد صحیح مثبت باشد${plain}"
+        done
 
         # ── Core for THIS node ────────────────────────────────────
         echo -e "Core for this node | هستهٔ این نود:"
@@ -859,6 +913,7 @@ generate_config() {
         # at setup time - an unreachable panel must not block a node from being
         # configured.
         NODE_REALITY="n"
+        NODE_NO_TLS="n"
         if [[ "${NODE_TYPE}" == "anytls" || "${NODE_TYPE}" == "vless" ]]; then
             node_tls=""
             probe_url="${API_HOST%/}/api/v1/server/UniProxy/config?token=${API_KEY}&node_type=${NODE_TYPE}&node_id=${NODE_ID}"
@@ -875,7 +930,18 @@ generate_config() {
                     echo -e "${green}Panel says this node is REALITY (tls=2) — no certificate needed.${plain}"
                     echo -e "${green}پنل می‌گوید این نود REALITY است (tls=2) — نیازی به گواهی نیست.${plain}"
                     ;;
-                0|1)
+                0)
+                    if [[ "${NODE_TYPE}" == "vless" ]]; then
+                        NODE_NO_TLS="y"
+                        echo -e "${green}Panel says this VLESS node does not use TLS (tls=0) — no certificate needed.${plain}"
+                        echo -e "${green}پنل می‌گوید این نود VLESS بدون TLS است (tls=0) — نیازی به گواهی نیست.${plain}"
+                    else
+                        NODE_REALITY="n"
+                        echo -e "${green}Panel says this node uses plain TLS (tls=${node_tls}) — a certificate is required.${plain}"
+                        echo -e "${green}پنل می‌گوید این نود TLS معمولی است (tls=${node_tls}) — گواهی لازم است.${plain}"
+                    fi
+                    ;;
+                1)
                     NODE_REALITY="n"
                     echo -e "${green}Panel says this node uses plain TLS (tls=${node_tls}) — a certificate is required.${plain}"
                     echo -e "${green}پنل می‌گوید این نود TLS معمولی است (tls=${node_tls}) — گواهی لازم است.${plain}"
@@ -899,15 +965,18 @@ generate_config() {
 
         # TLS cert — each TLS node type (anytls/vmess/vless/trojan, on sing or
         # xray) gets its own domain → own cert files. ss/mdns skip
-        # it, and so does a REALITY node. trusttunnel skips it too: its
-        # endpoint obtains its own certificate from what the panel sends.
+        # it, and so does a REALITY or plaintext VLESS node. trusttunnel skips
+        # it too: its endpoint obtains its own certificate from what the panel sends.
         NODE_CERT_BLOCK=""
-        if [[ "${NODE_REALITY}" == "y" ]]; then
+        if [[ "${NODE_REALITY}" == "y" || "${NODE_NO_TLS}" == "y" ]]; then
             # CertMode "none" leaves tls.Enabled false, which is exactly right
             # here: the Reality branch builds its own TLS options and never
-            # consults this block. CertDomain is left empty deliberately - there
-            # is no domain of ours on the wire under REALITY.
-            echo -e "${green}REALITY node — skipping certificate setup (none is needed)${plain}"
+            # consults this block, and plaintext VLESS needs no certificate.
+            if [[ "${NODE_REALITY}" == "y" ]]; then
+                echo -e "${green}REALITY node — skipping certificate setup (none is needed)${plain}"
+            else
+                echo -e "${green}Plaintext VLESS node — skipping certificate setup (none is needed)${plain}"
+            fi
             CERT_MODE="none"
             NODE_CERT_BLOCK=",
         \"CertConfig\": {
@@ -958,7 +1027,7 @@ generate_config() {
                 if [[ "${DNS_PROVIDER}" == "cloudflare" ]]; then
                     read -rsp "Cloudflare API Token (Zone.DNS: Edit): " CF_TOKEN
                     echo ""
-                    DNS_ENV_JSON="\"CLOUDFLARE_DNS_API_TOKEN\": \"${CF_TOKEN}\""
+                    DNS_ENV_JSON="\"CLOUDFLARE_DNS_API_TOKEN\": \"$(json_escape "${CF_TOKEN}")\""
                 else
                     echo -e "Enter DNS env vars as KEY=VALUE, comma separated (see go-acme/lego docs)"
                     read -rp "DNS env: " DNS_ENV_RAW
@@ -969,37 +1038,43 @@ generate_config() {
                         [[ -z "${_p}" ]] && continue
                         _k="${_p%%=*}"; _v="${_p#*=}"
                         [[ -n "${DNS_ENV_JSON}" ]] && DNS_ENV_JSON="${DNS_ENV_JSON}, "
-                        DNS_ENV_JSON="${DNS_ENV_JSON}\"${_k}\": \"${_v}\""
+                        DNS_ENV_JSON="${DNS_ENV_JSON}\"$(json_escape "${_k}")\": \"$(json_escape "${_v}")\""
                     done
                 fi
                 CERT_EXTRA=",
-          \"Provider\": \"${DNS_PROVIDER}\",
-          \"Email\": \"${ACME_EMAIL}\",
+          \"Provider\": \"$(json_escape "${DNS_PROVIDER}")\",
+          \"Email\": \"$(json_escape "${ACME_EMAIL}")\",
           \"DNSEnv\": { ${DNS_ENV_JSON} }"
             fi
             # Cert path includes domain name — avoids conflicts between nodes
+            local CERT_DOMAIN_ESC
+            CERT_DOMAIN_ESC="$(json_escape "${CERT_DOMAIN}")"
             NODE_CERT_BLOCK=",
         \"CertConfig\": {
           \"CertMode\": \"${CERT_MODE}\",
           \"RejectUnknownSni\": false,
-          \"CertDomain\": \"${CERT_DOMAIN}\",
-          \"CertFile\": \"/etc/V2bX/${CERT_DOMAIN}.cer\",
-          \"KeyFile\": \"/etc/V2bX/${CERT_DOMAIN}.key\"${CERT_EXTRA}
+          \"CertDomain\": \"${CERT_DOMAIN_ESC}\",
+          \"CertFile\": \"/etc/V2bX/${CERT_DOMAIN_ESC}.cer\",
+          \"KeyFile\": \"/etc/V2bX/${CERT_DOMAIN_ESC}.key\"${CERT_EXTRA}
         }"
         fi
 
         # Build this node's JSON
+        local API_HOST_ESC API_KEY_ESC LISTEN_IP_ESC
+        API_HOST_ESC="$(json_escape "${API_HOST}")"
+        API_KEY_ESC="$(json_escape "${API_KEY}")"
+        LISTEN_IP_ESC="$(json_escape "${LISTEN_IP}")"
         if [[ "${CORE_TYPE}" == "mdns" ]]; then
             # mdns node: no SingOptions/cert — the DNS-tunnel params (domain,
             # UDP port, encryption, node secret) arrive from the panel.
             ONE_NODE="{
       \"Core\": \"mdns\",
-      \"ApiHost\": \"${API_HOST}\",
-      \"ApiKey\": \"${API_KEY}\",
+      \"ApiHost\": \"${API_HOST_ESC}\",
+      \"ApiKey\": \"${API_KEY_ESC}\",
       \"NodeID\": ${NODE_ID},
       \"NodeType\": \"mdns\",
       \"Timeout\": 30,
-      \"ListenIP\": \"${LISTEN_IP}\",
+      \"ListenIP\": \"${LISTEN_IP_ESC}\",
       \"SendIP\": \"\",
       \"DeviceOnlineMinTraffic\": 200,
       \"MinReportTraffic\": 0
@@ -1007,12 +1082,12 @@ generate_config() {
         else
             ONE_NODE="{
       \"Core\": \"${CORE_TYPE}\",
-      \"ApiHost\": \"${API_HOST}\",
-      \"ApiKey\": \"${API_KEY}\",
+      \"ApiHost\": \"${API_HOST_ESC}\",
+      \"ApiKey\": \"${API_KEY_ESC}\",
       \"NodeID\": ${NODE_ID},
       \"NodeType\": \"${NODE_TYPE}\",
       \"Timeout\": 30,
-      \"ListenIP\": \"${LISTEN_IP}\",
+      \"ListenIP\": \"${LISTEN_IP_ESC}\",
       \"SendIP\": \"\",
       \"DeviceOnlineMinTraffic\": 200,
       \"MinReportTraffic\": 0,
@@ -1037,16 +1112,16 @@ generate_config() {
         [[ "${add_more,,}" != "y" ]] && break
     done
 
-    # ── Write config ──────────────────────────────────────────────
-    mkdir -p /etc/V2bX
-    [[ -f /etc/V2bX/config.json ]] && cp /etc/V2bX/config.json /etc/V2bX/config.json.bak
-
-    # This file and its backup contain API/DNS credentials.
-    [[ ! -f /etc/V2bX/config.json.bak ]] || chmod 600 /etc/V2bX/config.json.bak
-    (umask 077; cat > /etc/V2bX/config.json << CFGEOF
+    # ── Write & validate config before replacing ──────────────────
+    mkdir -p /etc/V2bX || return 1
+    local cfg_tmp LOG_LEVEL_ESC
+    LOG_LEVEL_ESC="$(json_escape "${LOG_LEVEL}")"
+    cfg_tmp=$(mktemp /etc/V2bX/.config.json.new.XXXXXX) || return 1
+    chmod 600 "${cfg_tmp}"
+    (umask 077; cat > "${cfg_tmp}" << CFGEOF
 {
   "Log": {
-    "Level": "${LOG_LEVEL}",
+    "Level": "${LOG_LEVEL_ESC}",
     "Output": ""
   },
   "Cores": [
@@ -1058,6 +1133,20 @@ ${NODES_BLOCK}
 }
 CFGEOF
     )
+    if [[ -x /usr/local/V2bX/V2bX ]] && /usr/local/V2bX/V2bX check --help 2>/dev/null | grep -q -- '-c'; then
+        if ! /usr/local/V2bX/V2bX check -c "${cfg_tmp}"; then
+            rm -f -- "${cfg_tmp}"
+            echo -e "${red}Generated config failed validation; existing /etc/V2bX/config.json was kept | فایل تنظیمات معتبر نبود و جایگزین نشد${plain}" >&2
+            return 1
+        fi
+    fi
+
+    # This file and its backup contain API/DNS credentials.
+    if [[ -f /etc/V2bX/config.json ]]; then
+        (umask 077; cp /etc/V2bX/config.json /etc/V2bX/config.json.bak)
+        chmod 600 /etc/V2bX/config.json.bak
+    fi
+    mv -f -- "${cfg_tmp}" /etc/V2bX/config.json || { rm -f -- "${cfg_tmp}"; return 1; }
     chmod 600 /etc/V2bX/config.json
 
     echo ""
@@ -1070,15 +1159,21 @@ CFGEOF
 # X25519 key generation | تولید کلید X25519
 # ================================================================
 gen_x25519() {
+    if [[ -x /usr/local/V2bX/V2bX ]]; then
+        /usr/local/V2bX/V2bX x25519
+        return $?
+    fi
     if ! command -v openssl &>/dev/null; then
         echo -e "${red}openssl not found. Install with: apt install openssl${plain}"
-        return
+        return 1
     fi
     echo -e "${green}Generating X25519 key pair | تولید جفت کلید X25519...${plain}"
-    # Generate once, derive both keys from same pair
-    TMPKEY=$(openssl genpkey -algorithm X25519 2>/dev/null)
-    PRIVATE=$(echo "$TMPKEY" | openssl pkey -outform DER 2>/dev/null | tail -c 32 | base64 -w 0)
-    PUBLIC=$(echo "$TMPKEY"  | openssl pkey -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w 0)
+    # Generate once, derive both keys from same pair; RawURL Base64 works on
+    # GNU coreutils and Alpine BusyBox alike.
+    local TMPKEY PRIVATE PUBLIC
+    TMPKEY=$(openssl genpkey -algorithm X25519 2>/dev/null) || return 1
+    PRIVATE=$(printf '%s\n' "$TMPKEY" | openssl pkey -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n=' | tr '+/' '-_')
+    PUBLIC=$(printf '%s\n' "$TMPKEY"  | openssl pkey -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\n=' | tr '+/' '-_')
     echo -e "Private key | کلید خصوصی: ${yellow}${PRIVATE}${plain}"
     echo -e "Public key  | کلید عمومی: ${yellow}${PUBLIC}${plain}"
 }
@@ -1181,11 +1276,15 @@ setup_tunnel() {
     local LOG="/etc/V2bX/tunnel-setup.log"
     local INFO="/etc/V2bX/tunnel-info.txt"
     mkdir -p /etc/V2bX 2>/dev/null
+    if [[ ! -e "$LOG" ]]; then
+        (umask 077; : > "$LOG")
+    fi
+    chmod 600 "$LOG" 2>/dev/null
 
-    # tlog: print to screen AND append a clean (color-stripped) timestamped line to $LOG
+    # tlog: print to screen AND append a clean (color-stripped, token-redacted) timestamped line to $LOG
     tlog() {
         echo -e "$1"
-        echo "[$(date '+%F %T')] $(echo -e "$1" | sed 's/\x1b\[[0-9;]*m//g')" >> "$LOG"
+        echo "[$(date '+%F %T')] $(echo -e "$1" | sed -E 's/\x1b\[[0-9;]*m//g; s/(-token[[:space:]]+)[^[:space:]]+/\1[REDACTED]/g')" >> "$LOG"
     }
 
     echo "===================== tunnel setup $(date '+%F %T') =====================" >> "$LOG"
@@ -1193,30 +1292,62 @@ setup_tunnel() {
     tlog "${yellow}Run on the FOREIGN V2bX node. Everything is logged to ${LOG}${plain}"
     tlog ""
 
-    # 1) Auto-detect the V2bX inbound ports (the ports V2bX is listening on)
+    # 1) Auto-detect the V2bX inbound ports (exclude loopback-only listeners)
     if ! systemctl is-active --quiet V2bX 2>/dev/null; then
         tlog "${yellow}[!] V2bX is not running — start it first so ports can be auto-detected.${plain}"
     fi
     local PORTS
-    PORTS=$(ss -tlnpH 2>/dev/null | awk '/V2bX/{n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)
+    PORTS=$(ss -tlnpH 2>/dev/null | awk '/V2bX/ && $4 !~ /^(127\.|\[?::1\]?:)/ {n=split($4,a,":"); print a[n]}' | sort -un | paste -sd, -)
     if [ -z "$PORTS" ]; then
         read -rp "Could not auto-detect inbound ports. Enter comma-separated ports: " PORTS
     fi
-    [ -z "$PORTS" ] && { tlog "${red}[x] No inbound ports. Aborting.${plain}"; return; }
+    PORTS="${PORTS// /}"
+    [ -z "$PORTS" ] && { tlog "${red}[x] No inbound ports. Aborting.${plain}"; return 1; }
+    local _p _ports_ok=1
+    IFS=',' read -ra _port_list <<< "$PORTS"
+    for _p in "${_port_list[@]}"; do
+        if ! [[ "$_p" =~ ^[0-9]+$ ]] || (( 10#$_p < 1 || 10#$_p > 65535 )); then
+            _ports_ok=0
+            break
+        fi
+    done
+    if [[ "$_ports_ok" -ne 1 ]]; then
+        tlog "${red}[x] Invalid inbound ports (expected comma-separated 1-65535): ${PORTS}. Aborting.${plain}"
+        return 1
+    fi
     tlog "${green}[✓] Detected V2bX inbound ports: ${PORTS}${plain}"
 
     # 2) Tunnel (border-crossing) port the Iran relay connects to — keep SSH safe
     local TPORT
     read -rp "Tunnel listen port on THIS server (Iran relay connects here) [2222]: " TPORT
     TPORT=${TPORT:-2222}
+    if ! [[ "$TPORT" =~ ^[0-9]+$ ]] || (( 10#$TPORT < 1 || 10#$TPORT > 65535 )); then
+        tlog "${red}[x] Invalid tunnel port (must be 1-65535): ${TPORT}. Aborting.${plain}"
+        return 1
+    fi
     tlog "[i] Tunnel (border) port: ${TPORT}"
 
     # 3) Public IPv4 of this foreign node
     local PUBIP IPIN
-    PUBIP=$(curl -s4 --max-time 8 https://api.ipify.org 2>/dev/null || curl -s4 --max-time 8 https://ifconfig.me 2>/dev/null)
+    PUBIP=$(curl -fsS4 --connect-timeout 5 --max-time 8 https://api.ipify.org 2>/dev/null || curl -fsS4 --connect-timeout 5 --max-time 8 https://ifconfig.me 2>/dev/null || true)
     read -rp "Public IPv4 of THIS server [${PUBIP}]: " IPIN
     PUBIP=${IPIN:-$PUBIP}
-    [ -z "$PUBIP" ] && { tlog "${red}[x] No public IP. Aborting.${plain}"; return; }
+    if ! [[ "$PUBIP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        tlog "${red}[x] Invalid public IPv4: ${PUBIP}. Aborting.${plain}"
+        return 1
+    fi
+    local _oct _ip_ok=1
+    IFS='.' read -ra _octs <<< "$PUBIP"
+    for _oct in "${_octs[@]}"; do
+        if (( 10#$_oct > 255 )); then
+            _ip_ok=0
+            break
+        fi
+    done
+    if [[ "$_ip_ok" -ne 1 ]]; then
+        tlog "${red}[x] Invalid public IPv4: ${PUBIP}. Aborting.${plain}"
+        return 1
+    fi
     tlog "[i] Foreign public IP: ${PUBIP}"
 
     # 4) Shared secret for both ends
@@ -1240,15 +1371,33 @@ setup_tunnel() {
             ;;
     esac
 
-    # 5) Install + provision Hedioum (foreign role); tee its full output into the log
+    # 5) Safely download + provision Hedioum (foreign role); redact any token in the log
     tlog "${green}[*] Installing & provisioning Hedioum (foreign) ...${plain}"
-    bash <(curl -s "$HEDIOUM_INSTALL") setup -role foreign -forward-host 127.0.0.1 -listen-port "$TPORT" -token "$TOKEN" 2>&1 | tee -a "$LOG"
+    local hed_rc=0
+    (
+        hed_tmp=$(mktemp /tmp/v2bx-hedioum.XXXXXX) || exit 1
+        hed_out=$(mktemp /tmp/v2bx-hedioum-out.XXXXXX) || { rm -f -- "$hed_tmp"; exit 1; }
+        chmod 600 "$hed_tmp" "$hed_out"
+        trap 'rm -f -- "$hed_tmp" "$hed_out"' EXIT
+        if ! curl -fLsS --connect-timeout 10 --max-time 60 -o "$hed_tmp" "$HEDIOUM_INSTALL" || [[ ! -s "$hed_tmp" ]]; then
+            echo "Failed to download Hedioum installer" >&2
+            exit 1
+        fi
+        bash "$hed_tmp" setup -role foreign -forward-host 127.0.0.1 -listen-port "$TPORT" -token "$TOKEN" 2>&1 | tee "$hed_out"
+        sub_rc=${PIPESTATUS[0]}
+        sed -E 's/\x1b\[[0-9;]*m//g; s/(-token[[:space:]]+)[^[:space:]]+/\1[REDACTED]/g' "$hed_out" >> "$LOG"
+        exit "$sub_rc"
+    ) || hed_rc=$?
+    if [[ "$hed_rc" -ne 0 ]]; then
+        tlog "${red}[x] Hedioum foreign setup failed (exit ${hed_rc}). Aborting. | راه‌اندازی تونل ناموفق بود.${plain}"
+        return 1
+    fi
 
     # 6) Build the Iran one-liner (double quotes keep <(...) literal, not executed)
     local IRAN_CMD="bash <(curl -s ${HEDIOUM_INSTALL}) setup -role iran -foreign-ip ${PUBIP} -foreign-port ${TPORT} -token ${TOKEN} -ports ${PORTS} -alias ${ALIAS}${ADDFLAG}"
 
-    # 7) Persist all tunnel info so it can be retrieved later (not just printed once)
-    cat > "$INFO" <<INFOEOF
+    # 7) Persist all tunnel info with 0600 permissions so it can be retrieved later
+    (umask 077; cat > "$INFO" <<INFOEOF
 # V2bX <-> Hedioum tunnel   ($(date '+%F %T'))
 foreign_public_ip = ${PUBIP}
 tunnel_port       = ${TPORT}
@@ -1268,6 +1417,7 @@ ${IRAN_CMD}
 # Live tunnel logs (both servers):  journalctl -u hedioum -f
 # Setup log (this server):          ${LOG}
 INFOEOF
+    )
     chmod 600 "$INFO" 2>/dev/null
 
     tlog ""
@@ -1303,7 +1453,13 @@ stop_tunnel() {
 
 show_menu() {
     # Show running status in header
-    if systemctl is-active --quiet V2bX 2>/dev/null; then
+    if [[ x"${release}" == x"alpine" ]]; then
+        if rc-service V2bX status &>/dev/null; then
+            STATUS="${green}Running | در حال اجرا${plain}"
+        else
+            STATUS="${red}Stopped | متوقف${plain}"
+        fi
+    elif systemctl is-active --quiet V2bX 2>/dev/null; then
         STATUS="${green}Running | در حال اجرا${plain}"
     else
         STATUS="${red}Stopped | متوقف${plain}"
@@ -1347,16 +1503,28 @@ show_menu() {
         2) update_V2bX "$1" ;;
         3) uninstall_V2bX ;;
         4)
-            systemctl start V2bX
-            echo -e "${green}Started | راه‌اندازی شد${plain}"
+            if v2bx_service start; then
+                echo -e "${green}Started | راه‌اندازی شد${plain}"
+            else
+                echo -e "${red}Start failed | راه‌اندازی ناموفق بود${plain}"
+                return 1
+            fi
             ;;
         5)
-            systemctl stop V2bX
-            echo -e "${green}Stopped | متوقف شد${plain}"
+            if v2bx_service stop; then
+                echo -e "${green}Stopped | متوقف شد${plain}"
+            else
+                echo -e "${red}Stop failed | توقف ناموفق بود${plain}"
+                return 1
+            fi
             ;;
         6)
-            systemctl restart V2bX
-            echo -e "${green}Restarted | مجدداً راه‌اندازی شد${plain}"
+            if v2bx_service restart; then
+                echo -e "${green}Restarted | مجدداً راه‌اندازی شد${plain}"
+            else
+                echo -e "${red}Restart failed | راه‌اندازی مجدد ناموفق بود${plain}"
+                return 1
+            fi
             ;;
         7) show_status ;;
         8) journalctl -u V2bX.service -e --no-pager -f ;;
@@ -1386,10 +1554,12 @@ smart_setup() {
         echo -e "${green}V2bX is not installed, installing... | V2bX نصب نیست، در حال نصب...${plain}"
         install_base
         get_version "$1" || return 1
-        install_V2bX
-        if [[ x"${release}" != x"alpine" ]]; then
+        install_V2bX || return 1
+        if [[ x"${release}" == x"alpine" ]]; then
+            v2bx_service start || return 1
+        else
             systemctl enable V2bX >/dev/null 2>&1
-            systemctl start V2bX
+            v2bx_service start || return 1
         fi
         show_status
     fi

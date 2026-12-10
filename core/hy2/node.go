@@ -101,7 +101,7 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 			logger: h.Logger,
 		},
 		TrafficLogger: hook,
-		Auth:          &V2bX{usersMap: make(map[string]int)},
+		Auth:          &V2bX{tag: tag, usersMap: make(map[string]int), logger: h.Logger},
 		allowPrivate:  h.allowPrivate,
 	}
 	hyconfig, err := n.getHyConfig(info, config, &c)
@@ -160,4 +160,31 @@ func (h *Hysteria2) DelNode(tag string) error {
 		return nil
 	}
 	return n.close()
+}
+
+// RetireNode closes the node, drains its final traffic using the retiring
+// authenticator, and removes its traffic hook state.
+func (h *Hysteria2) RetireNode(tag string) ([]panel.UserTraffic, error) {
+	h.mu.Lock()
+	n := h.Hy2nodes[tag]
+	hook := h.hooks[tag]
+	delete(h.Hy2nodes, tag)
+	delete(h.hooks, tag)
+	h.mu.Unlock()
+
+	var closeErr error
+	if n != nil {
+		closeErr = n.close()
+	}
+	if hook == nil {
+		return nil, closeErr
+	}
+	var auth *V2bX
+	if n != nil {
+		auth = n.Auth
+	} else {
+		auth = hook.auth.Load()
+	}
+	traffic := drainHookTraffic(hook, tag, auth, true, false)
+	return traffic, closeErr
 }

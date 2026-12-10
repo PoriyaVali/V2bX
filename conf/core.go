@@ -2,6 +2,7 @@ package conf
 
 import (
 	"encoding/json"
+	"strings"
 )
 
 type CoreConfig struct {
@@ -20,6 +21,7 @@ func (c *CoreConfig) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
+	c.Type = strings.ToLower(strings.TrimSpace(c.Type))
 	switch c.Type {
 	case "mihomo":
 		c.MihomoConfig = NewMihomoConfig()

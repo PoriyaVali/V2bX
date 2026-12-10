@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	stdnet "net"
 	"time"
 
 	"encoding/json"
@@ -26,6 +27,9 @@ import (
 // there - not for vmess or shadowsocks, not for VLESS with decryption, and
 // REALITY relays strangers to the borrowed site already.
 func wantsDecoy(option *conf.Options, nodeInfo *panel.NodeInfo) bool {
+	if option == nil || option.XrayOptions == nil || nodeInfo == nil {
+		return false
+	}
 	if !option.XrayOptions.DecoyEnabled() || option.XrayOptions.EnableFallback ||
 		nodeInfo.Security != panel.Tls || option.CertConfig == nil {
 		return false
@@ -36,9 +40,9 @@ func wantsDecoy(option *conf.Options, nodeInfo *panel.NodeInfo) bool {
 	}
 	switch nodeInfo.Type {
 	case "vless":
-		return nodeInfo.VAllss.Network == "tcp" && nodeInfo.VAllss.Encryption == ""
+		return nodeInfo.VAllss != nil && nodeInfo.VAllss.Network == "tcp" && nodeInfo.VAllss.Encryption == ""
 	case "trojan":
-		return nodeInfo.Trojan.Network == "" || nodeInfo.Trojan.Network == "tcp"
+		return nodeInfo.Trojan != nil && (nodeInfo.Trojan.Network == "" || nodeInfo.Trojan.Network == "tcp")
 	}
 	return false
 }
@@ -57,14 +61,26 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 // buildInboundWithDecoy is buildInbound with unauthenticated connections sent
 // to the decoy site listening at decoyAddr, when it is not empty.
 func buildInboundWithDecoy(option *conf.Options, nodeInfo *panel.NodeInfo, tag, decoyAddr string) (*core.InboundHandlerConfig, error) {
+	if option == nil || option.XrayOptions == nil {
+		return nil, errors.New("xray options are required")
+	}
+	if nodeInfo == nil || nodeInfo.Common == nil {
+		return nil, errors.New("node common info is required")
+	}
 	in := &coreConf.InboundDetourConfig{}
 	var err error
 	var network string
 	switch nodeInfo.Type {
 	case "vmess", "vless":
+		if nodeInfo.VAllss == nil {
+			return nil, fmt.Errorf("missing %s node settings", nodeInfo.Type)
+		}
 		err = buildV2ray(option, nodeInfo, in, decoyAddr)
 		network = nodeInfo.VAllss.Network
 	case "trojan":
+		if nodeInfo.Trojan == nil {
+			return nil, errors.New("missing trojan node settings")
+		}
 		err = buildTrojan(option, nodeInfo, in, decoyAddr)
 		if nodeInfo.Trojan.Network != "" {
 			network = nodeInfo.Trojan.Network
@@ -72,6 +88,9 @@ func buildInboundWithDecoy(option *conf.Options, nodeInfo *panel.NodeInfo, tag, 
 			network = "tcp"
 		}
 	case "shadowsocks":
+		if nodeInfo.Shadowsocks == nil {
+			return nil, errors.New("missing shadowsocks node settings")
+		}
 		err = buildShadowsocks(option, nodeInfo, in)
 		network = "tcp"
 	default:
@@ -180,6 +199,9 @@ func buildInboundWithDecoy(option *conf.Options, nodeInfo *panel.NodeInfo, tag, 
 		}
 	case panel.Reality:
 		// Reality
+		if nodeInfo.VAllss == nil {
+			return nil, errors.New("reality requires VLESS/VMess settings")
+		}
 		in.StreamSetting.Security = "reality"
 		v := nodeInfo.VAllss
 		dest := v.TlsSettings.Dest
@@ -190,10 +212,7 @@ func buildInboundWithDecoy(option *conf.Options, nodeInfo *panel.NodeInfo, tag, 
 		if xver == 0 {
 			xver = v.RealityConfig.Xver
 		}
-		d, err := json.Marshal(fmt.Sprintf(
-			"%s:%s",
-			dest,
-			v.TlsSettings.ServerPort))
+		d, err := json.Marshal(stdnet.JoinHostPort(dest, v.TlsSettings.ServerPort))
 		if err != nil {
 			return nil, fmt.Errorf("marshal reality dest error: %s", err)
 		}

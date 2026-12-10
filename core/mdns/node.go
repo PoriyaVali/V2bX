@@ -12,8 +12,14 @@ import (
 )
 
 func (m *Mdns) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
-	if info.Mdns == nil {
+	if info == nil || info.Mdns == nil {
 		return fmt.Errorf("mdns: node %s has no mdns params", tag)
+	}
+	m.mu.RLock()
+	_, exists := m.nodes[tag]
+	m.mu.RUnlock()
+	if exists {
+		return fmt.Errorf("mdns: node %s already exists", tag)
 	}
 
 	var listenIP string
@@ -60,6 +66,11 @@ func (m *Mdns) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	}
 
 	m.mu.Lock()
+	if _, exists := m.nodes[tag]; exists {
+		m.mu.Unlock()
+		_ = srv.Close()
+		return fmt.Errorf("mdns: node %s already exists", tag)
+	}
 	m.nodes[tag] = &node{server: srv}
 	m.mu.Unlock()
 	return nil

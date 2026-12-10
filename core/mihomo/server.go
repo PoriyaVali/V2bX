@@ -131,15 +131,23 @@ func (n *node) buildServer(users map[string]*user) (*managedServer, error) {
 		if n.options.CertConfig == nil {
 			return nil, errors.New("mihomo TLS server requires CertConfig")
 		}
-		cert, key = n.options.CertConfig.CertFile, n.options.CertConfig.KeyFile
-		if cert == "" || key == "" {
-			return nil, errors.New("mihomo TLS server requires server certificate and key paths")
+		certCfg := *n.options.CertConfig
+		certCfg.ExpandPaths()
+		switch certCfg.CertMode {
+		case "none", "":
+		case "file", "http", "dns", "self":
+			cert, key = certCfg.CertFile, certCfg.KeyFile
+			if cert == "" || key == "" {
+				return nil, errors.New("mihomo TLS server requires server certificate and key paths")
+			}
+			loader, e := tlscert.NewForDomain(cert, key, certCfg.CertDomain, time.Second)
+			if e != nil {
+				return nil, fmt.Errorf("mihomo server certificate: %w", e)
+			}
+			sock.certificate = loader
+		default:
+			return nil, fmt.Errorf("unsupported TLS certificate mode %q", certCfg.CertMode)
 		}
-		loader, e := tlscert.NewForDomain(cert, key, n.options.CertConfig.CertDomain, time.Second)
-		if e != nil {
-			return nil, fmt.Errorf("mihomo server certificate: %w", e)
-		}
-		sock.certificate = loader
 	}
 	sock.certPath, sock.keyPath = cert, key
 	// A validation-only listener is never bound. Nonempty placeholder users let

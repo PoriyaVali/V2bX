@@ -51,7 +51,13 @@ func TestUserTrafficMappingSurvivesRemovalOnAnotherNode(t *testing.T) {
 	if err != nil || len(b) != 1 || b[0].UID != 2 || b[0].Upload != 123 || b[0].Download != 456 {
 		t.Fatalf("removing user on a lost traffic from b: %v, %v", b, err)
 	}
+	// First reset drain after removal still bills the removed user's final traffic.
+	finalA, err := tt.GetUserTrafficSlice("a", true)
+	if err != nil || len(finalA) != 1 || finalA[0].UID != 1 || finalA[0].Upload != 123 || finalA[0].Download != 456 {
+		t.Fatalf("final traffic for removed user lost: %v, %v", finalA, err)
+	}
+	// Once drained, the removed user has no mapping left on node a.
 	if a, err := tt.GetUserTrafficSlice("a", true); err != nil || len(a) != 0 {
-		t.Fatalf("removed user still has a traffic mapping: %v, %v", a, err)
+		t.Fatalf("removed user still has a traffic mapping after final drain: %v, %v", a, err)
 	}
 }

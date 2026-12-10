@@ -8,6 +8,7 @@ import (
 
 	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/common/serverstatus"
+	"github.com/PoriyaVali/V2bX/common/shield"
 	"github.com/PoriyaVali/V2bX/common/task"
 	vCore "github.com/PoriyaVali/V2bX/core"
 	"github.com/PoriyaVali/V2bX/limiter"
@@ -15,6 +16,30 @@ import (
 )
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
+	// Initialize shared state and auxiliary tasks before starting the monitor
+	// and report loops so those goroutines cannot race on c.traffic or
+	// c.renewCertPeriodic.
+	if c.LimitConfig.EnableDynamicSpeedLimit {
+		c.traffic = make(map[int]int64)
+	}
+	c.configureCertificateRenewal(node)
+	// report server status every 60s
+	c.statusReportPeriodic = &task.Task{
+		Interval: time.Second * 60,
+		Execute:  c.reportNodeStatusTask,
+	}
+	_ = c.statusReportPeriodic.Start(false)
+
+	if c.LimitConfig.EnableDynamicSpeedLimit {
+		c.dynamicSpeedLimitPeriodic = &task.Task{
+			Interval: time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.Periodic) * time.Second,
+			Execute:  c.SpeedChecker,
+		}
+		// Created but never started, so EnableDynamicSpeedLimit did nothing.
+		_ = c.dynamicSpeedLimitPeriodic.Start(false)
+		log.Printf("[%s: %d] Start dynamic speed limit", c.apiClient.NodeType, c.apiClient.NodeId)
+	}
+
 	// fetch node info task
 	c.nodeInfoMonitorPeriodic = &task.Task{
 		Interval: node.PullInterval,
@@ -30,24 +55,6 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	_ = c.nodeInfoMonitorPeriodic.Start(false)
 	log.WithField("tag", c.tag).Info("Start report node status")
 	_ = c.userReportPeriodic.Start(false)
-	c.configureCertificateRenewal(node)
-	// report server status every 60s
-	c.statusReportPeriodic = &task.Task{
-		Interval: time.Second * 60,
-		Execute:  c.reportNodeStatusTask,
-	}
-	_ = c.statusReportPeriodic.Start(false)
-
-	if c.LimitConfig.EnableDynamicSpeedLimit {
-		c.traffic = make(map[int]int64)
-		c.dynamicSpeedLimitPeriodic = &task.Task{
-			Interval: time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.Periodic) * time.Second,
-			Execute:  c.SpeedChecker,
-		}
-		// Created but never started, so EnableDynamicSpeedLimit did nothing.
-		_ = c.dynamicSpeedLimitPeriodic.Start(false)
-		log.Printf("[%s: %d] Start dynamic speed limit", c.apiClient.NodeType, c.apiClient.NodeId)
-	}
 }
 
 // A TLS mode can change in a panel reload. Reconcile this loop there as well
@@ -320,12 +327,6 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, use
 			return
 		}
 	}
-	// Until preparation succeeds, report/status readers must still see the
-	// configuration of the listener that remains live. Membership changes
-	// above revoke removed users through that limiter, and a reload that
-	// stops before this point gives the live node the same members
-	// (keepServingCurrentMembers).
-	c.setInfo(newN)
 	// Remove old node
 	if c.nodeUp {
 		if err := c.retireCoreNode(tag); err != nil {
@@ -338,6 +339,10 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, use
 		}
 		c.nodeUp = false
 	}
+	// Publish the new configuration (and update the shield port) only once
+	// the old listener has stopped; a failed retire leaves the live listener
+	// serving on its previous port.
+	c.setInfo(newN)
 	c.markRemovedTrafficUsers(deleted)
 	logFilteringAdvice(tag, newN, c.Options)
 	// add new node
@@ -440,6 +445,14 @@ func (c *Controller) pauseNode(deleted bool) {
 			log.WithField("tag", c.tag).WithError(err).Error("Stop the retired node failed")
 		} else {
 			c.nodeUp = false
+		}
+	}
+	if !c.nodeUp {
+		shield.RemoveNode(c.shieldKey())
+		if c.renewCertPeriodic != nil {
+			c.renewCertPeriodic.Close()
+			c.renewCertPeriodic.Wait()
+			c.renewCertPeriodic = nil
 		}
 	}
 	if deleted {

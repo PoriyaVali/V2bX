@@ -8,7 +8,6 @@ import (
 	"github.com/PoriyaVali/V2bX/common/counter"
 	"github.com/PoriyaVali/V2bX/common/format"
 	vCore "github.com/PoriyaVali/V2bX/core"
-	"github.com/PoriyaVali/V2bX/core/xray/app/dispatcher"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/proxy"
 )
@@ -45,21 +44,25 @@ func (c *Xray) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) e
 		}
 		uid := c.users.uidMap[user]
 		delete(c.users.uidMap, user)
-		if v, ok := c.dispatcher.Counter.Load(tag); ok {
-			// What the user ran up since the last report is still theirs to
-			// be billed. The counter was deleted with them, so up to a whole
-			// report interval of traffic was never reported. It is kept for
-			// the next report, with the last bytes of the connections closed
-			// below, which count into the same counter.
-			tc := v.(*counter.TrafficCounter)
-			if s, ok := tc.Counters.LoadAndDelete(user); ok {
-				c.users.departedOf(tag).Keep(uid, s.(*counter.TrafficStorage))
+		if set := c.users.nodeUsers[tag]; set != nil {
+			delete(set, user)
+			if len(set) == 0 {
+				delete(c.users.nodeUsers, tag)
 			}
 		}
-		if v, ok := c.dispatcher.LinkManagers.Load(user); ok {
-			lm := v.(*dispatcher.LinkManager)
-			lm.CloseAll()
-			c.dispatcher.LinkManagers.Delete(user)
+		if c.dispatcher != nil {
+			if v, ok := c.dispatcher.Counter.Load(tag); ok {
+				// What the user ran up since the last report is still theirs to
+				// be billed. The counter was deleted with them, so up to a whole
+				// report interval of traffic was never reported. It is kept for
+				// the next report, with the last bytes of the connections closed
+				// below, which count into the same counter.
+				tc := v.(*counter.TrafficCounter)
+				if s, ok := tc.Counters.LoadAndDelete(user); ok {
+					c.users.departedOf(tag).Keep(uid, s.(*counter.TrafficStorage))
+				}
+			}
+			c.dispatcher.RevokeUser(user)
 		}
 	}
 	return nil
@@ -119,6 +122,9 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 }
 
 func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
+	if p == nil || p.NodeInfo == nil {
+		return 0, fmt.Errorf("missing node info")
+	}
 	c.users.mapLock.Lock()
 	defer c.users.mapLock.Unlock()
 	var users []*protocol.User
@@ -126,10 +132,16 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	case "vmess":
 		users = buildVmessUsers(p.Tag, p.Users)
 	case "vless":
+		if p.VAllss == nil {
+			return 0, fmt.Errorf("vless node info is missing")
+		}
 		users = buildVlessUsers(p.Tag, p.Users, p.VAllss.Flow)
 	case "trojan":
 		users = buildTrojanUsers(p.Tag, p.Users)
 	case "shadowsocks":
+		if p.Shadowsocks == nil {
+			return 0, fmt.Errorf("shadowsocks node info is missing")
+		}
 		users, err = buildSSUsers(p.Tag,
 			p.Users,
 			p.Shadowsocks.Cipher,
@@ -153,12 +165,22 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, fmt.Errorf("get user manager error: %s", err)
 	}
+	if c.users.nodeUsers == nil {
+		c.users.nodeUsers = make(map[string]map[string]struct{})
+	}
+	if c.users.nodeUsers[p.Tag] == nil {
+		c.users.nodeUsers[p.Tag] = make(map[string]struct{})
+	}
 	for i, u := range memoryUsers {
+		if c.dispatcher != nil {
+			c.dispatcher.AllowUser(u.Email)
+		}
 		err = man.AddUser(context.Background(), u)
 		if err != nil {
 			return added, err
 		}
 		c.users.uidMap[u.Email] = p.Users[i].Id
+		c.users.nodeUsers[p.Tag][u.Email] = struct{}{}
 		added++
 	}
 	return added, nil

@@ -262,3 +262,50 @@ func TestConfigureSelectsFallbackCoreAndPreservesCoverOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigureValidatesCertificatePathsBeforeSaving(t *testing.T) {
+	// Two nodes sharing the same managed certificate path with conflicting
+	// domains (node 2 saved on /shared/same.pem with tls.example.test, node 9
+	// saved on /shared/same.pem with any.example.test) must be rejected before
+	// replacing config.json.
+	srv := setupPanel(t)
+	t.Setenv("V2BX_TEST_API_KEY", "test-secret")
+	dir := t.TempDir()
+	output := filepath.Join(dir, "config.json")
+	sharedCert := filepath.Join(dir, "certs", "shared", "fullchain.pem")
+	sharedKey := filepath.Join(dir, "certs", "shared", "private.key")
+	original, err := json.Marshal(map[string]any{
+		"Nodes": []map[string]any{
+			{
+				"ApiHost": srv.URL, "NodeType": "vless", "NodeID": 2,
+				"CertConfig": map[string]any{
+					"CertMode": "http", "CertDomain": "tls.example.test",
+					"CertFile": sharedCert, "KeyFile": sharedKey,
+				},
+			},
+			{
+				"ApiHost": srv.URL, "NodeType": "anytls", "NodeID": 9,
+				"CertConfig": map[string]any{
+					"CertMode": "http", "CertDomain": "any.example.test",
+					"CertFile": sharedCert, "KeyFile": sharedKey,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(output, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Guided setup selecting both node 2 and node 9 (each keeping its saved shared path).
+	input := strings.Join([]string{"none", "", "", "n", "2", "1", "", "y", "9", "1", "", "n", ""}, "\n")
+	text, err := executeGuidedTest(srv.URL, output, input)
+	if err == nil || !strings.Contains(err.Error(), "conflicting certificate renewal ownership") {
+		t.Fatalf("expected certificate path conflict validation error, got err=%v\n%s", err, text)
+	}
+	actual, _ := os.ReadFile(output)
+	if !bytes.Equal(actual, original) {
+		t.Fatal("failed certificate path validation overwrote existing config.json")
+	}
+}

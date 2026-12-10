@@ -2,9 +2,12 @@ package shield
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -729,5 +732,220 @@ func TestUfwBlockedNodePorts(t *testing.T) {
 	}
 	if got := ufwBlocked(rules, `DEFAULT_INPUT_POLICY="ACCEPT"`, ls, nodes); got != nil {
 		t.Fatalf("an accepting ufw blocks %v", got)
+	}
+}
+
+func TestMergePrefixesAndRenderAllowSetsHaveNoOverlaps(t *testing.T) {
+	in := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("10.1.2.3/32"), // covered by 10.0.0.0/8
+		netip.MustParsePrefix("10.0.0.0/8"),  // duplicate
+		netip.MustParsePrefix("198.51.100.0/25"),
+		netip.MustParsePrefix("198.51.100.128/25"), // sibling -> coalesces to /24
+		netip.MustParsePrefix("198.51.100.42/32"),  // covered after/during coalesce
+		netip.MustParsePrefix("203.0.113.5/32"),
+		netip.MustParsePrefix("::ffff:203.0.113.0/120"), // 4-in-6 covering 203.0.113.5/32
+		netip.MustParsePrefix("2001:db8:1::/49"),
+		netip.MustParsePrefix("2001:db8:1:8000::/49"), // sibling -> /48
+		netip.MustParsePrefix("2001:db8:1::1/128"),    // covered
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fd12:3456::/32"), // covered by fc00::/7
+	}
+	merged := mergePrefixes(in)
+	want := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("2001:db8:1::/48"),
+		netip.MustParsePrefix("fc00::/7"),
+	}
+	if !slices.Equal(merged, want) {
+		t.Fatalf("mergePrefixes = %v, want %v", merged, want)
+	}
+
+	// Render through Manager with AllowList overlapping alwaysAllowed and panelIPs.
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{
+		AllowList: []string{
+			"10.20.30.40",
+			"192.168.1.0/24",
+			"198.51.100.0/24",
+			"198.51.100.20",
+			"2001:db8::/48",
+			"2001:db8::1",
+		},
+	}, nft)
+	m.panelIPs = []netip.Prefix{
+		netip.MustParsePrefix("198.51.100.20/32"),
+		netip.MustParsePrefix("2001:db8::1/128"),
+	}
+	script := render(m.params())
+	for _, setName := range []string{"allow4", "allow6"} {
+		prefix := "add element inet v2bx_shield " + setName + " { "
+		idx := strings.Index(script, prefix)
+		if idx < 0 {
+			t.Fatalf("missing %s in script:\n%s", setName, script)
+		}
+		line := script[idx+len(prefix):]
+		line = line[:strings.Index(line, " }")]
+		parts := strings.Split(line, ", ")
+		var parsed []netip.Prefix
+		for _, part := range parts {
+			p, err := netip.ParsePrefix(part)
+			if err != nil {
+				t.Fatalf("bad prefix %q in %s: %v", part, setName, err)
+			}
+			for _, prev := range parsed {
+				if prev.Overlaps(p) {
+					t.Fatalf("overlapping prefixes in %s: %s and %s (line: %s)", setName, prev, p, line)
+				}
+			}
+			parsed = append(parsed, p)
+		}
+	}
+}
+
+func TestResolvePanelsPerHostCacheAndRetryOnFailure(t *testing.T) {
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	failA := false
+	lookups := 0
+	m.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		lookups++
+		switch host {
+		case "panel-a.example":
+			if failA {
+				return nil, errors.New("dns down")
+			}
+			return []netip.Addr{netip.MustParseAddr("198.51.100.10")}, nil
+		case "panel-b.example":
+			return []netip.Addr{netip.MustParseAddr("203.0.113.20")}, nil
+		default:
+			return nil, errors.New("unexpected host")
+		}
+	}
+	SetNode("a", 8443, "vless", "", "https://panel-a.example", "")
+	now := m.now()
+	m.resolvePanels(now)
+	if !slices.Contains(m.params().Allow, netip.MustParsePrefix("198.51.100.10/32")) {
+		t.Fatalf("panel-a not allowed: %v", m.params().Allow)
+	}
+
+	// Add panel-b while panel-a lookup fails transiently: panel-a must keep its
+	// cached IP even though the panel host list changed.
+	failA = true
+	SetNode("b", 9443, "vless", "", "https://panel-b.example", "")
+	m.resolvePanels(now.Add(10 * time.Second))
+	allow := m.params().Allow
+	if !slices.Contains(allow, netip.MustParsePrefix("198.51.100.10/32")) || !slices.Contains(allow, netip.MustParsePrefix("203.0.113.20/32")) {
+		t.Fatalf("expected both panels allowed after partial failure, got %v", allow)
+	}
+
+	// Failed lookup must not lock out retries for resolveEvery: next scan soon
+	// after retries DNS immediately once recovered.
+	failA = false
+	before := lookups
+	m.resolvePanels(now.Add(20 * time.Second))
+	if lookups == before {
+		t.Fatal("failed panel lookup locked out retry before resolveEvery")
+	}
+	// After succeeding, a call within resolveEvery is cached and does not re-lookup.
+	before = lookups
+	m.resolvePanels(now.Add(30 * time.Second))
+	if lookups != before {
+		t.Fatal("successful lookup was not cached for resolveEvery")
+	}
+}
+
+func TestRestoreClampsTimeoutsAndUnmapsAddresses(t *testing.T) {
+	nft := &fakeNft{}
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	now := time.Unix(1_700_000_000, 0)
+
+	st := savedState{
+		Trusted: []savedTrust{
+			// Clock skewed backwards: LastSeen is 100 days in the future.
+			{Addr: "::ffff:198.51.100.9", Shared: true, LastSeen: now.Add(100 * 24 * time.Hour).Unix()},
+			// Mapped private IP must be dropped after unmapping.
+			{Addr: "::ffff:10.0.0.1", Shared: true, LastSeen: now.Unix()},
+		},
+		Offenses: map[string]*offense{
+			"::ffff:203.0.113.7": {Count: 3, Last: now},
+		},
+		Bans: map[string]time.Time{
+			// 100 years in the future (backward clock jump / corrupt state).
+			"::ffff:203.0.113.7": now.Add(100 * 365 * 24 * time.Hour),
+		},
+		Busy: []string{"::ffff:192.0.2.5", "::ffff:192.168.1.5"},
+		Scanners: map[string]time.Time{
+			"::ffff:192.0.2.9": now.Add(100 * 365 * 24 * time.Hour),
+		},
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := newManager(conf.ShieldConfig{MaxBanHours: 24 * 60}, statePath, nft, func() pressure { return pressure{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.now = func() time.Time { return now }
+	m.restore()
+
+	// Unmapped IPv4 addresses go into v4 sets, not v6 sets, with clamped timeouts.
+	for _, want := range []string{
+		"trust4 { 198.51.100.9 timeout 86400s }",
+		"known4 { 198.51.100.9 timeout 604800s }",
+		fmt.Sprintf("ban4 { 203.0.113.7 timeout %ds }", maxRestoreTimeout),
+		fmt.Sprintf("scan4 { 192.0.2.9 timeout %ds }", maxRestoreTimeout),
+		"busy4 { 192.0.2.5 timeout 10800s }",
+	} {
+		if !strings.Contains(m.pendingRestore, want) {
+			t.Fatalf("missing %q in:\n%s", want, m.pendingRestore)
+		}
+	}
+	for _, unwanted := range []string{"::ffff:", "10.0.0.1", "192.168.1.5", "ban6", "trust6", "scan6", "busy6"} {
+		if strings.Contains(m.pendingRestore, unwanted) {
+			t.Fatalf("unexpected %q in:\n%s", unwanted, m.pendingRestore)
+		}
+	}
+	if m.book.offenses[netip.MustParseAddr("203.0.113.7")] == nil {
+		t.Fatal("unmapped offense key missing")
+	}
+}
+
+func TestScanPortsUsesInjectedUfwOn(t *testing.T) {
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	m.ufwOn = func() bool { return true }
+	m.scanPorts()
+	if m.params().Firewall {
+		t.Fatal("scanPorts ignored m.ufwOn() == true")
+	}
+	if m.firewallNote != "other:ufw" {
+		t.Fatalf("firewallNote = %q, want other:ufw", m.firewallNote)
+	}
+}
+
+func TestConntrackTopDeduplicatesAndSortsLabels(t *testing.T) {
+	nft := &fakeNft{}
+	m := testManager(t, conf.ShieldConfig{}, nft)
+	SetNode("a", 5353, "mdns", "", "", "mdns:10")
+	SetNode("b", 5353, "mdns", "", "", "mdns:1")
+	SetNode("c", 5353, "mdns", "", "", "mdns:1")
+	m.conntrack = func() (io.ReadCloser, error) {
+		line := "ipv4     2 udp      17 29 src=198.51.100.1 dst=203.0.113.1 sport=40000 dport=5353 [UNREPLIED] src=203.0.113.1 dst=198.51.100.1 sport=5353 dport=40000 mark=0 use=1\n"
+		return io.NopCloser(strings.NewReader(line)), nil
+	}
+	m.mu.Lock()
+	got := m.conntrackTop()
+	m.mu.Unlock()
+	if !strings.Contains(got, "udp/5353 (mdns:1,mdns:10)") {
+		t.Fatalf("conntrackTop = %q, want both mdns:1 and mdns:10 sorted", got)
 	}
 }

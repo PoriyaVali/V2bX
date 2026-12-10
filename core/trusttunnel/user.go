@@ -38,6 +38,9 @@ func (t *TrustTunnel) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 	}
 	for _, u := range p.Users {
 		t.usersMap[p.Tag][u.Uuid] = u.Id
+		if t.departed != nil {
+			delete(t.departed[p.Tag], u.Uuid)
+		}
 	}
 	t.mu.Unlock()
 
@@ -62,7 +65,16 @@ func (t *TrustTunnel) DelUsers(users []panel.UserInfo, tag string, _ *panel.Node
 	t.mu.Lock()
 	n := t.nodes[tag]
 	for _, u := range users {
-		delete(t.usersMap[tag], u.Uuid)
+		if uid, ok := t.usersMap[tag][u.Uuid]; ok {
+			if t.departed == nil {
+				t.departed = make(map[string]map[string]int)
+			}
+			if t.departed[tag] == nil {
+				t.departed[tag] = make(map[string]int)
+			}
+			t.departed[tag][u.Uuid] = uid
+			delete(t.usersMap[tag], u.Uuid)
+		}
 	}
 	t.mu.Unlock()
 
@@ -221,22 +233,33 @@ func (t *TrustTunnel) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserT
 		return nil, fmt.Errorf("trusttunnel: read traffic from %s: %w", tag, err)
 	}
 	if len(drained) == 0 {
+		if reset {
+			t.mu.Lock()
+			delete(t.departed, tag)
+			t.mu.Unlock()
+		}
 		return nil, nil
 	}
 
 	out := make([]panel.UserTraffic, 0, len(drained))
-	t.mu.RLock()
-	defer t.mu.RUnlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	for name, u := range drained {
 		uid, ok := t.usersMap[tag][name]
+		if !ok && t.departed != nil {
+			uid, ok = t.departed[tag][name]
+		}
 		if !ok {
-			continue // user removed since the traffic was recorded
+			continue
 		}
 		out = append(out, panel.UserTraffic{
 			UID:      uid,
 			Upload:   u.Uplink,
 			Download: u.Downlink,
 		})
+	}
+	if reset {
+		delete(t.departed, tag)
 	}
 	return out, nil
 }

@@ -120,34 +120,34 @@ PY
 # symptom whose cause was an inert config key. `V2bX check` runs the real
 # parser, so this asks the program instead of the file.
 echo "== config as V2bX parses it =="
-V2bX check >/tmp/v2bx_check.$$ 2>&1; check_rc=$?
-if grep -qi 'unknown command' /tmp/v2bx_check.$$; then
+check_tmp=$(mktemp)
+trap 'rm -f -- "$check_tmp"' EXIT
+check_rc=0
+V2bX check -c "$V2BX_CONF" >"$check_tmp" 2>&1 || check_rc=$?
+if grep -qi 'unknown command' "$check_tmp"; then
     # Older binaries have no `check`, and older still exited 0 for a command
     # that does not exist - so this branch used to print "config parses" and
     # verify nothing at all. Say so instead of inventing reassurance.
     red "  this V2bX is too old to verify its own config (no 'check' command)."
     red "  the edit has been written but NOT verified — run 'v2bx update' first."
-    rm -f /tmp/v2bx_check.$$
 elif [[ $check_rc -eq 0 ]]; then
     info "config parses"
-    sed 's/^/    /' /tmp/v2bx_check.$$
+    sed 's/^/    /' "$check_tmp"
 else
     red "  V2bX rejects this config:"
-    sed 's/^/    /' /tmp/v2bx_check.$$ | tail -5
+    sed 's/^/    /' "$check_tmp" | tail -5
     red "  restoring the backup and stopping."
     cp -a "${V2BX_CONF}.bak_realip_${STAMP}" "$V2BX_CONF"
     cp -a "${HED_CONF}.bak_realip_${STAMP}" "$HED_CONF"
-    rm -f /tmp/v2bx_check.$$
     exit 1
 fi
-rm -f /tmp/v2bx_check.$$
 
 # --- restart both, in the order that keeps the gap shortest ---------------
 echo "== restarting =="
 hed_unit=$(systemctl list-units --type=service --all --plain --no-legend 2>/dev/null \
            | awk '{print $1}' | grep -i hedioum | head -1 || true)
 if [[ -n $hed_unit ]]; then
-    systemctl restart "$hed_unit" && info "restarted $hed_unit"
+    systemctl restart "$hed_unit" && info "restarted $hed_unit" || red "  failed to restart $hed_unit"
 else
     red "  could not find the hedioum service — restart it yourself, or the header is still not sent"
 fi

@@ -310,3 +310,86 @@ func TestGuidedEmailOverridePreservesDNSRenewal(t *testing.T) {
 		t.Fatal("updating email replaced independent certificate settings")
 	}
 }
+
+func TestCertificateModeSwitchClearsStaleDNSAndHTTPFields(t *testing.T) {
+	srv := certificatePanel(t, "anytls", `{"host":"owned.example.test","server_port":443,"tls":1}`)
+
+	// 1) Guided edit: saved DNS -> HTTP clears Provider and DNSEnv.
+	t.Run("guided_dns_to_http", func(t *testing.T) {
+		dir := t.TempDir()
+		output := filepath.Join(dir, "config.json")
+		webroot := filepath.Join(dir, "www")
+		if err := os.MkdirAll(webroot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		writeSavedSetupCert(t, output, srv.URL, conf.CertConfig{
+			CertMode:   "dns",
+			CertDomain: "owned.example.test",
+			CertFile:   "/shared/old.pem",
+			KeyFile:    "/shared/old.key",
+			Provider:   "cloudflare",
+			DNSEnv:     map[string]string{"CLOUDFLARE_DNS_API_TOKEN": "stale-secret"},
+		})
+		// Edit [e] -> listen IP default -> domain default -> mode 1 (http) -> webroot -> confirm -> no more nodes.
+		input := strings.Join([]string{"none", "", "", "n", "1", "1", "e", "", "", "1", webroot, "", "n", ""}, "\n")
+		text, err := executeGuidedTest(srv.URL, output, input)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, text)
+		}
+		cert := readSetupCert(t, output)
+		if cert.CertMode != "http" || cert.Provider != "" || len(cert.DNSEnv) != 0 || cert.HTTPWebRoot != webroot {
+			t.Fatalf("stale DNS settings survived switch to http: %+v", cert)
+		}
+	})
+
+	// 2) Guided edit: saved HTTP (with webroot) -> DNS clears HTTPWebRoot.
+	t.Run("guided_http_to_dns", func(t *testing.T) {
+		dir := t.TempDir()
+		output := filepath.Join(dir, "config.json")
+		dnsEnv := filepath.Join(dir, "dns.json")
+		if err := os.WriteFile(dnsEnv, []byte(`{"CLOUDFLARE_DNS_API_TOKEN":"fresh-secret"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		writeSavedSetupCert(t, output, srv.URL, conf.CertConfig{
+			CertMode:    "http",
+			CertDomain:  "owned.example.test",
+			CertFile:    "/shared/old.pem",
+			KeyFile:     "/shared/old.key",
+			HTTPWebRoot: "/var/www/html",
+		})
+		// Edit [e] -> listen IP default -> domain default -> mode 2 (dns) -> provider default (cloudflare) -> dnsEnv file -> confirm -> no more nodes.
+		input := strings.Join([]string{"none", "", "", "n", "1", "1", "e", "", "", "2", "", dnsEnv, "", "n", ""}, "\n")
+		text, err := executeGuidedTest(srv.URL, output, input)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, text)
+		}
+		cert := readSetupCert(t, output)
+		if cert.CertMode != "dns" || cert.HTTPWebRoot != "" || cert.Provider != "cloudflare" {
+			t.Fatalf("stale HTTPWebRoot survived switch to dns: %+v", cert)
+		}
+	})
+
+	// 3) CLI flag --cert-mode http overriding saved DNS clears Provider/DNSEnv,
+	//    and --dns-provider overriding saved HTTP clears HTTPWebRoot.
+	t.Run("flags_clear_stale_fields", func(t *testing.T) {
+		o := configureOptions{
+			certMode:         "http",
+			existingCert:     &conf.CertConfig{CertMode: "dns", Provider: "cloudflare", DNSEnv: map[string]string{"K": "V"}, HTTPWebRoot: ""},
+			certificateFlags: map[string]bool{"cert-mode": true},
+		}
+		applySetupCertificateFlags(&o)
+		if o.existingCert.CertMode != "http" || o.existingCert.Provider != "" || len(o.existingCert.DNSEnv) != 0 {
+			t.Fatalf("applySetupCertificateFlags kept stale DNS fields: %+v", o.existingCert)
+		}
+
+		o2 := configureOptions{
+			provider:         "cloudflare",
+			existingCert:     &conf.CertConfig{CertMode: "http", HTTPWebRoot: "/var/www"},
+			certificateFlags: map[string]bool{"dns-provider": true},
+		}
+		applySetupCertificateFlags(&o2)
+		if o2.existingCert.CertMode != "dns" || o2.existingCert.HTTPWebRoot != "" {
+			t.Fatalf("applySetupCertificateFlags kept stale HTTPWebRoot: %+v", o2.existingCert)
+		}
+	})
+}

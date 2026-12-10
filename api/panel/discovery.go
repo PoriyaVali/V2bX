@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/PoriyaVali/V2bX/conf"
 	"github.com/go-resty/resty/v2"
@@ -59,7 +60,7 @@ func DiscoverNodeConfigs(ctx context.Context, config conf.ApiConfig, types []str
 				missing = response.StatusCode() == http.StatusNotFound ||
 					(response.StatusCode() == http.StatusInternalServerError && strings.Contains(strings.ToLower(string(response.Body())), "server is not exist"))
 				if response.StatusCode() == http.StatusConflict || response.StatusCode() == http.StatusNotImplemented {
-					declined[i] = redactToken(panelMessage(response.Body()), config.Key)
+					declined[i] = panelMessage(response.Body(), config.Key)
 				}
 				return nil
 			})
@@ -117,15 +118,33 @@ func DiscoverNodeConfigs(ctx context.Context, config conf.ApiConfig, types []str
 
 // panelMessage is the message of a panel error reply, which Irboard sends as
 // JSON with its non-ASCII text escaped.
-func panelMessage(body []byte) string {
+func panelMessage(body []byte, token string) string {
 	var reply struct {
 		Message string `json:"message"`
 	}
 	if json.Unmarshal(body, &reply) == nil && strings.TrimSpace(reply.Message) != "" {
-		return strings.TrimSpace(reply.Message)
+		return redactToken(strings.TrimSpace(reply.Message), token)
 	}
-	if len(body) > 256 {
-		body = body[:256]
+	// Redact over a bounded prefix that includes enough overlap for a raw or
+	// URL-encoded token (plus a full UTF-8 sequence) crossing the 256-byte cap.
+	limit := 256 + 3*len(token) + utf8.UTFMax
+	if len(body) > limit {
+		body = body[:limit]
 	}
-	return strings.TrimSpace(string(body))
+	redacted := redactToken(string(body), token)
+	return strings.TrimSpace(truncateUTF8(redacted, 256))
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	return s[:cut]
 }

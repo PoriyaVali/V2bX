@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 
@@ -39,7 +40,14 @@ func (c *Client) checkResponse(res *resty.Response, path string, err error) erro
 	if res.StatusCode() < 200 || res.StatusCode() >= 300 {
 		body := res.Body()
 		// Include enough overlap to redact a token crossing the log boundary.
-		if limit := 1024 + 3*len(c.Token); len(body) > limit {
+		limit := 1024 + 3*len(c.Token)
+		if len(body) == 0 && res.RawResponse != nil && res.RawResponse.Body != nil {
+			// SetDoNotParseResponse(true) leaves res.Body() empty; read a bounded
+			// prefix for error diagnostics and drain a small tail for keep-alive reuse.
+			body, _ = io.ReadAll(io.LimitReader(res.RawResponse.Body, int64(limit)))
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.RawResponse.Body, 4<<10))
+		}
+		if len(body) > limit {
 			body = body[:limit]
 		}
 		if strings.Contains(strings.ToLower(string(body)), "server is not exist") {

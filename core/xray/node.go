@@ -2,9 +2,11 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/PoriyaVali/V2bX/api/panel"
+	"github.com/PoriyaVali/V2bX/common/counter"
 	"github.com/PoriyaVali/V2bX/common/decoy"
 	"github.com/PoriyaVali/V2bX/common/sockopt"
 	"github.com/PoriyaVali/V2bX/conf"
@@ -20,6 +22,12 @@ type DNSConfig struct {
 }
 
 func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) error {
+	if config == nil || config.XrayOptions == nil {
+		return fmt.Errorf("xray: node %s options are missing", tag)
+	}
+	if info == nil {
+		return fmt.Errorf("xray: node %s info is missing", tag)
+	}
 	// Under the users lock, which GetUserTrafficSlice holds while it reads this
 	// map: one node's reload writing it while another node's report read it
 	// could end the process with "concurrent map read and map write".
@@ -63,10 +71,14 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	}
 	outBoundConfig, err := buildOutbound(config, tag, c.allowPrivate)
 	if err != nil {
+		_ = c.removeInbound(tag)
+		c.setDecoy(tag, nil)
 		return fmt.Errorf("build outbound error: %s", err)
 	}
 	err = c.addOutbound(outBoundConfig)
 	if err != nil {
+		_ = c.removeInbound(tag)
+		c.setDecoy(tag, nil)
 		return fmt.Errorf("add outbound error: %s", err)
 	}
 	c.addRouteRules(tag, info.RouteRules)
@@ -119,21 +131,73 @@ func (c *Xray) setDecoy(tag string, d *decoy.Site) {
 }
 
 func (c *Xray) DelNode(tag string) error {
-	c.dispatcher.NotSentLowat.Delete(tag)
+	_, err := c.teardownNode(tag, false)
+	return err
+}
+
+func (c *Xray) RetireNode(tag string) ([]panel.UserTraffic, error) {
+	return c.teardownNode(tag, true)
+}
+
+func (c *Xray) teardownNode(tag string, drainTraffic bool) ([]panel.UserTraffic, error) {
+	if c.dispatcher != nil {
+		c.dispatcher.NotSentLowat.Delete(tag)
+	}
 	c.removeRouteRules(tag)
-	err := c.removeInbound(tag)
+
+	var errs []error
+	if err := c.removeInbound(tag); err != nil {
+		errs = append(errs, fmt.Errorf("remove in error: %w", err))
+	}
 	// Closed even when the removal failed: at worst a stranger then meets a
 	// closed socket, as before the site existed, and adding the node again
 	// starts a new one.
 	c.setDecoy(tag, nil)
-	if err != nil {
-		return fmt.Errorf("remove in error: %s", err)
+	if err := c.removeOutbound(tag); err != nil {
+		errs = append(errs, fmt.Errorf("remove out error: %w", err))
 	}
-	err = c.removeOutbound(tag)
-	if err != nil {
-		return fmt.Errorf("remove out error: %s", err)
+
+	c.users.mapLock.RLock()
+	emails := make([]string, 0, len(c.users.nodeUsers[tag]))
+	for email := range c.users.nodeUsers[tag] {
+		emails = append(emails, email)
 	}
-	return nil
+	c.users.mapLock.RUnlock()
+
+	if c.dispatcher != nil {
+		for _, email := range emails {
+			c.dispatcher.RevokeUser(email)
+		}
+	}
+
+	c.users.mapLock.Lock()
+	var traffic []panel.UserTraffic
+	if c.dispatcher != nil {
+		if v, ok := c.dispatcher.Counter.LoadAndDelete(tag); ok && drainTraffic {
+			tc := v.(*counter.TrafficCounter)
+			tc.Counters.Range(func(key, value interface{}) bool {
+				email := key.(string)
+				if uid := c.users.uidMap[email]; uid != 0 {
+					c.users.departedOf(tag).Keep(uid, value.(*counter.TrafficStorage))
+				}
+				return true
+			})
+		}
+	}
+	if drainTraffic {
+		for _, d := range c.users.departedOf(tag).Take(true) {
+			traffic = append(traffic, panel.UserTraffic{UID: d.UID, Upload: d.Upload, Download: d.Download})
+		}
+	}
+	for email := range c.users.nodeUsers[tag] {
+		delete(c.users.uidMap, email)
+	}
+	delete(c.users.nodeUsers, tag)
+	delete(c.nodeReportMinTrafficBytes, tag)
+	c.users.deleteDeparted(tag)
+	c.users.mapLock.Unlock()
+
+	return traffic, errors.Join(errs...)
 }
 
 func (c *Xray) removeInbound(tag string) error {

@@ -118,81 +118,126 @@ func serverHandle(_ *cobra.Command, _ []string) error {
 	var (
 		lifecycle sync.Mutex
 		stopping  bool
+		nodes     *node.Node
 	)
 	// A closure, not `defer vc.Close()`: that form binds the core that exists
 	// right now, so after a reload the process would close the old one on exit
-	// and leave the running one open.
+	// and leave the running one open. Close nodes before vc under lifecycle so
+	// early startup failures (metrics.Start / c.Watch) and fatal reloads also
+	// tear down running nodes cleanly.
 	defer func() {
 		lifecycle.Lock()
 		defer lifecycle.Unlock()
 		stopping = true
-		_ = vc.Close()
+		if nodes != nil {
+			nodes.Close()
+		}
+		if vc != nil {
+			_ = vc.Close()
+		}
 	}()
 	log.Info("Core ", vc.Type(), " started")
-	nodes := node.New()
+	nodes = node.New()
 	if err = nodes.Start(c.NodeConfig, vc); err != nil {
 		return fmt.Errorf("run nodes: %w", err)
 	}
 	if err := metrics.Start(c.MetricsConfig.Listen); err != nil {
 		return fmt.Errorf("start metrics: %w", err)
 	}
+	fatalCh := make(chan error, 1)
+	reloader := &serverReloader{
+		lifecycle:    &lifecycle,
+		stopping:     &stopping,
+		vc:           &vc,
+		nodesClose:   nodes.Close,
+		nodesStart:   nodes.Start,
+		newCore:      vCore.NewCore,
+		startMetrics: metrics.Start,
+		fatalCh:      fatalCh,
+	}
 	xdns := os.Getenv("XRAY_DNS_PATH")
 	sdns := os.Getenv("SING_DNS_PATH")
 	if watch {
-		err = c.Watch(config, xdns, sdns, func(next *conf.Conf) error {
-			lifecycle.Lock()
-			defer lifecycle.Unlock()
-			if stopping {
-				return nil
-			}
-			// Decode/build the replacement before retiring healthy nodes. A bad
-			// DNS, route or inbound file must not tear down the active service.
-			newCore, err := vCore.NewCore(next.CoresConfig)
-			if err != nil {
-				return fmt.Errorf("new core config rejected; keeping the running nodes: %w", err)
-			}
-			if err := metrics.Start(next.MetricsConfig.Listen); err != nil {
-				_ = newCore.Close()
-				log.WithField("err", err).Error("Reconfigure metrics failed; exiting so the service restarts")
-				os.Exit(1)
-			}
-			// Everything below runs after the old nodes and core are gone, so a
-			// failure here would leave the process alive and serving nobody -
-			// and systemd, seeing it alive, would never step in. Exit instead:
-			// the unit restarts on failure and starts from the file again.
-			nodes.Close()
-			if err := vc.Close(); err != nil {
-				log.WithField("err", err).Error("Close core before reload failed")
-			}
-			if err = newCore.Start(); err != nil {
-				_ = newCore.Close()
-				log.WithField("err", err).Error("Start core failed during reload; exiting so the service restarts")
-				os.Exit(1)
-			}
-			vc = newCore
-			log.Info("Core ", vc.Type(), " restarted")
-			if err = nodes.Start(next.NodeConfig, vc); err != nil {
-				log.WithField("err", err).Error("Run nodes failed during reload; exiting so the service restarts")
-				os.Exit(1)
-			}
-			log.Info("Nodes restarted")
-			runtime.GC()
-			return nil
-		})
+		err = c.Watch(config, xdns, sdns, reloader.reload)
 		if err != nil {
 			return fmt.Errorf("start watch: %w", err)
 		}
 	}
 	// clear memory
 	runtime.GC()
-	// wait exit signal
+	// wait exit signal or fatal reload error
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
-	<-osSignals
-	lifecycle.Lock()
-	stopping = true
-	nodes.Close()
-	lifecycle.Unlock()
+	defer signal.Stop(osSignals)
+	select {
+	case <-osSignals:
+		return nil
+	case err := <-fatalCh:
+		return err
+	}
+}
+
+type serverReloader struct {
+	lifecycle    *sync.Mutex
+	stopping     *bool
+	vc           *vCore.Core
+	nodesClose   func()
+	nodesStart   func([]conf.NodeConfig, vCore.Core) error
+	newCore      func([]conf.CoreConfig) (vCore.Core, error)
+	startMetrics func(string) error
+	fatalCh      chan error
+}
+
+func (r *serverReloader) reload(next *conf.Conf) error {
+	r.lifecycle.Lock()
+	defer r.lifecycle.Unlock()
+	if *r.stopping {
+		return nil
+	}
+	// Decode/build the replacement before retiring healthy nodes. A bad
+	// DNS, route or inbound file must not tear down the active service.
+	newCore, err := r.newCore(next.CoresConfig)
+	if err != nil {
+		return fmt.Errorf("new core config rejected; keeping the running nodes: %w", err)
+	}
+	if err := r.startMetrics(next.MetricsConfig.Listen); err != nil {
+		_ = newCore.Close()
+		return fmt.Errorf("reconfigure metrics: %w", err)
+	}
+	// Everything below runs after the old nodes and core are gone, so a
+	// failure here would leave the process alive and serving nobody -
+	// and systemd, seeing it alive, would never step in. Send on fatalCh
+	// so serverHandle runs all defers and exits non-zero for systemd to restart.
+	r.nodesClose()
+	if *r.vc != nil {
+		if err := (*r.vc).Close(); err != nil {
+			log.WithField("err", err).Error("Close core before reload failed")
+		}
+		*r.vc = nil
+	}
+	if err = newCore.Start(); err != nil {
+		_ = newCore.Close()
+		*r.stopping = true
+		log.WithField("err", err).Error("Start core failed during reload; exiting so the service restarts")
+		select {
+		case r.fatalCh <- fmt.Errorf("start core during reload: %w", err):
+		default:
+		}
+		return err
+	}
+	*r.vc = newCore
+	log.Info("Core ", (*r.vc).Type(), " restarted")
+	if err = r.nodesStart(next.NodeConfig, *r.vc); err != nil {
+		*r.stopping = true
+		log.WithField("err", err).Error("Run nodes failed during reload; exiting so the service restarts")
+		select {
+		case r.fatalCh <- fmt.Errorf("run nodes during reload: %w", err):
+		default:
+		}
+		return err
+	}
+	log.Info("Nodes restarted")
+	runtime.GC()
 	return nil
 }
 

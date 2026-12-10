@@ -254,6 +254,7 @@ func (d *Site) StartTLSCompanionForDomain(address, certFile, keyFile, domain str
 	child := &Site{listener: ln, server: server, addr: ln.Addr().String()}
 	d.companion = child
 	go func() {
+		defer ln.Close()
 		if err := server.ServeTLS(ln, "", ""); err != nil && err != http.ErrServerClosed {
 			log.WithError(err).Warn("TCP cover site stopped")
 		}
@@ -272,7 +273,14 @@ func (d *Site) Close() error {
 		d.closed = true
 		child := d.companion
 		d.mu.Unlock()
-		err = errors.Join(d.server.Close(), child.Close())
+		serverErr := d.server.Close()
+		var lnErr error
+		if d.listener != nil {
+			if cerr := d.listener.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+				lnErr = cerr
+			}
+		}
+		err = errors.Join(serverErr, lnErr, child.Close())
 	})
 	return err
 }

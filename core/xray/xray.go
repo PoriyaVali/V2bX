@@ -26,7 +26,10 @@ import (
 	coreConf "github.com/xtls/xray-core/infra/conf"
 )
 
-var _ vCore.Core = (*Xray)(nil)
+var (
+	_ vCore.Core        = (*Xray)(nil)
+	_ vCore.NodeRetirer = (*Xray)(nil)
+)
 
 func init() {
 	vCore.RegisterCore("xray", New)
@@ -52,8 +55,9 @@ type Xray struct {
 }
 
 type UserMap struct {
-	uidMap  map[string]int
-	mapLock sync.RWMutex
+	uidMap    map[string]int
+	nodeUsers map[string]map[string]struct{} // tag -> set of user emails
+	mapLock   sync.RWMutex
 	// departed holds, by node tag, the counters of users removed from the
 	// node, until a report has taken what they hold.
 	departedMu sync.Mutex
@@ -75,6 +79,12 @@ func (m *UserMap) departedOf(tag string) *counter.Departed {
 	return d
 }
 
+func (m *UserMap) deleteDeparted(tag string) {
+	m.departedMu.Lock()
+	delete(m.departed, tag)
+	m.departedMu.Unlock()
+}
+
 func New(c *conf.CoreConfig) (vCore.Core, error) {
 	if c == nil || c.XrayConfig == nil {
 		return nil, fmt.Errorf("xray configuration is required")
@@ -86,7 +96,8 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 	return &Xray{
 		Server: server,
 		users: &UserMap{
-			uidMap: make(map[string]int),
+			uidMap:    make(map[string]int),
+			nodeUsers: make(map[string]map[string]struct{}),
 		},
 		nodeReportMinTrafficBytes: make(map[string]int64),
 		routeTags:                 make(map[string][]string),

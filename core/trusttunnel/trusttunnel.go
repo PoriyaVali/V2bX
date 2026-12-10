@@ -33,6 +33,9 @@ type TrustTunnel struct {
 	// username we gave it, which is the subscriber's uuid, and the panel wants
 	// the numeric id.
 	usersMap map[string]map[string]int
+	// node tag -> uuid -> panel UID for users removed since the last reset
+	// drain, so their final traffic is still billed on the next report.
+	departed map[string]map[string]int
 	// Where per-node working directories are created. Each holds the generated
 	// vpn.toml, hosts.toml, credentials.toml and certs.
 	workDir string
@@ -59,6 +62,7 @@ func New(_ *conf.CoreConfig) (vCore.Core, error) {
 	return &TrustTunnel{
 		nodes:    make(map[string]*node),
 		usersMap: make(map[string]map[string]int),
+		departed: make(map[string]map[string]int),
 		workDir:  work,
 		binDir:   bin,
 	}, nil
@@ -94,6 +98,7 @@ func (t *TrustTunnel) Close() error {
 	nodes := t.nodes
 	t.nodes = make(map[string]*node)
 	t.usersMap = make(map[string]map[string]int)
+	t.departed = make(map[string]map[string]int)
 	t.mu.Unlock()
 
 	for _, n := range nodes {

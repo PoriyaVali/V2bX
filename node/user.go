@@ -95,7 +95,9 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	// Established connections must remain visible without a fresh handshake.
 	var onlineDevice []panel.OnlineUser
 	completeSnapshot := false
+	onlineReadFailed := false
 	if fromLimiter, err := lim.GetOnlineDevice(); err != nil {
+		onlineReadFailed = true
 		log.Print(err)
 	} else if fromLimiter != nil {
 		onlineDevice = *fromLimiter
@@ -105,6 +107,7 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 	}); ok {
 		if fromCore, err := op.OnlineDevices(tag); err != nil {
 			if !errors.Is(err, vCore.ErrOnlineDevicesUnsupported) {
+				onlineReadFailed = true
 				log.WithFields(log.Fields{"tag": tag, "err": err}).Info("Read online devices from core failed")
 			}
 		} else {
@@ -147,7 +150,9 @@ func (c *Controller) reportUserTrafficTask() (err error) {
 		}
 	}
 	onlineDevice = unique
-	lim.SetOnlineDeviceGrace(onlineDevice)
+	if !onlineReadFailed {
+		lim.SetOnlineDeviceGrace(onlineDevice)
+	}
 	if len(onlineDevice) > 0 {
 		deviceMin := c.Options.DeviceOnlineMinTraffic
 		if info != nil && info.DeviceOnlineMinTraffic > 0 {
