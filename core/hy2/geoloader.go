@@ -40,7 +40,7 @@ type GeoLoader struct {
 
 func (l *GeoLoader) shouldDownload(filename string) bool {
 	info, err := os.Stat(filename)
-	if os.IsNotExist(err) {
+	if err != nil {
 		return true
 	}
 	if info.Size() == 0 {

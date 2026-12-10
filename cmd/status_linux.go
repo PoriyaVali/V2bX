@@ -35,11 +35,10 @@ func statusHandle(_ *cobra.Command, _ []string) {
 		return
 	}
 
-	// Uptime via PID start time
-	pidOut, err := exec.RunCommandByShell("systemctl show V2bX --property=MainPID --value")
+	// Uptime via PID start time (avoid --value for CentOS 7 / systemd < 230 compat)
+	pidOut, err := exec.RunCommandByShell("systemctl show -p MainPID V2bX")
 	if err == nil {
-		pid := strings.TrimSpace(pidOut)
-		if pid != "" && pid != "0" {
+		if pid := parseMainPID(pidOut); pid != "" {
 			etimeOut, err2 := exec.RunCommandByShell("ps -p " + pid + " -o etimes= 2>/dev/null")
 			if err2 == nil {
 				secs, _ := strconv.Atoi(strings.TrimSpace(etimeOut))
@@ -75,6 +74,21 @@ func statusHandle(_ *cobra.Command, _ []string) {
 	fmt.Printf("\n  %sv2bx log%s        → live logs\n", yellow, plain)
 	fmt.Printf("  %sv2bx config%s     → show config\n", yellow, plain)
 	fmt.Printf("  %sv2bx config edit%s → edit config\n\n", yellow, plain)
+}
+
+func parseMainPID(out string) string {
+	s := strings.TrimSpace(out)
+	s = strings.TrimPrefix(s, "MainPID=")
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return ""
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return ""
+		}
+	}
+	return s
 }
 
 func readVmRSS(pid string) int64 {

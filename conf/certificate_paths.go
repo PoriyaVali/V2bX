@@ -31,9 +31,9 @@ func ValidateCertificatePaths(nodes []NodeConfig) error {
 		}
 		return filepath.Clean(absolute), nil
 	}
-	owners := map[string]owner{}
+	owners := map[string][]owner{}
 	for i, node := range nodes {
-		if node.ApiConfig.NodeType == "trusttunnel" || node.Options.CertConfig == nil {
+		if (strings.EqualFold(node.ApiConfig.NodeType, "trusttunnel") && !strings.EqualFold(node.Options.Core, "mihomo")) || node.Options.CertConfig == nil {
 			continue
 		}
 		cfg := *node.Options.CertConfig
@@ -54,18 +54,20 @@ func ValidateCertificatePaths(nodes []NodeConfig) error {
 		}
 		managed := cfg.CertMode == "http" || cfg.CertMode == "dns" || cfg.CertMode == "self"
 		current := owner{i, cfg.CertMode, strings.TrimSuffix(strings.ToLower(cfg.CertDomain), "."), cert, key, managed}
-		for _, path := range []string{cert, key} {
-			previous, ok := owners[path]
-			if ok && (managed || previous.managed) {
-				differentIdentity := previous.domain != "" && current.domain != "" && previous.domain != current.domain
-				if previous.cert != cert || previous.key != key || differentIdentity || (managed && previous.managed && previous.mode != current.mode) {
-					return fmt.Errorf("nodes %d and %d have conflicting certificate renewal ownership; use separate certificate/key paths or one shared renewal owner", previous.index+1, i+1)
+		paths := []string{cert}
+		if key != cert {
+			paths = append(paths, key)
+		}
+		for _, path := range paths {
+			for _, previous := range owners[path] {
+				if managed || previous.managed {
+					differentIdentity := previous.domain != "" && current.domain != "" && previous.domain != current.domain
+					if previous.cert != cert || previous.key != key || differentIdentity || (managed && previous.managed && previous.mode != current.mode) {
+						return fmt.Errorf("nodes %d and %d have conflicting certificate renewal ownership; use separate certificate/key paths or one shared renewal owner", previous.index+1, i+1)
+					}
 				}
 			}
-			// Keep the managed owner, even when a later file-only reader shares it.
-			if !ok || managed || !previous.managed {
-				owners[path] = current
-			}
+			owners[path] = append(owners[path], current)
 		}
 	}
 	return nil

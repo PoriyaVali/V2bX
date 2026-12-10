@@ -55,6 +55,12 @@ func init() {
 }
 
 func New(c *conf.CoreConfig) (vCore.Core, error) {
+	if c == nil {
+		return nil, fmt.Errorf("sing core config is nil")
+	}
+	if c.SingConfig == nil {
+		c.SingConfig = conf.NewSingConfig()
+	}
 	ctx := context.Background()
 	ctx = box.Context(ctx, include.InboundRegistry(), include.OutboundRegistry(), include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry())
 	options := option.Options{}

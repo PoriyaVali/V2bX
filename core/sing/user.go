@@ -161,13 +161,7 @@ func (b *Sing) AddUsers(p *core.AddUsersParams) (added int, err error) {
 
 func (b *Sing) GetUserTraffic(tag, uuid string, reset bool) (up int64, down int64) {
 	if v, ok := b.hookServer.counter.Load(tag); ok {
-		c := v.(*counter.TrafficCounter)
-		up = c.GetUpCount(uuid)
-		down = c.GetDownCount(uuid)
-		if reset {
-			c.Reset(uuid)
-		}
-		return
+		return v.(*counter.TrafficCounter).Take(uuid, reset)
 	}
 	return 0, 0
 }

@@ -310,7 +310,9 @@ func (c *Controller) Close() error {
 	}
 	// The report task has stopped. A retiring core has now joined its final
 	// I/O, so include those bytes as well as saved sub-threshold traffic.
-	if c.apiClient != nil {
+	if c.forgetTraffic.Swap(false) || (c.removed.Load() && !c.unmanaged.Load()) {
+		c.dropReportsOfDeletedNode()
+	} else if c.apiClient != nil {
 		c.queueRetiredTraffic()
 		if len(c.reportAccum) > 0 {
 			c.queueTrafficReport(c.applyReportMinTraffic(nil, 0, nil))

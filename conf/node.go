@@ -14,6 +14,9 @@ import (
 	"github.com/PoriyaVali/V2bX/common/json5"
 )
 
+// maxIncludeBytes caps the size of a remote HTTP Include response.
+var maxIncludeBytes int64 = 16 << 20
+
 // includeClient fetches a node's Include URL. With a timeout, so a panel that
 // hangs cannot hold up a start or a reload indefinitely.
 var includeClient = &http.Client{Timeout: 30 * time.Second}
@@ -49,19 +52,22 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 		// A URL is fetched, anything else is a file. The URL case never ran:
 		// it compared the whole value against "http"/"https" after stripping a
 		// leading ":", so every URL was handed to os.Open and failed.
+		includeRef := rn.Include
 		var src io.Reader
-		if strings.HasPrefix(rn.Include, "http://") || strings.HasPrefix(rn.Include, "https://") {
-			rsp, err := includeClient.Get(rn.Include)
+		var remoteLimit *io.LimitedReader
+		if strings.HasPrefix(includeRef, "http://") || strings.HasPrefix(includeRef, "https://") {
+			rsp, err := includeClient.Get(includeRef)
 			if err != nil {
-				return fmt.Errorf("fetch include %s error: %s", rn.Include, err)
+				return fmt.Errorf("fetch include %s error: %s", includeRef, err)
 			}
 			defer rsp.Body.Close()
 			if rsp.StatusCode != http.StatusOK {
-				return fmt.Errorf("fetch include %s error: %s", rn.Include, rsp.Status)
+				return fmt.Errorf("fetch include %s error: %s", includeRef, rsp.Status)
 			}
-			src = rsp.Body
+			remoteLimit = &io.LimitedReader{R: rsp.Body, N: maxIncludeBytes + 1}
+			src = remoteLimit
 		} else {
-			f, err := os.Open(rn.Include)
+			f, err := os.Open(includeRef)
 			if err != nil {
 				return fmt.Errorf("open include file error: %s", err)
 			}
@@ -72,6 +78,10 @@ func (n *NodeConfig) UnmarshalJSON(data []byte) (err error) {
 		if err != nil {
 			return fmt.Errorf("open include file error: %s", err)
 		}
+		if remoteLimit != nil && remoteLimit.N == 0 {
+			return fmt.Errorf("fetch include %s error: response exceeds %d bytes", includeRef, maxIncludeBytes)
+		}
+		rn = rawNodeConfig{}
 		err = json.Unmarshal(data, &rn)
 		if err != nil {
 			return fmt.Errorf("unmarshal include file error: %s", err)
@@ -177,7 +187,17 @@ func overlayCoreOptions(data []byte, key string, target any) error {
 	return json.Unmarshal(nested, target)
 }
 
+func isKnownCore(core string) bool {
+	switch core {
+	case "mihomo", "xray", "sing", "hysteria2", "mdns", "trusttunnel":
+		return true
+	default:
+		return false
+	}
+}
+
 func (o *Options) UnmarshalJSON(data []byte) error {
+	preset := strings.ToLower(strings.TrimSpace(o.Core))
 	type opt Options
 	err := json.Unmarshal(data, (*opt)(o))
 	if err != nil {
@@ -185,6 +205,10 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 	}
 	if o.CertConfig != nil {
 		o.CertConfig.ExpandPaths()
+	}
+	o.Core = strings.ToLower(strings.TrimSpace(o.Core))
+	if o.Core == "" || (preset != "" && !isKnownCore(o.Core)) {
+		o.Core = preset
 	}
 	switch o.Core {
 	case "mihomo":
@@ -205,7 +229,7 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		return overlayCoreOptions(data, "SingOptions", o.SingOptions)
-	case "hysteria2":
+	case "hysteria2", "mdns", "trusttunnel":
 		o.RawOptions = data
 		return nil
 	default:

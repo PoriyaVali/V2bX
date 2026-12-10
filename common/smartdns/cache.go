@@ -97,7 +97,10 @@ func (c *cache) get(key string, now time.Time) *dns.Msg {
 		return nil
 	}
 	msg := e.msg.Copy()
-	age := uint32(now.Sub(e.stored) / time.Second)
+	var age uint32
+	if elapsed := now.Sub(e.stored); elapsed > 0 {
+		age = uint32(elapsed / time.Second)
+	}
 	for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
 		for _, rr := range section {
 			h := rr.Header()

@@ -92,6 +92,13 @@ func applySetupCertificateFlags(o *configureOptions) {
 			*field.target = field.value
 		}
 	}
+	if cert.CertMode != "dns" {
+		cert.Provider = ""
+		cert.DNSEnv = nil
+	}
+	if cert.CertMode != "http" {
+		cert.HTTPWebRoot = ""
+	}
 	// --dns-env-file is parsed and applied by the builder. Other saved fields
 	// remain intact: changing only email must not discard DNS renewal secrets.
 	o.existingCert, o.certMode, o.provider = &cert, cert.CertMode, cert.Provider

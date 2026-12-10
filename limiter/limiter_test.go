@@ -199,3 +199,65 @@ func BenchmarkCheckLimit_ReturningUser(b *testing.B) {
 		l.CheckLimit(tag, "1.1.1.1", true, true)
 	}
 }
+
+func TestSpeedBucket_NoLeakOnConcurrentDeleteOrZeroLimit(t *testing.T) {
+	Init()
+	tag := "leak-node"
+	u := panel.UserInfo{Id: 1, Uuid: "u1", SpeedLimit: 10}
+	key := format.UserTag(tag, u.Uuid)
+	l := AddLimiter(tag, &conf.LimitConfig{}, []panel.UserInfo{u}, nil)
+
+	// Hammer speedBucket concurrently with UpdateUser delete and verify no
+	// orphaned bucket remains in SpeedLimiter afterward.
+	for range 300 {
+		l.UpdateUser(tag, []panel.UserInfo{u}, nil)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = l.speedBucket(key)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			l.UpdateUser(tag, nil, []panel.UserInfo{u})
+		}()
+		close(start)
+		wg.Wait()
+		if _, leaked := l.SpeedLimiter.Load(key); leaked {
+			t.Fatal("deleted user leaked an entry in SpeedLimiter")
+		}
+	}
+
+	// Hammer speedBucket concurrently with UpdateUserLimits setting SpeedLimit=0.
+	l.UpdateUser(tag, []panel.UserInfo{u}, nil)
+	for range 300 {
+		l.UpdateUserLimits(tag, []panel.UserInfo{{Id: 1, Uuid: "u1", SpeedLimit: 10}})
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = l.speedBucket(key)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			l.UpdateUserLimits(tag, []panel.UserInfo{{Id: 1, Uuid: "u1", SpeedLimit: 0}})
+		}()
+		close(start)
+		wg.Wait()
+		if _, leaked := l.SpeedLimiter.Load(key); leaked {
+			t.Fatal("unlimited user leaked an entry in SpeedLimiter")
+		}
+	}
+}

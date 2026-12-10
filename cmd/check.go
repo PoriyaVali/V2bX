@@ -2,12 +2,13 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/PoriyaVali/V2bX/conf"
 
 	"github.com/spf13/cobra"
 )
+
+var checkConfig string
 
 // check parses the config exactly as the server does and reports what it found.
 //
@@ -21,21 +22,23 @@ import (
 // be valid JSON, load without error, and still not contain the node you thought
 // you added.
 var checkCommand = cobra.Command{
-	Use:   "check",
-	Short: "Parse the config and report it | بررسی صحت فایل تنظیمات",
-	Run: func(_ *cobra.Command, _ []string) {
+	Use:          "check",
+	Short:        "Parse the config and report it | بررسی صحت فایل تنظیمات",
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		out := cmd.OutOrStdout()
 		c := conf.New()
-		if err := c.LoadFromPath(configPath); err != nil {
-			fmt.Println(Err("Config is not valid | فایل تنظیمات معتبر نیست: ", err))
-			os.Exit(1)
+		if err := c.LoadFromPath(checkConfig); err != nil {
+			fmt.Fprintln(out, Err("Config is not valid | فایل تنظیمات معتبر نیست: ", err))
+			return err
 		}
 
-		fmt.Printf("%sConfig parses | فایل تنظیمات سالم است%s\n", green, plain)
-		fmt.Printf("  %s%-10s%s %d\n", yellow, "cores", plain, len(c.CoresConfig))
+		fmt.Fprintf(out, "%sConfig parses | فایل تنظیمات سالم است%s\n", green, plain)
+		fmt.Fprintf(out, "  %s%-10s%s %d\n", yellow, "cores", plain, len(c.CoresConfig))
 		for i := range c.CoresConfig {
-			fmt.Printf("    - %s\n", c.CoresConfig[i].Type)
+			fmt.Fprintf(out, "    - %s\n", c.CoresConfig[i].Type)
 		}
-		fmt.Printf("  %s%-10s%s %d\n", yellow, "nodes", plain, len(c.NodeConfig))
+		fmt.Fprintf(out, "  %s%-10s%s %d\n", yellow, "nodes", plain, len(c.NodeConfig))
 		for i := range c.NodeConfig {
 			n := &c.NodeConfig[i]
 			// ProxyProtocol is reported because it is the setting operators most
@@ -45,15 +48,17 @@ var checkCommand = cobra.Command{
 			if n.Options.SingOptions != nil && n.Options.SingOptions.ProxyProtocol {
 				pp = "ProxyProtocol"
 			}
-			fmt.Printf("    - id=%-4d type=%-12s core=%-6s %s\n",
+			fmt.Fprintf(out, "    - id=%-4d type=%-12s core=%-6s %s\n",
 				n.ApiConfig.NodeID, n.ApiConfig.NodeType, n.Options.Core, pp)
 		}
 		if len(c.NodeConfig) == 0 {
-			fmt.Println(Warn("  No nodes configured | هیچ نودی تعریف نشده"))
+			fmt.Fprintln(out, Warn("  No nodes configured | هیچ نودی تعریف نشده"))
 		}
+		return nil
 	},
 }
 
 func init() {
+	checkCommand.Flags().StringVarP(&checkConfig, "config", "c", configPath, "config file path")
 	command.AddCommand(&checkCommand)
 }

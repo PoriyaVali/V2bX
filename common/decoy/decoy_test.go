@@ -2,11 +2,13 @@ package decoy
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func decoyGet(t *testing.T, seed, path string) *http.Response {
@@ -99,5 +101,24 @@ func TestDecoy_HandlerIsTheSameSite(t *testing.T) {
 	got, want := title.FindString(rec.Body.String()), title.FindString(string(body))
 	if rec.Code != http.StatusOK || want == "" || got != want {
 		t.Fatalf("in-process site %q (status %d) differs from the listener's %q", got, rec.Code, want)
+	}
+}
+
+func TestDecoy_FastStartCloseClosesListener(t *testing.T) {
+	for range 50 {
+		d, err := Start("fast-close")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := d.Addr()
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+		// Listener must already be closed immediately after Close returns,
+		// even if Serve goroutine had not started tracking it yet.
+		if conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
+			_ = conn.Close()
+			t.Fatalf("listener on %s still accepted connections after Close", addr)
+		}
 	}
 }

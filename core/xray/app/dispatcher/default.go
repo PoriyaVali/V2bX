@@ -111,6 +111,8 @@ type DefaultDispatcher struct {
 	fdns         dns.FakeDNSEngine
 	Counter      sync.Map
 	LinkManagers sync.Map // map[string]*LinkManager
+	userStateMu  sync.RWMutex
+	revokedUsers map[string]struct{}
 	// NotSentLowat is each inbound's TCP_NOTSENT_LOWAT in bytes (tag -> int).
 	// It is set on every connection dispatched from that inbound whose socket
 	// can be reached: a listener's value does not carry over to the
@@ -175,6 +177,48 @@ func (*DefaultDispatcher) Start() error {
 
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
+
+// AllowUser clears any prior revocation so a newly added or re-added user can
+// open connections again.
+func (d *DefaultDispatcher) AllowUser(email string) {
+	d.userStateMu.Lock()
+	delete(d.revokedUsers, email)
+	d.userStateMu.Unlock()
+}
+
+// RevokeUser marks email revoked, detaches its LinkManager atomically with
+// respect to registerLink, and closes all active links outside the lock.
+func (d *DefaultDispatcher) RevokeUser(email string) {
+	d.userStateMu.Lock()
+	if d.revokedUsers == nil {
+		d.revokedUsers = make(map[string]struct{})
+	}
+	d.revokedUsers[email] = struct{}{}
+	v, ok := d.LinkManagers.LoadAndDelete(email)
+	d.userStateMu.Unlock()
+	if ok {
+		v.(*LinkManager).CloseAll()
+	}
+}
+
+// registerLink registers writer/reader for email unless the user has been
+// revoked. Holding userStateMu.RLock across the check and AddLink guarantees a
+// concurrent RevokeUser either sees and closes this link or rejects it here.
+func (d *DefaultDispatcher) registerLink(email string, writer *ManagedWriter, reader buf.Reader, max int) (*LinkManager, error) {
+	d.userStateMu.RLock()
+	if _, revoked := d.revokedUsers[email]; revoked {
+		d.userStateMu.RUnlock()
+		return nil, errUserRemoved
+	}
+	lm := d.linkManager(email)
+	writer.manager = lm
+	err := lm.AddLink(writer, reader, max)
+	d.userStateMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	return lm, nil
+}
 
 // linkManager returns the user's connection set, creating it once. Load then
 // Store let two first connections each create one; the one overwritten held a
@@ -245,12 +289,10 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		lm := d.linkManager(user.Email)
 		managedWriter := &ManagedWriter{
-			writer:  uplinkWriter,
-			manager: lm,
+			writer: uplinkWriter,
 		}
-		if err := lm.AddLink(managedWriter, outboundLink.Reader, limit.MaxConns); err != nil {
+		if _, err := d.registerLink(user.Email, managedWriter, outboundLink.Reader, limit.MaxConns); err != nil {
 			errors.LogInfo(ctx, "Refused ", user.Email, ": ", err)
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
@@ -438,7 +480,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(rawReader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		lm := d.linkManager(user.Email)
 		// Closing a pipe ends a Dispatch link. This link is the inbound's own
 		// reader and writer, and closing those ends it only where the writer
 		// happens to close something: VLESS over TLS or WebSocket writes
@@ -452,9 +493,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		defer endLink()
 		ctx = linkCtx
 		inboundConn := sessionInbound.Conn
+		rawWriter := outbound.Writer
 		managedWriter := &ManagedWriter{
-			writer:  outbound.Writer,
-			manager: lm,
+			writer: rawWriter,
 			end: func() {
 				endLink()
 				if inboundConn != nil {
@@ -463,31 +504,31 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				}
 			},
 		}
+		live := limit.RateLimiter(user.Email)
+		counterReader := &CounterReader{
+			Reader:  timeoutReader,
+			Limiter: live,
+			Context: linkCtx,
+		}
+		lm, err := d.registerLink(user.Email, managedWriter, counterReader, limit.MaxConns)
+		if err != nil {
+			errors.LogInfo(ctx, "Refused ", user.Email, ": ", err)
+			common.Close(rawWriter)
+			common.Interrupt(rawReader)
+			return errors.New("Refused ", user.Email, ": ", err)
+		}
 		defer lm.RemoveWriter(managedWriter)
-		outbound.Writer = managedWriter
 		sessionInbound.CanSpliceCopy = 3
 		// One bucket for both directions, as Dispatch limits both its pipes.
 		// Only the writer was limited here, so a VLESS upload ran at full
 		// speed whatever the user's plan allowed.
-		live := limit.RateLimiter(user.Email)
-		outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, live)
 		ts := d.trafficCounter(sessionInbound.Tag).GetCounter(user.Email)
+		counterReader.Counter = &ts.UpCounter
+		outbound.Reader = counterReader
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
-		outbound.Reader = &CounterReader{
-			Reader:  timeoutReader,
-			Counter: &ts.UpCounter,
-			Limiter: live,
-			Context: linkCtx,
-		}
-		if err := lm.AddLink(managedWriter, outbound.Reader, limit.MaxConns); err != nil {
-			errors.LogInfo(ctx, "Refused ", user.Email, ": ", err)
-			common.Close(outbound.Writer)
-			common.Interrupt(rawReader)
-			return errors.New("Refused ", user.Email, ": ", err)
-		}
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
-			Writer:  outbound.Writer,
+			Writer:  rate.NewRateLimitWriter(managedWriter, live),
 		}
 	}
 
@@ -613,6 +654,14 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 					"User %s access %s %s reject by %s rule",
 					sessionInbound.User.Email,
 					destination.Network, destination.NetAddr(), kind))
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+			if destination.Network == net.Network_UDP && l.CheckProtocolRule("udp") {
+				errors.LogError(ctx, fmt.Sprintf(
+					"User %s access protocol udp reject by rule",
+					sessionInbound.User.Email))
 				common.Close(link.Writer)
 				common.Interrupt(link.Reader)
 				return

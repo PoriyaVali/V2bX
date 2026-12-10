@@ -90,12 +90,16 @@ func (m *Mdns) GetDeviceTrafficSlice(tag string, reset bool) (map[int]map[string
 	}
 	byUUID := n.server.OnlineIPTraffic(reset)
 	if len(byUUID) == 0 {
-		return nil, nil
+		return make(map[int]map[string]int64), nil
 	}
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return deviceTraffic(byUUID, m.users[tag]), nil
+	out := deviceTraffic(byUUID, m.users[tag])
+	if out == nil {
+		return make(map[int]map[string]int64), nil
+	}
+	return out, nil
 }
 
 // deviceTraffic re-keys the tunnel's per-address totals from UUID to panel UID,

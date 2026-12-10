@@ -52,6 +52,18 @@ func (c *TrafficCounter) Len() int {
 	return length
 }
 
+func (c *TrafficCounter) Take(uuid string, reset bool) (up, down int64) {
+	cts, ok := c.Counters.Load(uuid)
+	if !ok {
+		return 0, 0
+	}
+	s := cts.(*TrafficStorage)
+	if reset {
+		return s.UpCounter.Swap(0), s.DownCounter.Swap(0)
+	}
+	return s.UpCounter.Load(), s.DownCounter.Load()
+}
+
 func (c *TrafficCounter) Reset(uuid string) {
 	if cts, ok := c.Counters.Load(uuid); ok {
 		cts.(*TrafficStorage).UpCounter.Store(0)

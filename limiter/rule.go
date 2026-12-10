@@ -33,17 +33,19 @@ func (l *Limiter) currentRules() *ruleSet {
 
 func (l *Limiter) CheckDomainRule(destination string) (reject bool) {
 	rules := l.currentRules()
+	trimmed := strings.TrimRight(strings.TrimSpace(destination), ".")
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
 	for _, re := range rules.domains {
-		if re.MatchString(destination) {
+		if re.MatchString(trimmed) || re.MatchString(lower) {
 			return true
 		}
 	}
-	if len(rules.matchers) > 0 && destination != "" {
-		d := strings.ToLower(destination)
-		for _, m := range rules.matchers {
-			if m.MatchAny(d) {
-				return true
-			}
+	for _, m := range rules.matchers {
+		if m.MatchAny(lower) {
+			return true
 		}
 	}
 	return false
@@ -106,7 +108,7 @@ func compileDomainRule(pattern string) (*regexp.Regexp, error) {
 		return re, nil
 	}
 	if strings.HasPrefix(pattern, "*.") {
-		return regexp.Compile(`(^|\.)` + regexp.QuoteMeta(strings.TrimPrefix(pattern, "*.")) + `$`)
+		return regexp.Compile(`(?i)(^|\.)` + regexp.QuoteMeta(strings.TrimPrefix(pattern, "*.")) + `$`)
 	}
 	return nil, err
 }

@@ -366,3 +366,111 @@ func TestOneLostQueryDoesNotMoveToTCP(t *testing.T) {
 		t.Fatalf("on UDP with %d of the last %d lost", lossLeast, lossWindow)
 	}
 }
+
+func TestExchangeTCPFirstCancelDoesNotFallbackOrWait(t *testing.T) {
+	// Start a TCP listener that accepts and stalls without answering, and a
+	// UDP listener on the same port that counts packets.
+	ln, pc := testnet.ListenLoopbackDNS(t)
+	defer ln.Close()
+	defer pc.Close()
+
+	var udpHits atomic.Int32
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, err := pc.ReadFrom(buf); err != nil {
+				return
+			}
+			udpHits.Add(1)
+		}
+	}()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+
+	u := &upstream{addr: pc.LocalAddr().String(), tcpFirst: true}
+	defer u.close()
+	q := new(dns.Msg)
+	q.SetQuestion("cancel.example.", dns.TypeA)
+	wire, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = u.exchange(ctx, wire)
+	took := time.Since(start)
+	if err == nil {
+		t.Fatal("expected cancellation error")
+	}
+	if took > 500*time.Millisecond {
+		t.Fatalf("exchange took %v after ctx cancellation", took)
+	}
+	if udpHits.Load() != 0 {
+		t.Fatalf("cancelled tcpFirst exchange fell back to UDP (%d hits)", udpHits.Load())
+	}
+}
+
+func TestUDPContextCancelDoesNotRecordLoss(t *testing.T) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+
+	u := &upstream{addr: pc.LocalAddr().String()}
+	q := new(dns.Msg)
+	q.SetQuestion("udp-cancel.example.", dns.TypeA)
+	wire, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = u.udpContext(ctx, wire)
+	took := time.Since(start)
+	if err == nil {
+		t.Fatal("expected cancellation error")
+	}
+	if took > 500*time.Millisecond {
+		t.Fatalf("udpContext took %v after ctx cancellation", took)
+	}
+	u.mu.Lock()
+	filled, lost := u.filled, u.lost
+	u.mu.Unlock()
+	if filled != 0 || lost != 0 {
+		t.Fatalf("cancelled udpContext recorded stats: filled=%d lost=%d", filled, lost)
+	}
+}
+
+func TestCacheGetHandlesBackwardClock(t *testing.T) {
+	c := newCache()
+	msg := new(dns.Msg)
+	msg.SetQuestion("skew.example.", dns.TypeA)
+	msg.Response = true
+	msg.Answer = append(msg.Answer, &dns.A{
+		Hdr: dns.RR_Header{Name: "skew.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
+		A:   net.IPv4(192, 0, 2, 1),
+	})
+	stored := time.Unix(1_700_000_100, 0)
+	c.put("k", msg, stored)
+
+	// Query with a timestamp earlier than stored (clock stepped backward).
+	got := c.get("k", stored.Add(-10*time.Second))
+	if got == nil || len(got.Answer) != 1 {
+		t.Fatalf("unexpected cache miss: %v", got)
+	}
+	if ttl := got.Answer[0].Header().Ttl; ttl != 120 {
+		t.Fatalf("TTL = %d, want 120 (not underflowed/zeroed)", ttl)
+	}
+}

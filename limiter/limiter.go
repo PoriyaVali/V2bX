@@ -333,6 +333,15 @@ func (l *Limiter) RateLimiter(taguuid string) *rate.LiveLimiter {
 	})
 }
 
+func (l *Limiter) speedBucketValid(taguuid string, u *UserLimitInfo) bool {
+	cur, ok := l.UserLimitInfo.Load(taguuid)
+	if !ok || cur != u {
+		return false
+	}
+	userLimit := determineSpeedLimit(int(u.SpeedLimit.Load()), int(u.DynamicSpeedLimit.Load()))
+	return determineSpeedLimit(l.SpeedLimit, userLimit) > 0
+}
+
 func (l *Limiter) speedBucket(taguuid string) *ratelimit.Bucket {
 	v, ok := l.UserLimitInfo.Load(taguuid)
 	if !ok {
@@ -370,11 +379,19 @@ func (l *Limiter) speedBucket(taguuid string) *ratelimit.Bucket {
 			}
 			next := &speedBucket{rate: limit, bucket: newSpeedBucket(limit)}
 			if l.SpeedLimiter.CompareAndSwap(taguuid, old, next) {
+				if !l.speedBucketValid(taguuid, u) {
+					l.SpeedLimiter.CompareAndDelete(taguuid, next)
+					return nil
+				}
 				return next.bucket
 			}
 		} else {
 			next := &speedBucket{rate: limit, bucket: newSpeedBucket(limit)}
 			if actual, loaded := l.SpeedLimiter.LoadOrStore(taguuid, next); !loaded {
+				if !l.speedBucketValid(taguuid, u) {
+					l.SpeedLimiter.CompareAndDelete(taguuid, next)
+					return nil
+				}
 				return next.bucket
 			} else if actual.(*speedBucket).rate == limit {
 				return actual.(*speedBucket).bucket

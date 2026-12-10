@@ -12,9 +12,10 @@ import (
 )
 
 var bbrCommand = cobra.Command{
-	Use:   "bbr",
-	Short: "Enable BBR + FQ and low-latency TCP settings for this server",
-	Run:   bbrHandle,
+	Use:          "bbr",
+	Short:        "Enable BBR + FQ and low-latency TCP settings for this server",
+	SilenceUsage: true,
+	RunE:         bbrHandle,
 }
 
 func init() {
@@ -68,7 +69,7 @@ func renderSysctlConf(settings []sysctlSetting) string {
 	return b.String()
 }
 
-func bbrHandle(_ *cobra.Command, _ []string) {
+func bbrHandle(_ *cobra.Command, _ []string) error {
 	fmt.Println(Warn("Applying BBR + FQ and low-latency TCP settings | اعمال BBR + FQ و تنظیمات کم‌تأخیر TCP..."))
 
 	// BBR may be a module. The kernel loads it on demand in most setups; this
@@ -78,7 +79,7 @@ func bbrHandle(_ *cobra.Command, _ []string) {
 	// One file, rewritten whole: running the command again changes nothing.
 	if err := os.WriteFile(networkSysctlFile, []byte(renderSysctlConf(networkTuning)), 0644); err != nil {
 		fmt.Println(Err("Could not write ", networkSysctlFile, ": ", err))
-		return
+		return fmt.Errorf("write %s: %w", networkSysctlFile, err)
 	}
 	_ = os.Remove(legacyBBRSysctlFile)
 	if _, err := exec.RunCommandByShell("sysctl -p " + networkSysctlFile); err != nil {
@@ -103,7 +104,8 @@ func bbrHandle(_ *cobra.Command, _ []string) {
 	if failed > 0 {
 		fmt.Println(Warn(fmt.Sprintf("Saved to %s, but %d setting(s) did not apply now; an old kernel or a container can refuse them | ذخیره شد، اما %d تنظیم اکنون اعمال نشد",
 			networkSysctlFile, failed, failed)))
-		return
+		return fmt.Errorf("%d sysctl setting(s) failed to apply", failed)
 	}
 	fmt.Println(Ok("Applied and saved to " + networkSysctlFile + " | اعمال و ذخیره شد"))
+	return nil
 }

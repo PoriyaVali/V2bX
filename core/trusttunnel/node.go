@@ -47,6 +47,8 @@ var (
 	// signalled: every user change after it - removing a user included - waited
 	// for the endpoint's next restart.
 	slowReadyPollInterval = 5 * time.Second
+	shutdownTermTimeout   = 10 * time.Second
+	shutdownKillTimeout   = 3 * time.Second
 )
 
 // node is one endpoint process and the state needed to talk to it.
@@ -62,13 +64,14 @@ type node struct {
 	// not truncate the same temporary file or overwrite a newer user list.
 	credentialsMu sync.Mutex
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	users   map[string]string // uuid -> password
-	closing bool
-	done    chan struct{}
-	stop    chan struct{} // closed by shutdown; wakes a restart that is waiting
-	started time.Time     // when the current process was launched
+	mu       sync.Mutex
+	cmd      *exec.Cmd
+	users    map[string]string // uuid -> password
+	closing  bool
+	done     chan struct{}
+	certDone chan struct{}
+	stop     chan struct{} // closed by shutdown; wakes a restart that is waiting
+	started  time.Time     // when the current process was launched
 	// Set once the endpoint answers on its metrics port. Until then it may not
 	// have installed its SIGHUP handler yet, and the default disposition for
 	// that signal is to terminate - so a reload sent too early kills the
@@ -96,8 +99,14 @@ func (t *TrustTunnel) binPath(name string) string {
 }
 
 func (t *TrustTunnel) AddNode(tag string, info *panel.NodeInfo, opts *conf.Options) error {
-	if info.TrustTunnel == nil {
+	if info == nil || info.TrustTunnel == nil {
 		return fmt.Errorf("trusttunnel: node %s has no trusttunnel params", tag)
+	}
+	t.mu.RLock()
+	_, exists := t.nodes[tag]
+	t.mu.RUnlock()
+	if exists {
+		return fmt.Errorf("trusttunnel: node %s already exists", tag)
 	}
 	p := info.TrustTunnel
 
@@ -127,15 +136,24 @@ func (t *TrustTunnel) AddNode(tag string, info *panel.NodeInfo, opts *conf.Optio
 		metricsPort: metricsPort,
 		users:       make(map[string]string),
 		done:        make(chan struct{}),
+		certDone:    make(chan struct{}),
 		stop:        make(chan struct{}),
 	}
 	if err := n.start(t.binPath(endpointBin)); err != nil {
 		return fmt.Errorf("trusttunnel: start %s: %w", tag, err)
 	}
 	go n.supervise(t.binPath(endpointBin))
-	go certificates.run(n.stop, n.applyCertificateUpdate)
+	go func() {
+		defer close(n.certDone)
+		certificates.run(n.stop, n.applyCertificateUpdate)
+	}()
 
 	t.mu.Lock()
+	if _, exists := t.nodes[tag]; exists {
+		t.mu.Unlock()
+		n.shutdown()
+		return fmt.Errorf("trusttunnel: node %s already exists", tag)
+	}
 	t.nodes[tag] = n
 	t.mu.Unlock()
 	return nil
@@ -146,6 +164,7 @@ func (t *TrustTunnel) DelNode(tag string) error {
 	n, ok := t.nodes[tag]
 	delete(t.nodes, tag)
 	delete(t.usersMap, tag)
+	delete(t.departed, tag)
 	t.mu.Unlock()
 
 	if ok {
@@ -190,7 +209,7 @@ func setTopLevel(path, key, value string) error {
 	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600)
 }
 
-// enableMetrics uncomments the [metrics] block the wizard writes commented out.
+// enableMetrics uncomments or updates the [metrics] block in vpn.toml.
 //
 // Without it the endpoint never opens its metrics port, and this core has no
 // way to read traffic - every subscriber would appear to use nothing at all,
@@ -203,15 +222,27 @@ func enableMetrics(path string, port int) error {
 
 	lines := strings.Split(string(raw), "\n")
 	found := false
+	inMetrics := false
+	addressSet := false
+	metricsHeaderIdx := -1
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case trimmed == "# [metrics]":
 			lines[i] = "[metrics]"
 			found = true
-		case strings.HasPrefix(trimmed, "# address = ") && found:
+			inMetrics = true
+			metricsHeaderIdx = i
+		case trimmed == "[metrics]":
+			found = true
+			inMetrics = true
+			metricsHeaderIdx = i
+		case strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "# ["):
+			inMetrics = false
+		case inMetrics && (strings.HasPrefix(trimmed, "# address =") || strings.HasPrefix(trimmed, "address =") || strings.HasPrefix(trimmed, "# address=") || strings.HasPrefix(trimmed, "address=")):
 			lines[i] = fmt.Sprintf("address = \"127.0.0.1:%d\"", port)
-		case strings.HasPrefix(trimmed, "# request_timeout_secs") && found:
+			addressSet = true
+		case inMetrics && strings.HasPrefix(trimmed, "# request_timeout_secs"):
 			lines[i] = strings.TrimPrefix(trimmed, "# ")
 		}
 	}
@@ -222,6 +253,9 @@ func enableMetrics(path string, port int) error {
 		lines = append(lines, "", "[metrics]",
 			fmt.Sprintf("address = \"127.0.0.1:%d\"", port),
 			"request_timeout_secs = 3", "")
+	} else if !addressSet && metricsHeaderIdx >= 0 {
+		addrLine := fmt.Sprintf("address = \"127.0.0.1:%d\"", port)
+		lines = append(lines[:metricsHeaderIdx+1], append([]string{addrLine}, lines[metricsHeaderIdx+1:]...)...)
 	}
 	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600)
 }
@@ -492,10 +526,18 @@ func (n *node) shutdown() {
 	}
 	select {
 	case <-n.done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(shutdownTermTimeout):
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		select {
+		case <-n.done:
+		case <-time.After(shutdownKillTimeout):
+			log.WithField("tag", n.tag).Warn("trusttunnel: endpoint did not exit promptly after SIGKILL")
+		}
+	}
+	if n.certDone != nil {
+		<-n.certDone
 	}
 }
 

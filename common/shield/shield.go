@@ -135,9 +135,10 @@ type Manager struct {
 	// The panels' addresses, always allowed: a panel checks every node's
 	// port, and a node it lists that is not running yet is a port nothing
 	// listens on. panelKey is the host list they were resolved for.
-	panelIPs []netip.Prefix
-	panelKey string
-	panelAt  time.Time
+	panelIPs   []netip.Prefix
+	panelCache map[string][]netip.Prefix
+	panelKey   string
+	panelAt    time.Time
 
 	// MDNS and connection tracking (untrack.go): untrackSafe is the most
 	// the machine allows (NAT rules, other firewalls), untrackCap the most
@@ -178,7 +179,7 @@ func newManager(cfg conf.ShieldConfig, statePath string, nft nftRunner, press fu
 	return &Manager{
 		cfg: cfg.WithDefaults(), allow: append(slices.Clone(alwaysAllowed), allow...), extraOpen: extra,
 		nft: nft, pressure: press, now: time.Now, statePath: statePath,
-		nodes: map[string]nodePort{}, dirty: true, book: newBanBook(),
+		nodes: map[string]nodePort{}, panelCache: map[string][]netip.Prefix{}, dirty: true, book: newBanBook(),
 		listeners: listeners, ufwRules: ufwRules, sshConfig: sshConfigPorts, ephemeral: ephemeralPorts,
 		legacyTables: legacyTables, nftText: nftTableText, ufwOn: ufwEnabled,
 		conntrack: func() (io.ReadCloser, error) { return os.Open("/proc/net/nf_conntrack") },
@@ -645,11 +646,16 @@ func (m *Manager) conntrackTop() string {
 		return ""
 	}
 	defer f.Close()
-	labels := map[int]string{}
+	byPort := map[int][]string{}
 	for _, n := range m.nodes {
-		if n.label != "" && !strings.Contains(labels[n.port], n.label) {
-			labels[n.port] = strings.TrimPrefix(labels[n.port]+","+n.label, ",")
+		if n.label != "" && !slices.Contains(byPort[n.port], n.label) {
+			byPort[n.port] = append(byPort[n.port], n.label)
 		}
+	}
+	labels := make(map[int]string, len(byPort))
+	for port, names := range byPort {
+		slices.Sort(names)
+		labels[port] = strings.Join(names, ",")
 	}
 	return conntrackTop(f, labels, 300000)
 }
@@ -797,7 +803,7 @@ func (m *Manager) scanPorts() {
 	}
 	other := ""
 	if mode == "auto" {
-		if ufwEnabled() {
+		if m.ufwOn() {
 			other = "ufw"
 		} else if data, err := m.nft.List("chains"); err == nil {
 			other = otherFirewall(data)
@@ -905,17 +911,21 @@ func (m *Manager) resolvePanels(now time.Time) {
 	slices.Sort(hosts)
 	hosts = slices.Compact(hosts)
 	key := strings.Join(hosts, " ")
-	if key == m.panelKey && now.Sub(m.panelAt) < resolveEvery {
+	if key == m.panelKey && !m.panelAt.IsZero() && now.Sub(m.panelAt) < resolveEvery {
 		m.mu.Unlock()
 		return
 	}
-	old, oldKey := m.panelIPs, m.panelKey
+	cached := make(map[string][]netip.Prefix, len(m.panelCache))
+	for h, ps := range m.panelCache {
+		cached[h] = slices.Clone(ps)
+	}
 	m.mu.Unlock()
 
+	nextCache := make(map[string][]netip.Prefix, len(hosts))
 	var found []netip.Prefix
 	failed := false
 	for _, h := range hosts {
-		addrs := []netip.Addr{}
+		var addrs []netip.Addr
 		if a, err := netip.ParseAddr(h); err == nil {
 			addrs = append(addrs, a)
 		} else {
@@ -924,25 +934,35 @@ func (m *Manager) resolvePanels(now time.Time) {
 			cancel()
 			if err != nil {
 				failed = true
+				if prev := cached[h]; len(prev) > 0 {
+					nextCache[h] = prev
+					found = append(found, prev...)
+				}
 				continue
 			}
 			addrs = got
 		}
+		var hostPrefixes []netip.Prefix
 		for _, a := range addrs {
 			if a = a.Unmap(); public(a) {
-				found = append(found, netip.PrefixFrom(a, a.BitLen()))
+				hostPrefixes = append(hostPrefixes, netip.PrefixFrom(a, a.BitLen()))
 			}
 		}
-	}
-	if failed && key == oldKey {
-		found = append(found, old...)
+		nextCache[h] = hostPrefixes
+		found = append(found, hostPrefixes...)
 	}
 	slices.SortFunc(found, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
 	found = slices.Compact(found)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.panelKey, m.panelAt = key, now
+	m.panelCache = nextCache
+	m.panelKey = key
+	if failed {
+		m.panelAt = time.Time{}
+	} else {
+		m.panelAt = now
+	}
 	if !slices.Equal(found, m.panelIPs) {
 		m.panelIPs, m.dirty = found, true
 		if len(found) > 0 {
@@ -1037,6 +1057,10 @@ func (m *Manager) save() {
 	}
 }
 
+// maxRestoreTimeout caps restored set-element timeouts well below nftables'
+// uint32 millisecond limit (~49.7 days).
+const maxRestoreTimeout = 30 * 24 * 3600
+
 // restore loads the saved state and gives the kernel back the trust and
 // bans it carried. Called before the loop starts.
 func (m *Manager) restore() {
@@ -1053,15 +1077,21 @@ func (m *Manager) restore() {
 		return
 	}
 	now := m.now()
+	maxKnownSecs := min(int(knownFor/time.Second), maxRestoreTimeout)
+	maxBanSecs := min(m.cfg.MaxBanHours*3600, maxRestoreTimeout)
 	trust := map[int][]netip.Addr{}
 	known := map[int][]netip.Addr{}
 	for _, t := range st.Trusted {
 		a, err := netip.ParseAddr(t.Addr)
-		if err != nil || !public(a) {
+		if err != nil {
+			continue
+		}
+		a = a.Unmap()
+		if !public(a) {
 			continue
 		}
 		a = key(a) // older versions saved whole IPv6 addresses
-		age := now.Sub(time.Unix(t.LastSeen, 0))
+		age := max(now.Sub(time.Unix(t.LastSeen, 0)), 0)
 		if age > knownFor {
 			continue
 		}
@@ -1073,21 +1103,29 @@ func (m *Manager) restore() {
 		e.knownAt, e.flushedAt = now.Unix(), now.Unix()
 		m.trusted.Store(a, e)
 		window := time.Duration(m.cfg.TrustMinutes) * time.Minute
+		maxTrustSecs := min(int(window/time.Second), maxRestoreTimeout)
 		if t.Shared {
 			window = sharedTrust
+			maxTrustSecs = min(int(sharedTrust/time.Second), maxRestoreTimeout)
 		}
 		if left := window - age; left > time.Minute {
-			trust[int(left/time.Second)] = append(trust[int(left/time.Second)], a)
+			secs := int(min(int64(left/time.Second), int64(maxTrustSecs)))
+			if secs > 0 {
+				trust[secs] = append(trust[secs], a)
+			}
 		}
 		if left := knownFor - age; left > time.Minute {
 			// Grouped by the day, not the second: fewer, larger statements.
 			secs := int(left/(24*time.Hour)+1) * int(24*time.Hour/time.Second)
-			known[secs] = append(known[secs], a)
+			secs = min(secs, maxKnownSecs)
+			if secs > 0 {
+				known[secs] = append(known[secs], a)
+			}
 		}
 	}
 	for s, o := range st.Offenses {
 		if a, err := netip.ParseAddr(s); err == nil && o != nil {
-			m.book.offenses[key(a)] = o
+			m.book.offenses[key(a.Unmap())] = o
 		}
 	}
 	bans := map[int][]netip.Addr{}
@@ -1096,25 +1134,37 @@ func (m *Manager) restore() {
 		if err != nil || !until.After(now.Add(time.Minute)) {
 			continue
 		}
-		a = key(a)
-		m.book.active[a] = until
-		secs := int(until.Sub(now) / time.Second)
+		a = key(a.Unmap())
+		secs := int(min(int64(until.Sub(now)/time.Second), int64(maxBanSecs)))
+		if secs <= 0 {
+			continue
+		}
+		m.book.active[a] = now.Add(time.Duration(secs) * time.Second)
 		bans[secs] = append(bans[secs], a)
 	}
 	var busy []netip.Addr
 	for _, s := range st.Busy {
-		if a, err := netip.ParseAddr(s); err == nil && public(a) {
-			busy = append(busy, a)
+		if a, err := netip.ParseAddr(s); err == nil {
+			a = a.Unmap()
+			if public(a) {
+				busy = append(busy, a)
+			}
 		}
 	}
 	scanners := map[int][]netip.Addr{}
 	for s, until := range st.Scanners {
 		a, err := netip.ParseAddr(s)
-		if err != nil || !public(a) || !until.After(now.Add(time.Minute)) {
+		if err != nil {
 			continue
 		}
-		secs := int(until.Sub(now) / time.Second)
-		scanners[secs] = append(scanners[secs], a)
+		a = a.Unmap()
+		if !public(a) || !until.After(now.Add(time.Minute)) {
+			continue
+		}
+		secs := int(min(int64(until.Sub(now)/time.Second), int64(maxBanSecs)))
+		if secs > 0 {
+			scanners[secs] = append(scanners[secs], a)
+		}
 	}
 	m.pendingRestore = func() string {
 		var b strings.Builder

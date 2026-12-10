@@ -47,8 +47,10 @@ var logFormatMap = map[string]zapcore.EncoderConfig{
 	},
 }
 
-// checkLimit runs the limiter for one of the user's requests and records the
-// verdict for LogTraffic, which is where hysteria lets a connection be ended.
+// checkLimit refreshes the user's online device state in the limiter for
+// active requests on an already-authenticated session. Admission itself is
+// enforced per client at Authenticate so one over-limit device cannot poison a
+// shared user flag and kill another device's session.
 //
 // A missing limiter is logged and let through. It used to be a Panic on
 // hysteria's connection goroutine, where nothing recovers it, so a client
@@ -60,10 +62,8 @@ func (l *serverLogger) checkLimit(addr net.Addr, uuid string) {
 		return
 	}
 	ip := extractIPFromAddr(addr)
-	_, reject := limiterinfo.CheckLimit(format.UserTag(l.Tag, uuid), ip, addr.Network() == "tcp", !localip.IsNodeOwned(ip))
-	if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-		userLimit.(*limiter.UserLimitInfo).OverLimit.Store(reject)
-	}
+	isTCP := addr != nil && addr.Network() == "tcp"
+	_, _ = limiterinfo.CheckLimit(format.UserTag(l.Tag, uuid), ip, isTCP, !localip.IsNodeOwned(ip))
 }
 
 func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {

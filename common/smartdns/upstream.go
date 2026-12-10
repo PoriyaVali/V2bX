@@ -166,11 +166,11 @@ func (u *upstream) exchange(ctx context.Context, query []byte) ([]byte, error) {
 			go func() { _, _ = u.udp(query) }()
 		}
 		msg, err := u.tcp(ctx, query)
-		if err == nil || u.forceTCP {
+		if err == nil || u.forceTCP || ctx.Err() != nil {
 			return msg, err
 		}
 		// TCP fails too: UDP is what is left.
-		return u.udp(query)
+		return u.udpContext(ctx, query)
 	}
 	// UDP first. TCP joins once the answer is late, and the first to answer
 	// wins; the UDP query runs to its own end either way, so that a late
@@ -232,18 +232,36 @@ func answers(query, msg []byte) bool {
 // udp asks over UDP, from a socket of its own, and records the outcome.
 func (u *upstream) udp(query []byte) ([]byte, error) {
 	start := time.Now()
-	msg, err := u.udpOnce(query, start.Add(udpTimeout))
+	msg, err := u.udpOnce(context.Background(), query, start.Add(udpTimeout))
 	u.record(err != nil, time.Since(start))
 	return msg, err
 }
 
-func (u *upstream) udpOnce(query []byte, deadline time.Time) ([]byte, error) {
-	conn, err := net.DialTimeout("udp", u.addr, udpTimeout)
+// udpContext is like udp, but honors ctx cancellation and avoids recording
+// spurious loss when the caller cancelled ctx.
+func (u *upstream) udpContext(ctx context.Context, query []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	msg, err := u.udpOnce(ctx, query, start.Add(udpTimeout))
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	u.record(err != nil, time.Since(start))
+	return msg, err
+}
+
+func (u *upstream) udpOnce(ctx context.Context, query []byte, deadline time.Time) ([]byte, error) {
+	d := net.Dialer{Deadline: deadline}
+	conn, err := d.DialContext(ctx, "udp", u.addr)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
@@ -267,6 +285,9 @@ func (u *upstream) tcp(ctx context.Context, query []byte) ([]byte, error) {
 		deadline = d
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		conn, kept := u.take()
 		if conn == nil {
 			d := net.Dialer{Deadline: deadline}
@@ -275,20 +296,25 @@ func (u *upstream) tcp(ctx context.Context, query []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
-		msg, err := roundTrip(conn, query, deadline)
+		msg, err := roundTrip(ctx, conn, query, deadline)
 		if err == nil {
 			u.keep(conn)
 			return msg, nil
 		}
 		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if !kept {
 			return nil, err
 		}
 	}
 }
 
-func roundTrip(conn net.Conn, query []byte, deadline time.Time) ([]byte, error) {
+func roundTrip(ctx context.Context, conn net.Conn, query []byte, deadline time.Time) ([]byte, error) {
 	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 	framed := make([]byte, 2+len(query))
 	binary.BigEndian.PutUint16(framed, uint16(len(query)))
 	copy(framed[2:], query)

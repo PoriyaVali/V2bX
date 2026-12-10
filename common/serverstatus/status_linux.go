@@ -5,6 +5,7 @@ package serverstatus
 import (
 	"bufio"
 	"errors"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 var (
 	cpuMu               sync.Mutex
 	lastIdle, lastTotal uint64
+	lastUsage           float64
 )
 
 func GetSystemStatus() (*SystemStatus, error) {
@@ -26,6 +28,18 @@ func GetSystemStatus() (*SystemStatus, error) {
 	mem, swap, _ := getMem()
 	disk, _ := getDisk("/")
 	return &SystemStatus{CPU: cpu, Mem: mem, Swap: swap, Disk: disk}, nil
+}
+
+func computeCPUUsage(prevIdle, prevTotal, idle, total uint64, prevUsage float64) (usage float64, updated bool) {
+	if total <= prevTotal || idle < prevIdle {
+		return prevUsage, false
+	}
+	deltaTotal := total - prevTotal
+	deltaIdle := idle - prevIdle
+	if deltaIdle > deltaTotal {
+		return prevUsage, false
+	}
+	return (1.0 - float64(deltaIdle)/float64(deltaTotal)) * 100.0, true
 }
 
 func getCPU() (float64, error) {
@@ -58,22 +72,26 @@ func getCPU() (float64, error) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	idle, total, err := read()
-	if err != nil || total == lastTotal {
+	if err != nil {
 		return 0, err
 	}
-	usage := (1.0 - float64(idle-lastIdle)/float64(total-lastTotal)) * 100.0
-	lastIdle, lastTotal = idle, total
+	usage, updated := computeCPUUsage(lastIdle, lastTotal, idle, total, lastUsage)
+	if updated {
+		lastIdle, lastTotal, lastUsage = idle, total, usage
+	}
 	return usage, nil
 }
 
-func getMem() (mem, swap MemStat, err error) {
-	f, err := os.Open("/proc/meminfo")
-	if err != nil {
-		return
+func subSat(total, avail uint64) uint64 {
+	if avail >= total {
+		return 0
 	}
-	defer f.Close()
+	return total - avail
+}
+
+func parseMeminfo(r io.Reader) (mem, swap MemStat) {
 	m := make(map[string]uint64)
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 2 {
@@ -82,8 +100,18 @@ func getMem() (mem, swap MemStat, err error) {
 		v, _ := strconv.ParseUint(fields[1], 10, 64)
 		m[strings.TrimSuffix(fields[0], ":")] = v * 1024
 	}
-	mem = MemStat{Total: m["MemTotal"], Used: m["MemTotal"] - m["MemAvailable"]}
-	swap = MemStat{Total: m["SwapTotal"], Used: m["SwapTotal"] - m["SwapFree"]}
+	mem = MemStat{Total: m["MemTotal"], Used: subSat(m["MemTotal"], m["MemAvailable"])}
+	swap = MemStat{Total: m["SwapTotal"], Used: subSat(m["SwapTotal"], m["SwapFree"])}
+	return
+}
+
+func getMem() (mem, swap MemStat, err error) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	mem, swap = parseMeminfo(f)
 	return
 }
 

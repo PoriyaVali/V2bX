@@ -56,16 +56,21 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 		SetHeader("X-Response-Format", "msgpack").
 		SetDoNotParseResponse(true).
 		Get(path)
-	if r == nil || r.RawResponse == nil {
+	if r != nil && r.RawResponse != nil && r.RawResponse.Body != nil {
+		defer r.RawResponse.Body.Close()
+	}
+	if err != nil {
+		return nil, c.checkResponse(r, path, err)
+	}
+	if r == nil || r.RawResponse == nil || r.RawResponse.Body == nil {
 		return nil, fmt.Errorf("received nil response or raw response")
 	}
-	defer r.RawResponse.Body.Close()
 
 	if r.StatusCode() == 304 {
 		return nil, ErrUserListNotModified
 	}
 
-	if err = c.checkResponse(r, path, err); err != nil {
+	if err = c.checkResponse(r, path, nil); err != nil {
 		return nil, err
 	}
 	limit := c.client.ResponseBodyLimit

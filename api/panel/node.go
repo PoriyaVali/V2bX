@@ -734,8 +734,8 @@ func anyToInt64(i interface{}) int64 {
 	case reflect.Float64, reflect.Float32:
 		return int64(reflect.ValueOf(i).Float())
 	case reflect.String:
-		v, _ := strconv.Atoi(i.(string))
-		return int64(v)
+		v, _ := strconv.ParseInt(reflect.ValueOf(i).String(), 10, 64)
+		return v
 	default:
 		return 0
 	}

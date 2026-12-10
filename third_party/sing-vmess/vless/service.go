@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -18,11 +19,15 @@ import (
 	"github.com/gofrs/uuid/v5"
 )
 
-type Service[T comparable] struct {
+type userTable[T comparable] struct {
 	userMap  map[[16]byte]T
 	userFlow map[T]string
-	logger   logger.Logger
-	handler  Handler
+}
+
+type Service[T comparable] struct {
+	users   atomic.Pointer[userTable[T]]
+	logger  logger.Logger
+	handler Handler
 }
 
 type Handler interface {
@@ -31,15 +36,20 @@ type Handler interface {
 }
 
 func NewService[T comparable](logger logger.Logger, handler Handler) *Service[T] {
-	return &Service[T]{
+	s := &Service[T]{
 		logger:  logger,
 		handler: handler,
 	}
+	s.users.Store(&userTable[T]{
+		userMap:  make(map[[16]byte]T),
+		userFlow: make(map[T]string),
+	})
+	return s
 }
 
 func (s *Service[T]) UpdateUsers(userList []T, userUUIDList []string, userFlowList []string) {
-	userMap := make(map[[16]byte]T)
-	userFlowMap := make(map[T]string)
+	userMap := make(map[[16]byte]T, len(userList))
+	userFlowMap := make(map[T]string, len(userList))
 	for i, userName := range userList {
 		userID, err := uuid.FromString(userUUIDList[i])
 		if err != nil {
@@ -48,8 +58,10 @@ func (s *Service[T]) UpdateUsers(userList []T, userUUIDList []string, userFlowLi
 		userMap[userID] = userName
 		userFlowMap[userName] = userFlowList[i]
 	}
-	s.userMap = userMap
-	s.userFlow = userFlowMap
+	s.users.Store(&userTable[T]{
+		userMap:  userMap,
+		userFlow: userFlowMap,
+	})
 }
 
 func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
@@ -57,12 +69,16 @@ func (s *Service[T]) NewConnection(ctx context.Context, conn net.Conn, source M.
 	if err != nil {
 		return err
 	}
-	user, loaded := s.userMap[request.UUID]
+	users := s.users.Load()
+	if users == nil {
+		return E.New("unknown UUID: ", uuid.FromBytesOrNil(request.UUID[:]))
+	}
+	user, loaded := users.userMap[request.UUID]
 	if !loaded {
 		return E.New("unknown UUID: ", uuid.FromBytesOrNil(request.UUID[:]))
 	}
 	ctx = auth.ContextWithUser(ctx, user)
-	userFlow := s.userFlow[user]
+	userFlow := users.userFlow[user]
 	if request.Flow == FlowVision && request.Command == vmess.NetworkUDP {
 		return E.New(FlowVision, " flow does not support UDP")
 	} else if request.Flow != userFlow {

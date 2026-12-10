@@ -7,27 +7,51 @@ import (
 
 	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/common/counter"
+	"github.com/PoriyaVali/V2bX/common/format"
+	"github.com/PoriyaVali/V2bX/common/localip"
 	vCore "github.com/PoriyaVali/V2bX/core"
+	"github.com/PoriyaVali/V2bX/limiter"
 	"github.com/apernet/hysteria/core/v2/server"
+	"go.uber.org/zap"
 )
 
 var _ server.Authenticator = &V2bX{}
 
 // V2bX authenticates the users of one node.
 type V2bX struct {
+	tag      string
+	logger   *zap.Logger
 	usersMap map[string]int // uuid -> panel UID
 	mutex    sync.RWMutex
 }
 
 func (v *V2bX) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
-	if v.uid(auth) != 0 {
-		return true, auth
+	if v.uid(auth) == 0 {
+		return false, ""
 	}
-	return false, ""
+	if v.tag != "" {
+		limiterinfo, err := limiter.GetLimiter(v.tag)
+		if err != nil {
+			if v.logger != nil {
+				v.logger.Warn("Get limiter error", zap.String("tag", v.tag), zap.Error(err))
+			}
+		} else {
+			ip := extractIPFromAddr(addr)
+			isTCP := addr != nil && addr.Network() == "tcp"
+			_, reject := limiterinfo.CheckLimit(format.UserTag(v.tag, auth), ip, isTCP, !localip.IsNodeOwned(ip))
+			if reject {
+				return false, ""
+			}
+		}
+	}
+	return true, auth
 }
 
 // uid returns the user's panel id, or 0 for someone not on the node.
 func (v *V2bX) uid(uuid string) int {
+	if v == nil {
+		return 0
+	}
 	v.mutex.RLock()
 	defer v.mutex.RUnlock()
 	return v.usersMap[uuid]
@@ -80,6 +104,10 @@ func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTra
 		return nil, nil
 	}
 	hook := n.TrafficLogger.(*HookServer)
+	return drainHookTraffic(hook, tag, n.Auth, reset, true), nil
+}
+
+func drainHookTraffic(hook *HookServer, tag string, auth *V2bX, reset, respectMin bool) []panel.UserTraffic {
 	var trafficSlice []panel.UserTraffic
 	// Removed users, whatever the node's reporting threshold: they will not
 	// add to what they ran up.
@@ -88,16 +116,19 @@ func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTra
 	}
 	v, ok := hook.Counter.Load(tag)
 	if !ok {
-		return trafficSlice, nil
+		return trafficSlice
 	}
-	min := hook.reportMin.Load()
+	var min int64
+	if respectMin {
+		min = hook.reportMin.Load()
+	}
 	v.(*counter.TrafficCounter).Counters.Range(func(key, value interface{}) bool {
 		uuid := key.(string)
 		traffic := value.(*counter.TrafficStorage)
 		if traffic.UpCounter.Load()+traffic.DownCounter.Load() <= min {
 			return true
 		}
-		uid := n.Auth.uid(uuid)
+		uid := auth.uid(uuid)
 		if uid == 0 {
 			// Not (or not yet) on this node: right after a reload the users
 			// are added a moment after the node. Leave the bytes for the next
@@ -126,5 +157,5 @@ func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTra
 		})
 		return true
 	})
-	return trafficSlice, nil
+	return trafficSlice
 }

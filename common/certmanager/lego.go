@@ -313,19 +313,19 @@ func (l *Lego) writeCert(certificates *certificate.Resource) error {
 	if _, err := validateCertificatePair(pair, l.config.CertDomain); err != nil {
 		return fmt.Errorf("invalid certificate replacement: %w", err)
 	}
-	err = checkPath(l.config.CertFile)
+	certPath := l.parseParams(l.config.CertFile)
+	keyPath := l.parseParams(l.config.KeyFile)
+	err = checkPath(certPath)
 	if err != nil {
 		return fmt.Errorf("check path error: %s", err)
 	}
-	err = checkPath(l.config.KeyFile)
+	err = checkPath(keyPath)
 	if err != nil {
 		return fmt.Errorf("check path error: %s", err)
 	}
 	// 0600: the certificate's private key. It was written readable by every
 	// account on the machine. WriteFile keeps the mode of a file that already
 	// exists, so a key written before this is tightened too.
-	keyPath := l.parseParams(l.config.KeyFile)
-	certPath := l.parseParams(l.config.CertFile)
 	keyAbs, err := filepath.Abs(keyPath)
 	if err != nil {
 		return err

@@ -2,6 +2,7 @@ package xray
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"os"
 	"strconv"
@@ -30,8 +31,15 @@ func updateDNSConfig(node *panel.NodeInfo) (err error) {
 			Tag: "dns_inbound",
 		}
 		for _, value := range node.RawDNS.DNSMap {
-			address := value["address"].(string)
-			if strings.Contains(address, ":") && !strings.Contains(address, "/") {
+			address, ok := value["address"].(string)
+			if !ok || address == "" {
+				return fmt.Errorf("dns server address must be a non-empty string")
+			}
+			entry := make(map[string]interface{}, len(value)+1)
+			for k, v := range value {
+				entry[k] = v
+			}
+			if strings.Contains(address, ":") && !strings.Contains(address, "/") && net.ParseIP(address) == nil {
 				host, port, err := net.SplitHostPort(address)
 				if err != nil {
 					return err
@@ -40,11 +48,10 @@ func updateDNSConfig(node *panel.NodeInfo) (err error) {
 				if port, err := strconv.ParseUint(port, 10, 16); err == nil {
 					uint16Port = uint16(port)
 				}
-				value["address"] = host
-				value["port"] = uint16Port
+				entry["address"] = host
+				entry["port"] = uint16Port
 			}
-			dnsConfig.Servers = append(dnsConfig.Servers, value)
-
+			dnsConfig.Servers = append(dnsConfig.Servers, entry)
 		}
 		dnsConfigJSON, err := json.MarshalIndent(dnsConfig, "", "  ")
 		if err != nil {
