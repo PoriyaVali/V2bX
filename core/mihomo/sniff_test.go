@@ -89,7 +89,7 @@ func sniffedDomain(packets [][]byte) string {
 func TestSniffedDomainAndProtocolRulesApplyToTCP(t *testing.T) {
 	hello := tlsClientHello(t, "blocked.example")
 	torrent := append([]byte("\x13BitTorrent protocol"), make([]byte, 48)...)
-	for _, protocol := range (&Core{}).Protocols() {
+	for _, protocol := range nativeProtocols() {
 		t.Run(protocol, func(t *testing.T) {
 			c, info, _ := fixture(t, protocol, []panel.UserInfo{subscriber})
 			n, _ := c.get(t.Name())

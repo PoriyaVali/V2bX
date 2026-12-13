@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/common/tlscert"
 	A "github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/auth"
@@ -156,7 +157,17 @@ func (n *node) buildServer(users map[string]*user) (*managedServer, error) {
 	if len(actual) == 0 {
 		actual = map[string]*user{"validation": {id: 1, uuid: "d7407d92-d2ec-4faa-94df-e93f715b7fbc", name: "validation", password: "validation"}}
 	}
-	switch n.info.Type {
+	protocol := n.info.Type
+	if e := n.info.Mihomo.ValidateGateway(protocol); e != nil {
+		return nil, e
+	}
+	if panel.GatewayType(protocol) != "" {
+		if n.info.Security != panel.Tls || sock.certificate == nil {
+			return nil, errors.New("gateway requires a TLS certificate")
+		}
+		protocol = "socks5"
+	}
+	switch protocol {
 	case "http":
 		addr := net.JoinHostPort(ip, base.Port)
 		a := newLiveAuth(users)

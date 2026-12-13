@@ -58,13 +58,14 @@ type NodeInfo struct {
 // MihomoNode carries server-side settings for managed protocol nodes.
 // Client private keys and outgoing proxy settings are not server credentials.
 type MihomoNode struct {
-	ZeroRTT              bool   `json:"zero_rtt"`
-	CWND                 int    `json:"cwnd"`
-	BBRProfile           string `json:"bbr_profile"`
-	ReceiveWindowConn    int    `json:"recv_window_conn"`
-	ReceiveWindow        int    `json:"recv_window"`
-	DisableMTUDiscovery  bool   `json:"disable_mtu_discovery"`
-	MaxDatagramFrameSize int    `json:"max_datagram_frame_size"`
+	Gateway              map[string]any `json:"gateway,omitempty"`
+	ZeroRTT              bool           `json:"zero_rtt"`
+	CWND                 int            `json:"cwnd"`
+	BBRProfile           string         `json:"bbr_profile"`
+	ReceiveWindowConn    int            `json:"recv_window_conn"`
+	ReceiveWindow        int            `json:"recv_window"`
+	DisableMTUDiscovery  bool           `json:"disable_mtu_discovery"`
+	MaxDatagramFrameSize int            `json:"max_datagram_frame_size"`
 
 	CommonNode
 	TLS                  bool     `json:"tls"`
@@ -461,10 +462,13 @@ func (c *Client) GetNodeInfoContext(ctx context.Context) (node *NodeInfo, err er
 	// parse protocol params
 	var cm *CommonNode
 	switch nodeType {
-	case "http", "socks5", "mieru", "shadowquic", "sudoku", "snell":
+	case "http", "socks5", "mieru", "shadowquic", "sudoku", "snell", "wireguard", "gostrelay", "ssh", "openvpn", "tailscale", "zerotier", "easytier":
 		rsp := &MihomoNode{}
 		if err = json.Unmarshal(r.Body(), rsp); err != nil {
 			return nil, fmt.Errorf("decode Mihomo server settings: %w", err)
+		}
+		if err = rsp.ValidateGateway(nodeType); err != nil {
+			return nil, err
 		}
 		cm = &rsp.CommonNode
 		node.Mihomo = rsp

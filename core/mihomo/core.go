@@ -42,8 +42,9 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 	setLogLevel(level)
 	return &Core{nodes: make(map[string]*node), config: cfg}, nil
 }
-func (*Core) Type() string { return "mihomo" }
-func (*Core) Protocols() []string {
+func (*Core) Type() string        { return "mihomo" }
+func (*Core) Protocols() []string { return append(nativeProtocols(), panel.GatewayTypes()...) }
+func nativeProtocols() []string {
 	return []string{"http", "socks5", "mieru", "shadowquic", "sudoku", "snell", "vmess", "vless", "trojan", "tuic", "hysteria2", "anytls", "trusttunnel"}
 }
 func (*Core) Start() error { return nil }

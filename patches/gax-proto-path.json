@@ -1,0 +1,16 @@
+{
+  "module": "github.com/googleapis/gax-go/v2",
+  "module_path": "github.com/googleapis/gax-go/v2",
+  "version": "v2.21.0",
+  "module_sum": "h1:h45NjjzEO3faG9Lg/cFrBh2PgegVVgzqKzuZl/wMbiI=",
+  "go_mod_sum": "h1:But/NJU6TnZsrLai/xBAQLLz+Hc7fHZJt/hsCz3Fih4=",
+  "patch": "gax-proto-path.patch",
+  "patch_sha256": "181f6819be550ce9b415198dcb46b417e9910e911f7952c0cb58c9712ea771f0",
+  "files": [
+    {
+      "path": "apierror/internal/proto/error.pb.go",
+      "base_sha256": "9818652813df68720ba498a3e4731ff7eeadb1ca94b4df4e5d2b28df9b03faa3",
+      "patched_sha256": "d7688a78ba1f801e68871771ab7ae31147602aea1d8c649e4874eaae74f0df8e"
+    }
+  ]
+}

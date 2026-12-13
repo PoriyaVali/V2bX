@@ -180,6 +180,20 @@ func (n *node) destination(ctx context.Context, m *C.Metadata) (string, error) {
 // for a host name, an unreachable address family delays the other one by
 // 300 ms instead of failing the connection.
 func (n *node) dialTCP(ctx context.Context, ips []netip.Addr, port uint16) (net.Conn, error) {
+	if n.gateway != nil {
+		// Keep the address checked by destinations. Never fall back to a
+		// direct connection (or resolve the original name a second time).
+		for _, ip := range ips {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			c, e := n.gateway.DialContext(ctx, &C.Metadata{NetWork: C.TCP, DstIP: ip, DstPort: port})
+			if e == nil {
+				return c, nil
+			}
+		}
+		return nil, errGatewayDial
+	}
 	d, e := n.dialer("tcp")
 	if e != nil {
 		return nil, e
@@ -475,11 +489,7 @@ func (n *node) connectUDP(f *udpFlow) error {
 	if e != nil {
 		return e
 	}
-	d, e := n.dialer("udp")
-	if e != nil {
-		return e
-	}
-	c, e := d.DialContext(ctx, "udp", addr)
+	c, e := n.dialUDP(ctx, addr)
 	if e != nil {
 		return e
 	}

@@ -1,0 +1,14 @@
+--- a/apierror/internal/proto/error.pb.go
++++ b/apierror/internal/proto/error.pb.go
+@@ -168,9 +168,9 @@
+ 
+ const file_error_proto_rawDesc = "" +
+ 	"\n" +
+-	"\verror.proto\x12\x05error\x1a\x19google/protobuf/any.proto\x1a\x15google/rpc/code.proto\"\xc5\x01\n" +
++	"\x0fgax/error.proto\x12\x05gaxpb\x1a\x19google/protobuf/any.proto\x1a\x15google/rpc/code.proto\"\xc5\x01\n" +
+ 	"\x05Error\x12)\n" +
+-	"\x05error\x18\x01 \x01(\v2\x13.error.Error.StatusR\x05error\x1a\x90\x01\n" +
++	"\x05error\x18\x01 \x01(\v2\x13.gaxpb.Error.StatusR\x05error\x1a\x90\x01\n" +
+ 	"\x06Status\x12\x12\n" +
+ 	"\x04code\x18\x01 \x01(\x05R\x04code\x12\x18\n" +
+ 	"\amessage\x18\x02 \x01(\tR\amessage\x12(\n" +

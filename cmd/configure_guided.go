@@ -25,7 +25,7 @@ var setupCoreProtocols = map[string][]string{
 	"hysteria2":   {"hysteria"},
 	"mdns":        {"mdns"},
 	"trusttunnel": {"trusttunnel"},
-	"mihomo":      {"http", "socks5", "mieru", "shadowquic", "sudoku", "snell", "vmess", "vless", "trojan", "tuic", "hysteria2", "anytls", "trusttunnel"},
+	"mihomo":      append([]string{"http", "socks5", "mieru", "shadowquic", "sudoku", "snell", "vmess", "vless", "trojan", "tuic", "hysteria2", "anytls", "trusttunnel"}, panel.GatewayTypes()...),
 }
 
 // setupCoreTransports are the VLESS and VMess transports each core serves.
@@ -91,6 +91,9 @@ func setupCoreSupports(core, protocol string) bool {
 }
 
 func validateSetupCore(core string, info *panel.NodeInfo) error {
+	if e := info.Mihomo.ValidateGateway(info.Type); e != nil {
+		return e
+	}
 	if !setupCoreSupports(core, info.Type) {
 		return fmt.Errorf("%s core cannot serve %s", core, info.Type)
 	}
@@ -123,7 +126,7 @@ func resolveSetupCore(core string, info *panel.NodeInfo) string {
 	if core != "auto" {
 		return core
 	}
-	if info.Type == "http" || info.Type == "socks5" || info.Type == "mieru" || info.Type == "shadowquic" || info.Type == "sudoku" || info.Type == "snell" {
+	if panel.GatewayType(info.Type) != "" || info.Type == "http" || info.Type == "socks5" || info.Type == "mieru" || info.Type == "shadowquic" || info.Type == "sudoku" || info.Type == "snell" {
 		return "mihomo"
 	}
 	if info.Type == "mdns" || info.Type == "trusttunnel" {
