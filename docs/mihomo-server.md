@@ -83,8 +83,8 @@ To exercise the panel contract across repositories, point
 `IRBOARD_GATEWAY_CONTRACT_DIR` at a private temporary directory, run
 Irboard's `MihomoNodesTest::testGatewayPayloadsAndSubscriberIsolation`, then
 run `go test -tags with_gvisor ./core/mihomo -run Gateway` with that directory
-and the prepared module graph. Fixtures use fictional credentials. The SSH
-and GOST tests exchange payloads with local test peers.
+and the prepared module graph. Fixtures use fictional credentials. The SSH,
+WireGuard and GOST tests exchange payloads with local test peers.
 
 ### Sudoku
 
