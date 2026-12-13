@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare verified local TLS dependency patches without changing go.mod/go.sum.
+"""Prepare verified local TLS and protobuf dependency patches without changing go.mod/go.sum.
 
 Run from any directory; pass --go when the pinned toolchain is not on PATH.
 The default is offline. Use the returned audit.mod with Go commands run from
@@ -25,7 +25,7 @@ from typing import Any
 
 
 SCHEMA = 1
-METADATA = ("xray-tls-lifecycle.json", "sing-box-tls-lifecycle.json")
+METADATA = ("xray-tls-lifecycle.json", "sing-box-tls-lifecycle.json", "gax-proto-path.json")
 
 
 class PreparationError(Exception):
@@ -264,7 +264,8 @@ def verify_pin(graph: dict[str, Any], metadata: dict[str, Any]) -> None:
     module_path = metadata["module_path"]
     matching = [item for item in graph.get("Replace") or [] if item["Old"]["Path"] == module_path and item["Old"].get("Version") in (None, "", required.get(module_path))]
     matching.sort(key=lambda item: bool(item["Old"].get("Version")))
-    if not matching or matching[-1]["New"] != {"Path": metadata["module"], "Version": metadata["version"]}:
+    effective = matching[-1]["New"] if matching else {"Path": module_path, "Version": required.get(module_path)}
+    if effective != {"Path": metadata["module"], "Version": metadata["version"]}:
         raise PreparationError(f"Patch metadata does not match the normal go.mod pin: {module_path}")
 
 

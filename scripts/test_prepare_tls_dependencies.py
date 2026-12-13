@@ -141,6 +141,14 @@ class PreparationSafetyTest(unittest.TestCase):
         self.assertIn(f"-replace=example.com/protocol={third_party.as_posix()}", flags)
         self.assertIn(f"-replace=example.com/core={prepared.as_posix()}", flags)
 
+    def test_unreplaced_module_must_match_required_pin(self):
+        graph = {"Require": [{"Path": "example.com/lib", "Version": "v1.0.0"}]}
+        metadata = {"module_path": "example.com/lib", "module": "example.com/lib", "version": "v1.0.0"}
+        prep.verify_pin(graph, metadata)
+        metadata["version"] = "v1.0.1"
+        with self.assertRaises(prep.PreparationError):
+            prep.verify_pin(graph, metadata)
+
     def test_metadata_must_match_effective_normal_graph_pin(self):
         graph = {"Require": [{"Path": "example.com/core", "Version": "v1.0.0"}], "Replace": [{"Old": {"Path": "example.com/core"}, "New": {"Path": "example.com/fork", "Version": "v2.0.0"}}, {"Old": {"Path": "example.com/core", "Version": "v1.0.0"}, "New": {"Path": "example.com/fork", "Version": "v3.0.0"}}]}
         metadata = {"module_path": "example.com/core", "module": "example.com/fork", "version": "v3.0.0"}

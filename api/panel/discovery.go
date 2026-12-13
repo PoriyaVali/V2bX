@@ -44,6 +44,10 @@ func DiscoverNodeConfigs(ctx context.Context, config conf.ApiConfig, types []str
 				failures[i] = ctx.Err()
 				return
 			}
+			if GatewayType(protocol) != "" && !secureGatewayPanel(config.APIHost) {
+				declined[i] = "an HTTPS panel is required for gateway nodes"
+				return
+			}
 			candidate := config
 			candidate.NodeType = protocol
 			client, err := New(&candidate)

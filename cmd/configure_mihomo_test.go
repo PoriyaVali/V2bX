@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,17 @@ func TestMihomoSetupCoreSelection(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	for _, protocol := range []string{"wireguard", "ssh", "ssr", "gostrelay", "masque", "openvpn", "tailscale", "zerotier", "easytier"} {
+	for _, protocol := range panel.GatewayTypes() {
+		info := &panel.NodeInfo{Type: protocol, Security: panel.Tls}
+		if validateSetupCore("mihomo", info) == nil {
+			t.Fatalf("unmanaged %s allowed", protocol)
+		}
+		info.Mihomo = &panel.MihomoNode{TLS: true, Username: "{{uuid}}", Password: "{{uuid}}", Gateway: map[string]any{"type": panel.GatewayType(protocol)}}
+		if resolveSetupCore("auto", info) != "mihomo" || validateSetupCore("mihomo", info) != nil {
+			t.Fatalf("%s gateway not recognized", protocol)
+		}
+	}
+	for _, protocol := range []string{"ssr", "masque"} {
 		if setupCoreSupports("mihomo", protocol) {
 			t.Fatalf("client-only protocol %s advertised as a managed server", protocol)
 		}
@@ -94,5 +105,35 @@ func TestGuidedNamesTheCoreOfANodeOnAnotherCore(t *testing.T) {
 	}
 	if !strings.Contains(text, "ID 1 is a mieru node: choose core 6 (mihomo)") {
 		t.Fatalf("the wizard did not name the Mihomo core: %s", text)
+	}
+}
+
+func TestGatewaySetupUsesPublicEndpointAndKeepsSecretsOutOfConfig(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		typ := r.URL.Query().Get("node_type")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"server_port":4443,"host":"edge.example.org","username":"{{uuid}}","password":"{{uuid}}","tls":true,"gateway":{"type":%q,"password":"provider-secret"},"base_config":{"push_interval":60,"pull_interval":60}}`, panel.GatewayType(typ))
+	}))
+	defer srv.Close()
+	for _, typ := range panel.GatewayTypes() {
+		t.Run(typ, func(t *testing.T) {
+			opt := configureOptions{panel: srv.URL, nodes: typ + ":1", core: "auto", certMode: "auto", listen: "127.0.0.1", output: filepath.Join(t.TempDir(), "config.json")}
+			config, summary, e := buildPanelConfig(opt, "panel-key", nil)
+			if e != nil {
+				t.Fatal(e)
+			}
+			data, e := json.Marshal(config)
+			if e != nil || strings.Contains(string(data)+strings.Join(summary, " "), "provider-secret") {
+				t.Fatal("upstream secret in generated config or summary")
+			}
+			for _, expected := range []string{"edge.example.org", `"NodeType":"` + typ + `"`, `"Core":"mihomo"`} {
+				if !strings.Contains(string(data), expected) {
+					t.Fatalf("missing %s", expected)
+				}
+			}
+		})
+	}
+	if _, e := panel.New(&conf.ApiConfig{APIHost: "http://panel.example.org", NodeType: "ssh", NodeID: 1}); e == nil {
+		t.Fatal("cleartext remote panel allowed")
 	}
 }

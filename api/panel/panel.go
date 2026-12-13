@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -97,7 +98,15 @@ func New(c *conf.ApiConfig) (*Client, error) {
 		"trusttunnel",
 		"vless":
 	default:
-		return nil, fmt.Errorf("unsupported Node type: %s", c.NodeType)
+		if GatewayType(c.NodeType) == "" {
+			return nil, fmt.Errorf("unsupported Node type: %s", c.NodeType)
+		}
+		if !secureGatewayPanel(c.APIHost) {
+			return nil, errors.New("gateways require an HTTPS panel URL or loopback")
+		}
+		client.GetClient().CheckRedirect = func(*http.Request, []*http.Request) error {
+			return errors.New("use the final HTTPS panel URL for gateway nodes")
+		}
 	}
 	// set params
 	client.SetQueryParams(map[string]string{

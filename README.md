@@ -165,7 +165,10 @@ systemctl enable --now V2bX
 
 ```bash
 git clone https://github.com/PoriyaVali/V2bX.git && cd V2bX
-GOEXPERIMENT=jsonv2 go build -v -o V2bX \
+mkdir -p .dart_tool
+python3 scripts/prepare_tls_dependencies.py --allow-download > .dart_tool/prepared.json
+MODFILE=$(python3 -c 'import json; print(json.load(open(".dart_tool/prepared.json"))["audit_mod"])')
+GOEXPERIMENT=jsonv2 go build -mod=readonly -modfile="$MODFILE" -v -o V2bX \
   -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor mdns trusttunnel mihomo" \
   -trimpath -ldflags "-s -w -buildid="
 ```
@@ -214,7 +217,7 @@ GOEXPERIMENT=jsonv2 go build -v -o V2bX \
 |---|---|---|---|
 | **Xray** | xray-core | VLESS · VMess · Trojan · Shadowsocks | XHTTP، mKCP، رمزنگاری VLESS، و VLESS یا Trojan روی TCP + TLS |
 | **Sing** | sing-box | VLESS · VMess · Trojan · Shadowsocks · Hysteria · Hysteria2 · TUIC · AnyTLS | بیشتر نودها |
-| **Mihomo** | mihomo | ۱۳ پروتکل، از جمله HTTP · SOCKS5 · Mieru · ShadowQUIC · Sudoku · Snell | پروتکل‌هایی که فقط Mihomo دارد |
+| **Mihomo** | mihomo | ۱۳ ورودی و ۷ سرویس قابل استفاده از راه درگاه TLS | پروتکل‌هایی که فقط Mihomo دارد |
 | **Hysteria2** | سرور رسمی Hysteria2 | Hysteria2 | هیچ‌وقت؛ خودتان باید انتخابش کنید |
 | **mdns** | MasterDnsVPN | تونل DNS | نودهای mdns |
 | **TrustTunnel** | endpoint رسمی TrustTunnel، به‌صورت برنامهٔ جدا | TrustTunnel | نودهای TrustTunnel |
@@ -310,6 +313,7 @@ flowchart TD
 
 - **هستهٔ Mihomo:** پروتکل‌های HTTP، SOCKS5، Mieru، ShadowQUIC، Sudoku و Snell کاربران را درجا تغییر می‌دهند. پروتکل‌های دیگرش، از جمله TrustTunnel روی Mihomo، با هر تغییر در فهرست کاربران listener نود را از نو می‌سازند و همهٔ کاربران آن نود دوباره وصل می‌شوند.
 - **هستهٔ TrustTunnel:** endpoint رسمی با کتابخانهٔ C سیستم resolve می‌کند. اگر هنگام شروع آن UDP خراب تشخیص داده شده باشد، DNS هوشمند فقط آن را به پرسیدن با TCP وامی‌دارد.
+- **درگاه V2bX** برای WireGuard، GOST Relay، SSH، OpenVPN، Tailscale / Headscale، ZeroTier و EasyTier در دسترس است. پنل برای هر کاربر اتصال SOCKS5 با TLS می‌سازد و نود از سرویس انتخابی به عنوان خروجی استفاده می‌کند. سرویس بیرونی و مجوز آن را از قبل آماده کنید. برای ساخت از سورس، مرحلهٔ آماده‌سازی وابستگی‌ها در دستور بالا ضروری است.
 - **جزئیات** هستهٔ Mihomo در [راهنمای Mihomo](docs/mihomo-server.md) است.
 
 ### ۶. نکات mdns

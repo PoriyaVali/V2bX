@@ -284,7 +284,7 @@ func await(t *testing.T, f func() bool) {
 }
 
 func TestForkServerRoundTripsAndRevocation(t *testing.T) {
-	for _, protocol := range (&Core{}).Protocols() {
+	for _, protocol := range nativeProtocols() {
 		t.Run(protocol, func(t *testing.T) {
 			c, info, _ := fixture(t, protocol, []panel.UserInfo{subscriber})
 			tag := t.Name()

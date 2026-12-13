@@ -74,6 +74,8 @@ type udpJob struct {
 	generation uint64
 }
 type node struct {
+	gateway     C.Proxy
+	gatewayUDP  bool
 	queuedBytes atomic.Int64
 	changeMu    sync.Mutex // membership and listener replacement
 	mu          sync.Mutex // short admission/accounting lock; never held during network IO
@@ -144,6 +146,12 @@ func newNode(tag string, info *panel.NodeInfo, opt *conf.Options, cfg conf.Mihom
 		cancel()
 		return nil, e
 	}
+	if panel.GatewayType(info.Type) != "" {
+		if e := n.configureGateway(); e != nil {
+			cancel()
+			return nil, e
+		}
+	}
 	n.workers.Add(1)
 	go n.udpWorker()
 	return n, nil
@@ -212,7 +220,7 @@ func (n *node) makeUser(u panel.UserInfo) (*user, error) {
 	if name == "" || password == "" || strings.Contains(name, "{{") || strings.Contains(password, "{{") {
 		return nil, errors.New("invalid credential template")
 	}
-	if n.info.Type == "socks5" && (len(name) > 255 || len(password) > 255) {
+	if (n.info.Type == "socks5" || n.gateway != nil) && (len(name) > 255 || len(password) > 255) {
 		return nil, errors.New("SOCKS credentials exceed 255 bytes")
 	}
 	return &user{id: u.Id, uuid: u.Uuid, name: name, password: password, devices: map[string]*counter.TrafficStorage{}}, nil
@@ -464,6 +472,9 @@ func (n *node) close() error {
 	}
 	n.awaitFlows(flows)
 	n.workers.Wait()
+	if n.gateway != nil {
+		err = errors.Join(err, n.gateway.Close())
+	}
 	_ = n.cover.Close()
 	return err
 }

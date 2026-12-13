@@ -41,6 +41,51 @@ SSR, WireGuard, GOST Relay, SSH, MASQUE, OpenVPN, Tailscale, ZeroTier, EasyTier,
 or Hysteria v1 servers. This fork's Shadowsocks listener uses one server key
 and is not exposed as a separately billable multi-user node.
 
+### Managed TLS gateways
+
+With a compatible Irboard panel, `wireguard`, `gostrelay`, `ssh`, `openvpn`,
+`tailscale` (including Headscale), `zerotier` and `easytier` can each provide
+one fixed Mihomo **outbound** behind an authenticated SOCKS5/TLS listener.
+Select gateway mode on a standalone panel node. Existing direct profiles
+remain external and return HTTP 501 from the config endpoint.
+
+Use the original type and panel ID. For example, with a private API key file
+and a gateway domain already pointing at this server, run
+
+```sh
+V2bX configure --panel https://panel.example.org --nodes ssh:1 --core mihomo \
+  --api-key-file /etc/V2bX/panel.key --output /etc/V2bX/irboard-ssh-1.json
+```
+
+Review and activate the generated config. The public gateway host supplies
+the certificate domain. Use a unique listening port per node. The server
+fetches the upstream profile via the authenticated panel API over HTTPS
+(loopback HTTP is supported for local testing). Keep the panel key private.
+Both subscriber credentials derive from the subscriber UUID. Access changes,
+session termination, limits and byte reports use the node's original
+namespace. The generated config and subscription omit upstream credentials.
+
+* Prepare provider credentials, routes and overlay authorizations externally.
+  Pin the verified SSH host key. Use an HTTPS control URL for Headscale.
+  Enable an exit node or route on the overlay if internet access is required.
+  The node keeps overlay state under a per-node directory in Mihomo's home.
+  EasyTier requires outbound peers and runs without incoming listeners.
+* Connections use destinations checked by the existing rules. The default
+  private-destination policy still applies to private network addresses.
+  An upstream failure closes the flow. There is no direct retry.
+* SSH provides TCP only. Other adapters can use authenticated SOCKS5 UDP
+  associations if enabled. TLS protects the TCP channel. UDP datagrams use
+  separate relay ports and travel outside TLS. Disable UDP if unsuitable.
+* A listener can pass a login check before an overlay has joined. Verify
+  actual upstream connectivity before publishing a new node.
+
+To exercise the panel contract across repositories, point
+`IRBOARD_GATEWAY_CONTRACT_DIR` at a private temporary directory, run
+Irboard's `MihomoNodesTest::testGatewayPayloadsAndSubscriberIsolation`, then
+run `go test -tags with_gvisor ./core/mihomo -run Gateway` with that directory
+and the prepared module graph. Fixtures use fictional credentials. The SSH,
+WireGuard and GOST tests exchange payloads with local test peers.
+
 ### Sudoku
 
 A Sudoku server derives its obfuscation tables and AEAD keys from a public key,
@@ -86,12 +131,17 @@ and Mihomo (v1.19.33 and this fork) do. Versions 3 to 5 carry UDP.
 
 Build with the `mihomo` tag in addition to other desired cores. Docker and
 release builds include it. The fork root and its patched smux submodule are pinned to the same commit;
-Go does not inherit replacements from dependencies. The usual TLS dependency
-preparation still applies:
+Go does not inherit replacements from dependencies. Use the prepared dependency graph for every build. It applies the TLS
+repairs and resolves a protobuf registration conflict between EasyTier and
+Google GAX. Include `with_gvisor` to enable Tailscale.
 
 ```sh
-python3 scripts/prepare_tls_dependencies.py --allow-download
-# Use the returned audit_mod for go build/test, as in the CI workflow.
+mkdir -p .dart_tool
+python3 scripts/prepare_tls_dependencies.py --allow-download > .dart_tool/prepared.json
+MODFILE=$(python3 -c 'import json; print(json.load(open(".dart_tool/prepared.json"))["audit_mod"])')
+export GOFLAGS="-mod=readonly -modfile=$MODFILE"
+export GOEXPERIMENT=jsonv2
+go build -tags 'mihomo with_gvisor' -o V2bX ./
 ```
 
 An example configuration (replace placeholders locally):

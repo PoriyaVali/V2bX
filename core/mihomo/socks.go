@@ -69,6 +69,9 @@ func (n *node) socksConn(c net.Conn, sockets *socketFactory, t C.Tunnel, authent
 		if cmd != S.CmdUDPAssociate {
 			return c.LocalAddr(), nil
 		}
+		if n.gateway != nil && !n.gatewayUDP {
+			return nil, errors.New("gateway UDP disabled")
+		}
 		// The relay port belongs to this authenticated TCP association. It is never
 		// the unauthenticated shared UDP port in a conventional SOCKS listener.
 		nt := t.(*nodeTunnel)
