@@ -130,21 +130,168 @@ var decoyTemplates = []decoyTemplate{
 		},
 		footer: "Workshop visits by arrangement.",
 	},
+	{
+		title:   "Harbor Tide Log",
+		tagline: "Rowing schedules, wind bearings and seasonal water notes.",
+		sections: []string{
+			"Reading slack water before the morning launch",
+			"Oarlock maintenance after salt spray",
+			"Autumn fog markers along the outer channel",
+		},
+		footer: "Kept by the boathouse volunteers.",
+	},
+	{
+		title:   "Kiln & Slip",
+		tagline: "Stoneware glazes, firing curves and studio records.",
+		sections: []string{
+			"Testing iron-rich clay at cone six",
+			"Cooling schedules for matte surfaces",
+			"Reclaiming trimmings without a pugmill",
+		},
+		footer: "Studio archive. Open Saturdays by notice.",
+	},
+	{
+		title:   "Calibre Bench",
+		tagline: "Mechanical watch servicing and small-parts restoration.",
+		sections: []string{
+			"Oiling pallet jewels under low magnification",
+			"Checking amplitude across six positions",
+			"When a worn mainspring is worth replacing",
+		},
+		footer: "Bench notes from a one-person repair shop.",
+	},
+	{
+		title:   "Cedar & Spruce Luthier",
+		tagline: "Acoustic bracing, setup logs and timber seasoning.",
+		sections: []string{
+			"Tap-tuning a spruce soundboard in winter humidity",
+			"Compensating a bone saddle for lighter strings",
+			"Shellac french polish over open-pore walnut",
+		},
+		footer: "Built slowly in small batches.",
+	},
+	{
+		title:   "Mercator Field Index",
+		tagline: "Footpath surveys, elevation notes and paper maps.",
+		sections: []string{
+			"Cross-checking ridge bearings without a signal",
+			"Folding waterproof sheets for wet weather",
+			"Seasonal stream crossings on the north loop",
+		},
+		footer: "Survey notes revised each spring.",
+	},
+	{
+		title:   "Foundry & Kerning",
+		tagline: "Type specimens, optical sizes and editorial layout.",
+		sections: []string{
+			"Setting tabular figures in narrow schedules",
+			"Spacing small caps so they breathe on screen",
+			"Notes on dark-on-light contrast ratios",
+		},
+		footer: "Independent type studies.",
+	},
+	{
+		title:   "Watershed Almanac",
+		tagline: "Local rainfall gauges, soil moisture and creek levels.",
+		sections: []string{
+			"Calibrating a manual rain gauge after frost",
+			"Comparing spring runoff across five dry years",
+			"Mulch depth and summer retention measurements",
+		},
+		footer: "Community observations, recorded weekly.",
+	},
+	{
+		title:   "Hearth & Loom",
+		tagline: "Natural dye baths, wool weights and weaving drafts.",
+		sections: []string{
+			"Mordanting raw fleece at low simmer",
+			"Balancing warp tension on a table loom",
+			"Colorfastness tests on walnut hulls",
+		},
+		footer: "Textile notebook. Static pages only.",
+	},
 }
 
-// pickDecoy derives stable content from a trusted domain or node identity.
-func pickDecoy(seed string) (decoyTemplate, string, time.Time) {
+type decoyPalette struct {
+	bg, fg, muted, border, link string
+}
+
+type decoyProfile struct {
+	tpl          decoyTemplate
+	accent       string
+	palette      decoyPalette
+	fontStack    string
+	maxWidth     string
+	cssPath      string
+	iconPath     string
+	navHome      string
+	navAbout     string
+	layout       int
+	iconShape    int
+	aboutIdx     int
+	proseOffset  int
+	cacheControl string
+	built        time.Time
+}
+
+// pickDecoy derives stable, per-seed visual and structural content from a
+// trusted domain or node identity so different servers do not share a static
+// HTML/CSS/asset fingerprint while one domain stays consistent across restarts.
+func pickDecoy(seed string) decoyProfile {
 	sum := sha256.Sum256([]byte(seed))
-	idx := int(binary.BigEndian.Uint32(sum[0:4])) % len(decoyTemplates)
-	if idx < 0 {
-		idx += len(decoyTemplates)
+	pick := func(byteIdx, n int) int {
+		return int(sum[byteIdx]) % n
 	}
-	accents := []string{"#2f4858", "#33658a", "#55606e", "#3d5a54", "#6b4d3b", "#4a4e69"}
-	accent := accents[int(sum[4])%len(accents)]
-	// Keep the built-in profile's date stable across restarts and node tags.
+	idx := int(binary.BigEndian.Uint32(sum[0:4]) % uint32(len(decoyTemplates)))
+	accents := []string{"#2f4858", "#33658a", "#55606e", "#3d5a54", "#6b4d3b", "#4a4e69", "#2b5848", "#614357"}
+	palettes := []decoyPalette{
+		{bg: "#faf9f6", fg: "#252b30", muted: "#64696d", border: "#dcdad3", link: "#355c68"},
+		{bg: "#ffffff", fg: "#1f2428", muted: "#586069", border: "#e1e4e8", link: "#24577a"},
+		{bg: "#f7f8fa", fg: "#22272e", muted: "#5c6670", border: "#d8dee4", link: "#2f5d50"},
+		{bg: "#fbfaf5", fg: "#2b2620", muted: "#6c655c", border: "#e3ddd0", link: "#6b4d3b"},
+		{bg: "#f5f7f6", fg: "#212b27", muted: "#57655f", border: "#d4ddd8", link: "#2e5a4c"},
+		{bg: "#fcfcfd", fg: "#262630", muted: "#616170", border: "#dedee6", link: "#434873"},
+	}
+	fonts := []string{
+		`Georgia,"Times New Roman",serif`,
+		`system-ui,-apple-system,"Segoe UI",Roboto,sans-serif`,
+		`Charter,"Bitstream Charter","Sitka Text",Cambria,serif`,
+		`"Iowan Old Style","Palatino Linotype",Palatino,serif`,
+		`ui-sans-serif,-apple-system,BlinkMacSystemFont,sans-serif`,
+		`"Helvetica Neue",Helvetica,Arial,sans-serif`,
+	}
+	widths := []string{"38rem", "42rem", "44rem", "48rem", "50rem"}
+	cssPaths := []string{"/assets/site.css", "/static/main.css", "/css/style.css", "/styles/base.css", "/assets/theme.css", "/static/layout.css"}
+	iconPaths := []string{"/favicon.svg", "/icon.svg", "/assets/favicon.svg", "/static/icon.svg"}
+	navPairs := [][2]string{
+		{"Notes", "About"},
+		{"Journal", "Info"},
+		{"Entries", "Colophon"},
+		{"Archive", "About"},
+		{"Writing", "Profile"},
+		{"Log", "Overview"},
+	}
+	caches := []string{"public, max-age=300", "public, max-age=600", "public, max-age=1800", "public, max-age=3600"}
 	days := int(binary.BigEndian.Uint32(sum[8:12]) % 1461)
 	built := time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, days)
-	return decoyTemplates[idx], accent, built
+	nav := navPairs[pick(15, len(navPairs))]
+	return decoyProfile{
+		tpl:          decoyTemplates[idx],
+		accent:       accents[pick(4, len(accents))],
+		palette:      palettes[pick(5, len(palettes))],
+		fontStack:    fonts[pick(6, len(fonts))],
+		maxWidth:     widths[pick(7, len(widths))],
+		cssPath:      cssPaths[pick(12, len(cssPaths))],
+		iconPath:     iconPaths[pick(13, len(iconPaths))],
+		navHome:      nav[0],
+		navAbout:     nav[1],
+		layout:       pick(14, 4),
+		iconShape:    pick(16, 6),
+		aboutIdx:     pick(17, 8),
+		proseOffset:  int(sum[18]),
+		cacheControl: caches[pick(19, len(caches))],
+		built:        built,
+	}
 }
 
 func slugify(s string) string {
@@ -249,7 +396,7 @@ func (d *Site) StartTLSCompanionForDomain(address, certFile, keyFile, domain str
 	server := &http.Server{Handler: d.server.Handler, Protocols: &protocols,
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 32 << 10,
 		HTTP2:     &http.HTTP2Config{MaxConcurrentStreams: 32, MaxReceiveBufferPerConnection: 64 << 10, MaxReceiveBufferPerStream: 64 << 10},
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: loader.GetCertificate},
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: loader.GetCertificate},
 	}
 	child := &Site{listener: ln, server: server, addr: ln.Addr().String()}
 	d.companion = child

@@ -63,12 +63,42 @@ type ShieldConfig struct {
 	// and SYN cookies when they are below what a flood needs; it never lowers
 	// a setting. Default on.
 	Hardening *bool `json:"Hardening"`
+	// BlockOutboundSMTP blocks outbound TCP port 25 to public addresses across
+	// every core so an abusive or infected subscriber cannot send raw SMTP spam
+	// and get the server IP blacklisted on Spamhaus or hosting abuse feeds.
+	// Authenticated mail submission (465/587), loopback, private networks and
+	// AllowList remain untouched. Default on.
+	BlockOutboundSMTP *bool `json:"BlockOutboundSMTP"`
+	// BlockOutboundAbusePorts blocks outbound connections to high-abuse worm,
+	// telnet and UDP amplification ports (TCP 23/135/137-139/445 and UDP
+	// 17/19/135/137-139/445/1900/11211) on public addresses across every core
+	// to protect server IP reputation. Loopback, private networks and AllowList
+	// remain untouched. Default on.
+	BlockOutboundAbusePorts *bool `json:"BlockOutboundAbusePorts"`
+	// OutboundScanGuard dampens targeted outbound port-scanning and SYN-flood
+	// bursts against individual external hosts on non-web/non-DNS ports across
+	// every core without affecting normal HTTP/HTTPS/DNS/CDN traffic. Default on.
+	OutboundScanGuard *bool `json:"OutboundScanGuard"`
+	// StealthPing silently drops ICMP/ICMPv6 echo requests from untrusted
+	// strangers when the shield firewall is active, while AllowList and trusted
+	// subscribers still receive replies. Default off.
+	StealthPing *bool `json:"StealthPing"`
 }
 
 func (s ShieldConfig) Enabled() bool          { return s.Enable == nil || *s.Enable }
 func (s ShieldConfig) HardeningEnabled() bool { return s.Hardening == nil || *s.Hardening }
 func (s ShieldConfig) ScannersBlocked() bool  { return s.BlockScanners == nil || *s.BlockScanners }
 func (s ShieldConfig) MDNSUntracked() bool    { return s.UntrackMDNS == nil || *s.UntrackMDNS }
+func (s ShieldConfig) BlockOutboundSMTPEnabled() bool {
+	return s.BlockOutboundSMTP == nil || *s.BlockOutboundSMTP
+}
+func (s ShieldConfig) BlockOutboundAbusePortsEnabled() bool {
+	return s.BlockOutboundAbusePorts == nil || *s.BlockOutboundAbusePorts
+}
+func (s ShieldConfig) OutboundScanGuardEnabled() bool {
+	return s.OutboundScanGuard == nil || *s.OutboundScanGuard
+}
+func (s ShieldConfig) StealthPingEnabled() bool { return s.StealthPing != nil && *s.StealthPing }
 
 // FirewallMode is Firewall normalised: "auto", "on" or "off".
 func (s ShieldConfig) FirewallMode() string {

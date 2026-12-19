@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -473,4 +474,56 @@ func TestCacheGetHandlesBackwardClock(t *testing.T) {
 	if ttl := got.Answer[0].Header().Ttl; ttl != 120 {
 		t.Fatalf("TTL = %d, want 120 (not underflowed/zeroed)", ttl)
 	}
+}
+
+func TestCachePrefetchWindowAndConcurrentReads(t *testing.T) {
+	c := newCache()
+	makeAns := func(name string, ttl uint32) *dns.Msg {
+		msg := new(dns.Msg)
+		msg.SetQuestion(name, dns.TypeA)
+		msg.Response = true
+		msg.Answer = append(msg.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl},
+			A:   net.IPv4(192, 0, 2, 10),
+		})
+		return msg
+	}
+	base := time.Unix(1_700_000_000, 0)
+	c.put("long", makeAns("long.example.", 100), base)
+	c.put("short", makeAns("short.example.", 5), base)
+
+	// Fresh entry (>20% TTL remaining): no prefetch.
+	if msg, prefetch := c.getWithPrefetch("long", base.Add(50*time.Second)); msg == nil || prefetch {
+		t.Fatalf("fresh entry: msg=%v prefetch=%v, want non-nil, false", msg != nil, prefetch)
+	}
+	// Within last 20% of TTL (<=20s left on 100s TTL): should prefetch.
+	if msg, prefetch := c.getWithPrefetch("long", base.Add(85*time.Second)); msg == nil || !prefetch {
+		t.Fatalf("expiring entry: msg=%v prefetch=%v, want non-nil, true", msg != nil, prefetch)
+	}
+	// Short TTL (<10s): never triggers prefetch even near expiry.
+	if msg, prefetch := c.getWithPrefetch("short", base.Add(4500*time.Millisecond)); msg == nil || prefetch {
+		t.Fatalf("short TTL entry: msg=%v prefetch=%v, want non-nil, false", msg != nil, prefetch)
+	}
+	// Expired entry returns nil and evicts cleanly.
+	if msg, prefetch := c.getWithPrefetch("long", base.Add(100*time.Second)); msg != nil || prefetch {
+		t.Fatalf("expired entry: msg=%v prefetch=%v, want nil, false", msg != nil, prefetch)
+	}
+
+	// Concurrent reads and writes under race detector.
+	c.put("hot", makeAns("hot.example.", 60), base)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				ts := base.Add(time.Duration(i%70) * time.Second)
+				_, _ = c.getWithPrefetch("hot", ts)
+				if id == 0 && i%10 == 0 {
+					c.put("hot", makeAns("hot.example.", 60), ts)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

@@ -1,6 +1,40 @@
 # AI work log and handoff
 
-## Active handoff - 2026-12-10 - Antigravity - Owner deep-audit patch applied on fix/deep-audit; PR to dev_new
+## Active handoff - 2026-12-19 - Antigravity - Core performance, anti-scanner shield, outbound IP-reputation guard & cover-site de-fingerprinting (`perf/stealth-shield-and-cores`)
+
+Objective: Maximize performance across V2bX cores (`mihomo`, `xray`, `sing`, `hy2`, `mdns`, `trusttunnel`), strengthen scanner/probe defenses (`common/shield`), protect server IP reputation against dirty-IP blacklisting, and eliminate static fleet-wide cover-site fingerprints (`common/decoy`).
+
+Files changed (from `dev_new` `2f6acf9`):
+- Core performance & socket tuning:
+  - `common/sockopt/sockopt.go`, `common/sockopt/sockopt_linux.go`, `common/sockopt/sockopt_other.go`: added `SetCongestion(c any, name string) bool` + platform `setString` helper.
+  - `core/mihomo/node.go`, `core/mihomo/tunnel.go`, `core/mihomo/socks.go`, `core/mihomo/admission_o1_test.go`: replaced O(N) global `n.flows` scan + per-connection map allocation under `n.mu.Lock()` in `admit()` with O(1) per-user `activeConns`/`sourceFlows` tracking; added `markControlFlow`; pooled 64 KiB UDP read buffers (`udpBufPool`); tuned outbound TCP dialer with `KeepAliveConfig`, `TCP_NOTSENT_LOWAT`, and opportunistic BBR congestion control.
+  - `core/xray/outbound.go`: applied `TCPKeepAliveIdle`/`TCPKeepAliveInterval` and opportunistic BBR congestion control to Xray `freedom` outbound sockets.
+  - `common/smartdns/cache.go`, `common/smartdns/service.go`, `common/smartdns/smartdns_test.go`: upgraded cache lock from `sync.Mutex` to `sync.RWMutex`; added non-blocking background prefetch (`getWithPrefetch` + `prefetch`) for hot entries in the final 20% of TTL (for TTL >= 10s), deduplicated via `s.flights` and bounded by `s.slots`; raised loopback UDP read/write socket buffers to 2 MiB (best-effort).
+- Anti-scanner shield, kernel hardening & outbound dirty-IP protection:
+  - `conf/shield.go`, `common/shield/shield.go`, `common/shield/rules.go`, `common/shield/admin.go`, `common/shield/shield_test.go`, `docs/shield.md`:
+    - Added `BlockOutboundSMTP` (default `true`): `outguard` nftables output chain drops outbound NEW TCP port 25 to public destinations (`outbound_abuse` counter) across all 6 cores to prevent raw SMTP spam from blacklisting the server IP (loopback, private networks, `AllowList`, and authenticated mail submission 465/587 remain open).
+    - Added `BlockOutboundAbusePorts` (default `true`): blocks outbound NEW connections to high-abuse worm, telnet, and UDP amplification ports (`TCP 23, 135, 137-139, 445`; `UDP 17, 19, 135, 137-139, 445, 1900, 11211`) on public addresses across all 6 cores.
+    - Added `OutboundScanGuard` (default `true`): dampens targeted outbound non-web/non-DNS TCP bursts (`>40/s burst 80` per destination IP/IPv6 `/64` via `outflood4`/`outflood6`) to stop outbound port-scan blacklisting without touching HTTP/HTTPS/DNS/CDN traffic.
+    - Added `StealthPing` (default `false`): drops ICMPv4/ICMPv6 `echo-request` from untrusted strangers while allowing `AllowList`/`trust`/`known`.
+    - Added symmetric IPv6 `icmpv6 type echo-request` rate-limiting (`10/s burst 20`) when `StealthPing` is off, while preserving NDP/PMTUD (`meta l4proto ipv6-icmp return`).
+    - Expanded `tcpcheck` bad-flag scanner signatures with `syn|urg`, `syn|psh`, `fin|rst`, `rst|urg`, and surfaced `outbound abuse` drops in `V2bX shield status`.
+  - `common/shield/platform_linux.go`: extended `harden()` with RAM-scaled `rmem_max`/`wmem_max` (4–16 MiB for QUIC/Hysteria2/TUIC/high-BDP), `netdev_max_backlog=16384`, `tcp_mtu_probing=1`, `tcp_rfc1337=1`, `icmp_echo_ignore_broadcasts=1`, `icmp_ignore_bogus_error_responses=1`, `tcp_slow_start_after_idle=0`, redirect/source-route suppression (`accept_redirects=0`, `send_redirects=0`, `accept_source_route=0`), and opportunistic `fq` + `bbr` when available.
+- Cover-site anti-detection & fleet de-fingerprinting:
+  - `common/decoy/decoy.go`, `common/decoy/content.go`, `common/decoy/decoy_test.go`: expanded built-in personas from 8 to 16; derived deterministic per-seed CSS paths, color palettes, font stacks, container widths, 4 HTML structural archetypes, 6 SVG favicon shapes/paths, 18-paragraph prose pool, 8 `/about` bodies, seed-varied `Cache-Control`, `Referrer-Policy: strict-origin-when-cross-origin`, and explicit `NextProtos: []string{"h2", "http/1.1"}` on the TLS companion.
+
+Local validation (Linux `amd64`, Go `1.27.1`, `GOEXPERIMENT=jsonv2`):
+- `gofmt -l` on all changed Go files: clean (zero diffs).
+- `go vet ./common/sockopt ./common/shield ./common/decoy ./common/smartdns ./conf ./core/mihomo ./core/xray`: passed.
+- `go test -race -count=1 ./common/sockopt ./common/shield ./common/decoy ./common/smartdns ./conf`: all passed.
+- `go test -race -count=1 ./core/mihomo -run 'TestAdmitO1CountersControlFlowAndDeviceLimit|TestRealTransferSpeedAndLiveUpgrade|TestUDPIsolation'`: passed (`5.364s`).
+- `go test -count=1 -timeout 2m ./core/xray -run 'TestXray_(TLSProberSeesDecoySite|DecoyNodeStillCarriesUsers)|TestBuild|TestOutbound'`: passed (`0.110s`).
+- Real Linux kernel nftables E2E (`unshare -Urn env SHIELD_E2E=1 go test -v ./common/shield -run '^TestKernelE2EManager$'`): passed (`1.16s`), confirming all new chains, sets (`outflood4`/`outflood6`), counters, rules, and sysctls apply cleanly on Linux `nftables v1.0.9`. (Note: `TestKernelE2EScanners` / `TestKernelE2EIPv6` require kernel `nft_connlimit` module absent in this container.)
+- Full 6-core release-tagged build (`go build -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor mdns trusttunnel mihomo" ./`) + core registration check (`sing`, `xray`, `hysteria2`, `mdns`, `trusttunnel`, `mihomo`): passed.
+- Shell syntax check (`bash -n install.sh scripts/test-*.sh`): passed.
+
+Status: PR #42 merged to `dev_new`; cloud-built full 22-target release matrix published as `v1.16.0` (owner-requested due to GitHub Actions quota exhaustion).
+
+## Handoff - 2026-12-10 - Antigravity - Owner deep-audit patch applied on fix/deep-audit; PR to dev_new
 
 Owner supplied fix-deep-audit.patch (git format-patch, author PoriyaVali,
 subject "fix: resolve concurrency, security, lifecycle, and CLI bugs from

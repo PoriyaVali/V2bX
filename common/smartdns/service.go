@@ -132,6 +132,8 @@ func (s *Service) listen() error {
 			last = err
 			continue
 		}
+		_ = udp.SetReadBuffer(2 << 20)
+		_ = udp.SetWriteBuffer(2 << 20)
 		s.udp, s.tcp = udp, tcp
 		s.addr = netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(port))
 		return nil
@@ -262,8 +264,11 @@ func (s *Service) handle(raw []byte, overUDP bool) []byte {
 		resp = s.resolve(req)
 	} else {
 		key := cacheKey(req)
-		if resp = s.cache.get(key, time.Now()); resp == nil {
+		var shouldPrefetch bool
+		if resp, shouldPrefetch = s.cache.getWithPrefetch(key, time.Now()); resp == nil {
 			resp = s.shared(key, req)
+		} else if shouldPrefetch {
+			s.prefetch(key, req)
 		}
 	}
 	resp.Id = req.Id
@@ -286,6 +291,34 @@ func (s *Service) handle(raw []byte, overUDP bool) []byte {
 		out, _ = fail.Pack()
 	}
 	return out
+}
+
+// prefetch refreshes a hot cache entry asynchronously before it expires,
+// deduplicated by s.flights and bounded by s.slots so it never delays the
+// caller or overloads the forwarder.
+func (s *Service) prefetch(key string, req *dns.Msg) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	s.flightMu.Lock()
+	_, inFlight := s.flights[key]
+	s.flightMu.Unlock()
+	if inFlight {
+		return
+	}
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		return
+	}
+	copied := req.Copy()
+	go func() {
+		defer func() { <-s.slots }()
+		if s.ctx.Err() != nil {
+			return
+		}
+		_ = s.shared(key, copied)
+	}()
 }
 
 // shared resolves a question once for everyone asking it at the same time.

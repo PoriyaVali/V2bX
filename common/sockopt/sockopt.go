@@ -101,3 +101,24 @@ func SetNotSentLowat(c any, bytes int) bool {
 	}
 	return setErr == nil
 }
+
+// SetCongestion sets TCP_CONGESTION to name on the socket under c, if the
+// kernel supports it and the underlying TCP socket can be reached.
+func SetCongestion(c any, name string) bool {
+	if name == "" || !Congestion(name) {
+		return false
+	}
+	rc, ok := underlyingTCP(c)
+	if !ok {
+		return false
+	}
+	raw, err := rc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var setErr error
+	if err := raw.Control(func(fd uintptr) { setErr = setString(int(fd), tcpCongestion, name) }); err != nil {
+		return false
+	}
+	return setErr == nil
+}

@@ -29,6 +29,8 @@ type user struct {
 	uuid, name, password string
 	traffic              counter.TrafficStorage
 	devices              map[string]*counter.TrafficStorage // guarded by node.mu
+	activeConns          int                                // non-control active flows, guarded by node.mu
+	sourceFlows          map[string]int                     // active flows per source IP, guarded by node.mu
 }
 type flow struct {
 	control  bool
@@ -223,7 +225,7 @@ func (n *node) makeUser(u panel.UserInfo) (*user, error) {
 	if (n.info.Type == "socks5" || n.gateway != nil) && (len(name) > 255 || len(password) > 255) {
 		return nil, errors.New("SOCKS credentials exceed 255 bytes")
 	}
-	return &user{id: u.Id, uuid: u.Uuid, name: name, password: password, devices: map[string]*counter.TrafficStorage{}}, nil
+	return &user{id: u.Id, uuid: u.Uuid, name: name, password: password, devices: map[string]*counter.TrafficStorage{}, sourceFlows: map[string]int{}}, nil
 }
 func cloneUsers(in map[string]*user) map[string]*user {
 	out := make(map[string]*user, len(in))

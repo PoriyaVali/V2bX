@@ -7,16 +7,26 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/PoriyaVali/V2bX/common/counter"
 	"github.com/PoriyaVali/V2bX/common/format"
 	"github.com/PoriyaVali/V2bX/common/rate"
+	"github.com/PoriyaVali/V2bX/common/sockopt"
+	"github.com/PoriyaVali/V2bX/conf"
 	"github.com/PoriyaVali/V2bX/limiter"
 	C "github.com/metacubex/mihomo/constant"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
+
+var udpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65535)
+		return &b
+	},
+}
 
 type nodeTunnel struct {
 	*node
@@ -65,23 +75,13 @@ func (n *node) admit(m *C.Metadata, generation uint64, source string) (*flow, *c
 		return nil, nil, refusedError{reason: "not a current user of this node"}
 	}
 	userTag := format.UserTag(n.tag, u.uuid)
-	unique := map[string]bool{}
-	count := 0
-	for f := range n.flows {
-		if f.user == u {
-			unique[f.source] = true
-			if !f.control {
-				count++
-			}
-		}
-	}
 	if v, ok := n.limiter.UserLimitInfo.Load(userTag); ok {
 		limit := v.(*limiter.UserLimitInfo).DeviceLimit.Load()
-		if limit > 0 && !unique[source] && int64(len(unique)) >= limit {
+		if limit > 0 && u.sourceFlows[source] == 0 && int64(len(u.sourceFlows)) >= limit {
 			return nil, nil, refusedError{uid: u.id, reason: deviceLimitReason(limit)}
 		}
 	}
-	if n.limiter.MaxConns > 0 && count >= n.limiter.MaxConns {
+	if n.limiter.MaxConns > 0 && u.activeConns >= n.limiter.MaxConns {
 		return nil, nil, refusedError{uid: u.id, reason: "connection limit (" + strconv.Itoa(n.limiter.MaxConns) + ") reached"}
 	}
 	if _, reject := n.limiter.CheckLimit(userTag, source, m.NetWork == C.TCP, true); reject {
@@ -90,6 +90,11 @@ func (n *node) admit(m *C.Metadata, generation uint64, source string) (*flow, *c
 	ctx, cancel := context.WithCancel(n.ctx)
 	f := &flow{user: u, source: source, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	n.flows[f] = struct{}{}
+	u.activeConns++
+	if u.sourceFlows == nil {
+		u.sourceFlows = map[string]int{}
+	}
+	u.sourceFlows[source]++
 	s := u.devices[source]
 	if s == nil {
 		s = &counter.TrafficStorage{}
@@ -97,10 +102,30 @@ func (n *node) admit(m *C.Metadata, generation uint64, source string) (*flow, *c
 	}
 	return f, s, nil
 }
+func (n *node) markControlFlow(f *flow) {
+	n.mu.Lock()
+	if !f.control {
+		f.control = true
+		if _, ok := n.flows[f]; ok && f.user.activeConns > 0 {
+			f.user.activeConns--
+		}
+	}
+	n.mu.Unlock()
+}
 func (n *node) finish(f *flow) {
 	f.close()
 	n.mu.Lock()
-	delete(n.flows, f)
+	if _, ok := n.flows[f]; ok {
+		delete(n.flows, f)
+		if !f.control && f.user.activeConns > 0 {
+			f.user.activeConns--
+		}
+		if c := f.user.sourceFlows[f.source] - 1; c <= 0 {
+			delete(f.user.sourceFlows, f.source)
+		} else {
+			f.user.sourceFlows[f.source] = c
+		}
+	}
 	n.mu.Unlock()
 	if f.onFinish != nil {
 		f.onFinish()
@@ -108,7 +133,15 @@ func (n *node) finish(f *flow) {
 	close(f.done)
 }
 func (n *node) dialer(network string) (*net.Dialer, error) {
-	d := &net.Dialer{Timeout: time.Duration(n.config.DialTimeout) * time.Second}
+	d := &net.Dialer{
+		Timeout: time.Duration(n.config.DialTimeout) * time.Second,
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     conf.DefaultTCPKeepAliveIdle,
+			Interval: conf.DefaultTCPKeepAliveInterval,
+			Count:    8,
+		},
+	}
 	if ip := n.options.SendIP; ip != "" {
 		addr := net.ParseIP(ip)
 		if addr == nil {
@@ -198,7 +231,13 @@ func (n *node) dialTCP(ctx context.Context, ips []netip.Addr, port uint16) (net.
 	if e != nil {
 		return nil, e
 	}
-	return N.DialParallel(ctx, checkedDialer{d}, N.NetworkTCP, M.SocksaddrFrom(ips[0], port), ips, ips[0].Is6(), 0)
+	conn, e := N.DialParallel(ctx, checkedDialer{d}, N.NetworkTCP, M.SocksaddrFrom(ips[0], port), ips, ips[0].Is6(), 0)
+	if e != nil {
+		return nil, e
+	}
+	sockopt.SetNotSentLowat(conn, conf.DefaultTCPNotSentLowat)
+	sockopt.SetCongestion(conn, "bbr")
+	return conn, nil
 }
 
 // checkedDialer dials only addresses that destinations has already checked.
@@ -519,7 +558,9 @@ func (n *node) endUDP(f *udpFlow) {
 	n.finish(f.flow)
 }
 func (n *node) readUDP(f *udpFlow) {
-	b := make([]byte, 65535)
+	bp := udpBufPool.Get().(*[]byte)
+	defer udpBufPool.Put(bp)
+	b := *bp
 	for {
 		_ = f.conn.SetReadDeadline(time.Now().Add(time.Duration(n.config.UDPTimeout) * time.Second))
 		count, e := f.conn.Read(b)
