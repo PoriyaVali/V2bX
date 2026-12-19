@@ -61,6 +61,12 @@ type params struct {
 	// (untrackTimeout); see untrack.go.
 	Untrack     []int
 	UntrackMode int
+	// BlockSMTP drops outbound NEW TCP connections to port 25 to public
+	// addresses to protect server IP reputation from SMTP spam abuse.
+	BlockSMTP bool
+	// StealthPing suppresses ICMP/ICMPv6 echo-request replies to strangers
+	// when Firewall is active.
+	StealthPing bool
 }
 
 // scanDistinct dark ports a day are forgiven (a mistyped port, a client
@@ -184,7 +190,7 @@ var setDefs = []string{
 	"untrack_udp { type inet_service; }",
 }
 
-var counters = []string{"banned", "invalid", "new", "flood", "conncap", "lockdown", "closed", "scan", "scanned"}
+var counters = []string{"banned", "invalid", "new", "flood", "conncap", "lockdown", "closed", "scan", "scanned", "outbound_abuse"}
 
 // Sets refilled on every rendering. The ban, trust and known sets are not:
 // they carry state the rendering must not lose.
@@ -226,7 +232,10 @@ func render(p params) string {
 	w("add chain inet %s scanner", table)
 	// The answers to untracked queries leave untracked too.
 	w("add chain inet %s rawout { type filter hook output priority -300; policy accept; }", table)
-	for _, c := range []string{"raw", "guard", "input", "watch", "rawcheck", "check", "tcpcheck", "badflags", "scanner", "rawout"} {
+	// Outbound IP-reputation guard (blocks raw SMTP spam on port 25 to public
+	// destinations across every core).
+	w("add chain inet %s outguard { type filter hook output priority 0; policy accept; }", table)
+	for _, c := range []string{"raw", "guard", "input", "watch", "rawcheck", "check", "tcpcheck", "badflags", "scanner", "rawout", "outguard"} {
 		w("flush chain inet %s %s", table, c)
 	}
 	for _, s := range refilled {
@@ -334,6 +343,10 @@ func render(p params) string {
 	for _, f := range []string{
 		"tcp flags & (fin|syn) == (fin|syn)",
 		"tcp flags & (syn|rst) == (syn|rst)",
+		"tcp flags & (syn|urg) == (syn|urg)",
+		"tcp flags & (syn|psh) == (syn|psh)",
+		"tcp flags & (fin|rst) == (fin|rst)",
+		"tcp flags & (rst|urg) == (rst|urg)",
 		"tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0",
 		"tcp flags & (fin|ack) == fin",
 	} {
@@ -416,8 +429,19 @@ func render(p params) string {
 		rule("input", "ct state established,related return")
 		rule("input", "ip saddr @allow4 return")
 		rule("input", "ip6 saddr @allow6 return")
-		rule("input", "icmp type echo-request limit rate 10/second burst 20 packets return")
-		rule("input", "icmp type echo-request drop")
+		if p.StealthPing {
+			for _, set := range []string{"trust", "known"} {
+				rule("input", "icmp type echo-request ip saddr @"+set+"4 return")
+				rule("input", "icmpv6 type echo-request ip6 saddr & ffff:ffff:ffff:ffff:: @"+set+"6 return")
+			}
+			rule("input", "icmp type echo-request drop")
+			rule("input", "icmpv6 type echo-request drop")
+		} else {
+			rule("input", "icmp type echo-request limit rate 10/second burst 20 packets return")
+			rule("input", "icmp type echo-request drop")
+			rule("input", "icmpv6 type echo-request limit rate 10/second burst 20 packets return")
+			rule("input", "icmpv6 type echo-request drop")
+		}
 		rule("input", "meta l4proto icmp return")
 		rule("input", "meta l4proto ipv6-icmp return")
 		rule("input", "udp sport 67 udp dport 68 return")
@@ -425,6 +449,16 @@ func render(p params) string {
 		rule("input", "tcp dport @open_tcp return")
 		rule("input", "udp dport @open_udp return")
 		rule("input", `meta l4proto { tcp, udp } counter name "closed" drop`)
+	}
+	if p.BlockSMTP {
+		// Prevent compromised/abusive subscribers from sending raw SMTP spam
+		// on port 25 and getting the server IP blacklisted (Spamhaus, hosting
+		// abuse desks). Authenticated mail submission (465/587), loopback,
+		// private networks and AllowList remain untouched.
+		rule("outguard", `oifname "lo" return`)
+		rule("outguard", "ip daddr @allow4 return")
+		rule("outguard", "ip6 daddr @allow6 return")
+		rule("outguard", `ct state new tcp dport 25 counter name "outbound_abuse" drop`)
 	}
 	return b.String()
 }

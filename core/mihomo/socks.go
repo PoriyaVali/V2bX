@@ -83,9 +83,7 @@ func (n *node) socksConn(c net.Conn, sockets *socketFactory, t C.Tunnel, authent
 			return nil, e
 		}
 		association = f
-		n.mu.Lock()
-		f.control = true
-		n.mu.Unlock()
+		n.markControlFlow(f)
 		if !f.attach(c) {
 			return nil, net.ErrClosed
 		}

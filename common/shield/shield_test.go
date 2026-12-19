@@ -949,3 +949,56 @@ func TestConntrackTopDeduplicatesAndSortsLabels(t *testing.T) {
 		t.Fatalf("conntrackTop = %q, want both mdns:1 and mdns:10 sorted", got)
 	}
 }
+
+func TestRenderOutboundSMTPGuardAndScannerFlags(t *testing.T) {
+	if !((conf.ShieldConfig{}).BlockOutboundSMTPEnabled()) {
+		t.Fatal("BlockOutboundSMTP should default to true")
+	}
+	if (conf.ShieldConfig{}).StealthPingEnabled() {
+		t.Fatal("StealthPing should default to false")
+	}
+
+	s := render(params{Firewall: true, BlockSMTP: true, Rate: 20, Burst: 100, MaxConn: 400, BanSeconds: 600})
+	for _, want := range []string{
+		`add counter inet v2bx_shield outbound_abuse`,
+		`add chain inet v2bx_shield outguard { type filter hook output priority 0; policy accept; }`,
+		`add rule inet v2bx_shield outguard oifname "lo" return`,
+		`add rule inet v2bx_shield outguard ip daddr @allow4 return`,
+		`add rule inet v2bx_shield outguard ip6 daddr @allow6 return`,
+		`add rule inet v2bx_shield outguard ct state new tcp dport 25 counter name "outbound_abuse" drop`,
+		`tcp flags & (syn|urg) == (syn|urg) goto badflags`,
+		`tcp flags & (syn|psh) == (syn|psh) goto badflags`,
+		`tcp flags & (fin|rst) == (fin|rst) goto badflags`,
+		`tcp flags & (rst|urg) == (rst|urg) goto badflags`,
+		`icmpv6 type echo-request limit rate 10/second burst 20 packets return`,
+		`icmpv6 type echo-request drop`,
+		`meta l4proto ipv6-icmp return`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q in\n%s", want, s)
+		}
+	}
+
+	// Disabling BlockSMTP leaves outguard empty.
+	off := render(params{BlockSMTP: false, Rate: 20, Burst: 100, MaxConn: 400, BanSeconds: 600})
+	if strings.Contains(off, "add rule inet v2bx_shield outguard") {
+		t.Fatalf("outguard had rules when BlockSMTP=false:\n%s", off)
+	}
+
+	// StealthPing drops strangers' echo-request while allowing trust/known and keeping NDP/PMTUD.
+	stealth := render(params{Firewall: true, StealthPing: true, Rate: 20, Burst: 100, MaxConn: 400, BanSeconds: 600})
+	for _, want := range []string{
+		`add rule inet v2bx_shield input icmp type echo-request ip saddr @trust4 return`,
+		`add rule inet v2bx_shield input icmpv6 type echo-request ip6 saddr & ffff:ffff:ffff:ffff:: @trust6 return`,
+		`add rule inet v2bx_shield input icmp type echo-request drop`,
+		`add rule inet v2bx_shield input icmpv6 type echo-request drop`,
+		`add rule inet v2bx_shield input meta l4proto ipv6-icmp return`,
+	} {
+		if !strings.Contains(stealth, want) {
+			t.Fatalf("stealth ping missing %q in\n%s", want, stealth)
+		}
+	}
+	if strings.Contains(stealth, "echo-request limit rate") {
+		t.Fatalf("stealth ping should not rate-limit strangers instead of dropping:\n%s", stealth)
+	}
+}

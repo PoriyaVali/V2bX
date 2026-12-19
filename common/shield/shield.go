@@ -334,7 +334,15 @@ func RemoveNode(tag string) {
 // params is the rendering for the current state. Called with m.mu held, or
 // before the loop starts.
 func (m *Manager) params() params {
-	p := params{Allow: append(slices.Clone(m.allow), m.panelIPs...), Ban: m.warmed, Lockdown: m.adapt.lockdown, Firewall: m.firewall, NoConnCap: m.noConnCap}
+	p := params{
+		Allow:       append(slices.Clone(m.allow), m.panelIPs...),
+		Ban:         m.warmed,
+		Lockdown:    m.adapt.lockdown,
+		Firewall:    m.firewall,
+		NoConnCap:   m.noConnCap,
+		BlockSMTP:   m.cfg.BlockOutboundSMTPEnabled(),
+		StealthPing: m.cfg.StealthPingEnabled(),
+	}
 	exempt := map[int]bool{}
 	for _, n := range m.nodes {
 		p.TCPPorts = append(p.TCPPorts, n.port)

@@ -189,7 +189,9 @@ Every field is optional:
     "TrustMinutes": 30,
     "BlockScanners": true,
     "UntrackMDNS": true,
-    "Hardening": true
+    "Hardening": true,
+    "BlockOutboundSMTP": true,
+    "StealthPing": false
   }
 }
 ```
@@ -203,6 +205,12 @@ Every field is optional:
 - `BlockScanners`: ban scanner bots (default on).
 - `UntrackMDNS`: keep MDNS queries out of the connection tracking table
   (default on).
+- `BlockOutboundSMTP`: block outbound TCP port 25 to public addresses across
+  every core so spam bots behind a subscription cannot blacklist the server IP
+  (default on; authenticated mail submission 465/587, loopback, private
+  networks and `AllowList` stay open).
+- `StealthPing`: drop ICMP/ICMPv6 echo requests from untrusted strangers while
+  `AllowList` and trusted users still receive replies (default off).
 - `Enable: false` turns the whole shield off. Changes take effect on restart.
 
 ## Commands

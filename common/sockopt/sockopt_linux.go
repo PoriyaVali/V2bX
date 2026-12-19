@@ -29,3 +29,7 @@ func trySetString(opt int, value string) error {
 }
 
 func setInt(fd, opt, value int) error { return unix.SetsockoptInt(fd, unix.IPPROTO_TCP, opt, value) }
+
+func setString(fd, opt int, value string) error {
+	return unix.SetsockoptString(fd, unix.IPPROTO_TCP, opt, value)
+}

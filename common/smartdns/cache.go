@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	cacheEntries = 32768
-	maxTTL       = time.Hour
-	maxNegative  = 5 * time.Minute
+	cacheEntries   = 32768
+	maxTTL         = time.Hour
+	maxNegative    = 5 * time.Minute
+	minPrefetchTTL = 10 * time.Second
 	// noSOA is how long an empty answer that names no SOA is kept.
 	noSOA = 30 * time.Second
 )
@@ -20,11 +21,12 @@ type cached struct {
 	msg     *dns.Msg
 	stored  time.Time
 	expires time.Time
+	ttl     time.Duration
 }
 
 // cache keeps answers for as long as their records allow.
 type cache struct {
-	mu sync.Mutex
+	mu sync.RWMutex
 	m  map[string]cached
 }
 
@@ -86,16 +88,26 @@ func lifetime(msg *dns.Msg) time.Duration {
 }
 
 func (c *cache) get(key string, now time.Time) *dns.Msg {
-	c.mu.Lock()
+	msg, _ := c.getWithPrefetch(key, now)
+	return msg
+}
+
+func (c *cache) getWithPrefetch(key string, now time.Time) (*dns.Msg, bool) {
+	c.mu.RLock()
 	e, ok := c.m[key]
-	if ok && !now.Before(e.expires) {
-		delete(c.m, key)
-		ok = false
-	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if !ok {
-		return nil
+		return nil, false
 	}
+	if !now.Before(e.expires) {
+		c.mu.Lock()
+		if cur, exists := c.m[key]; exists && !now.Before(cur.expires) {
+			delete(c.m, key)
+		}
+		c.mu.Unlock()
+		return nil, false
+	}
+	shouldPrefetch := e.ttl >= minPrefetchTTL && e.expires.Sub(now) <= e.ttl/5
 	msg := e.msg.Copy()
 	var age uint32
 	if elapsed := now.Sub(e.stored); elapsed > 0 {
@@ -114,7 +126,7 @@ func (c *cache) get(key string, now time.Time) *dns.Msg {
 			}
 		}
 	}
-	return msg
+	return msg, shouldPrefetch
 }
 
 func (c *cache) put(key string, msg *dns.Msg, now time.Time) {
@@ -144,5 +156,5 @@ func (c *cache) put(key string, msg *dns.Msg, now time.Time) {
 			drop--
 		}
 	}
-	c.m[key] = cached{msg: msg.Copy(), stored: now, expires: now.Add(ttl)}
+	c.m[key] = cached{msg: msg.Copy(), stored: now, expires: now.Add(ttl), ttl: ttl}
 }

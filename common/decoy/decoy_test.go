@@ -122,3 +122,57 @@ func TestDecoy_FastStartCloseClosesListener(t *testing.T) {
 		}
 	}
 }
+
+func TestDecoy_FleetDiversityPreventsStaticFingerprint(t *testing.T) {
+	cssPaths := map[string]struct{}{}
+	cssETags := map[string]struct{}{}
+	iconPaths := map[string]struct{}{}
+	aboutBodies := map[string]struct{}{}
+	cssRe := regexp.MustCompile(`rel="stylesheet" href="([^"]+)"`)
+	iconRe := regexp.MustCompile(`rel="icon" href="([^"]+)"`)
+
+	for i := 0; i < 16; i++ {
+		seed := "fleet-node-" + string(rune('a'+i)) + ".example.test"
+		h := Handler(seed)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("seed %s: status %d", seed, rec.Code)
+		}
+		if rec.Header().Get("Referrer-Policy") == "" {
+			t.Fatalf("seed %s: missing Referrer-Policy header", seed)
+		}
+		body := rec.Body.String()
+		cm := cssRe.FindStringSubmatch(body)
+		im := iconRe.FindStringSubmatch(body)
+		if cm == nil || im == nil {
+			t.Fatalf("seed %s: missing stylesheet or icon link", seed)
+		}
+		cssPaths[cm[1]] = struct{}{}
+		iconPaths[im[1]] = struct{}{}
+
+		cssRec := httptest.NewRecorder()
+		h.ServeHTTP(cssRec, httptest.NewRequest(http.MethodGet, cm[1], nil))
+		if cssRec.Code != http.StatusOK {
+			t.Fatalf("seed %s: css %s returned %d", seed, cm[1], cssRec.Code)
+		}
+		cssETags[cssRec.Header().Get("ETag")] = struct{}{}
+
+		iconRec := httptest.NewRecorder()
+		h.ServeHTTP(iconRec, httptest.NewRequest(http.MethodGet, im[1], nil))
+		if iconRec.Code != http.StatusOK {
+			t.Fatalf("seed %s: icon %s returned %d", seed, im[1], iconRec.Code)
+		}
+
+		aboutRec := httptest.NewRecorder()
+		h.ServeHTTP(aboutRec, httptest.NewRequest(http.MethodGet, "/about", nil))
+		if aboutRec.Code != http.StatusOK {
+			t.Fatalf("seed %s: /about returned %d", seed, aboutRec.Code)
+		}
+		aboutBodies[aboutRec.Body.String()] = struct{}{}
+	}
+	if len(cssPaths) < 3 || len(cssETags) < 8 || len(iconPaths) < 2 || len(aboutBodies) < 8 {
+		t.Fatalf("insufficient fleet diversity: cssPaths=%d cssETags=%d iconPaths=%d aboutBodies=%d",
+			len(cssPaths), len(cssETags), len(iconPaths), len(aboutBodies))
+	}
+}
