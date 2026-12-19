@@ -64,6 +64,12 @@ type params struct {
 	// BlockSMTP drops outbound NEW TCP connections to port 25 to public
 	// addresses to protect server IP reputation from SMTP spam abuse.
 	BlockSMTP bool
+	// BlockAbusePorts drops outbound NEW connections to worm/telnet/UDP
+	// amplification ports on public addresses.
+	BlockAbusePorts bool
+	// OutboundScanGuard rate-limits targeted outbound non-web TCP bursts to
+	// any single external destination to prevent outbound port-scan blacklisting.
+	OutboundScanGuard bool
 	// StealthPing suppresses ICMP/ICMPv6 echo-request replies to strangers
 	// when Firewall is active.
 	StealthPing bool
@@ -188,13 +194,15 @@ var setDefs = []string{
 	"open_tcp { type inet_service; flags interval; }",
 	"open_udp { type inet_service; flags interval; }",
 	"untrack_udp { type inet_service; }",
+	"outflood4 { type ipv4_addr; flags dynamic,timeout; timeout 1m; size 65536; }",
+	"outflood6 { type ipv6_addr; flags dynamic,timeout; timeout 1m; size 65536; }",
 }
 
 var counters = []string{"banned", "invalid", "new", "flood", "conncap", "lockdown", "closed", "scan", "scanned", "outbound_abuse"}
 
 // Sets refilled on every rendering. The ban, trust and known sets are not:
 // they carry state the rendering must not lose.
-var refilled = []string{"tports", "uports", "exempt", "allow4", "allow6", "flood4", "flood6", "conn4", "conn6", "open_tcp", "open_udp", "lit_tcp", "lit_udp", "sshports", "untrack_udp"}
+var refilled = []string{"tports", "uports", "exempt", "allow4", "allow6", "flood4", "flood6", "conn4", "conn6", "open_tcp", "open_udp", "lit_tcp", "lit_udp", "sshports", "untrack_udp", "outflood4", "outflood6"}
 
 func elements(ports []int) string {
 	ports = slices.Clone(ports)
@@ -450,15 +458,34 @@ func render(p params) string {
 		rule("input", "udp dport @open_udp return")
 		rule("input", `meta l4proto { tcp, udp } counter name "closed" drop`)
 	}
-	if p.BlockSMTP {
-		// Prevent compromised/abusive subscribers from sending raw SMTP spam
-		// on port 25 and getting the server IP blacklisted (Spamhaus, hosting
-		// abuse desks). Authenticated mail submission (465/587), loopback,
-		// private networks and AllowList remain untouched.
+	if p.BlockSMTP || p.BlockAbusePorts || p.OutboundScanGuard {
+		// Outbound IP-reputation guard across every core: loopback, private
+		// networks and AllowList are always exempt; only NEW outbound flows are
+		// inspected so established traffic pays zero cost.
 		rule("outguard", `oifname "lo" return`)
+		rule("outguard", "ct state != new return")
 		rule("outguard", "ip daddr @allow4 return")
 		rule("outguard", "ip6 daddr @allow6 return")
-		rule("outguard", `ct state new tcp dport 25 counter name "outbound_abuse" drop`)
+		if p.BlockSMTP {
+			// Prevent compromised/abusive subscribers from sending raw SMTP spam
+			// on port 25 and getting the server IP blacklisted (Spamhaus, hosting
+			// abuse desks). Authenticated mail submission (465/587) stays open.
+			rule("outguard", `tcp dport 25 counter name "outbound_abuse" drop`)
+		}
+		if p.BlockAbusePorts {
+			// Block classic worm, telnet brute-force and UDP amplification ports
+			// on public destinations (Telnet 23, MSRPC 135, NetBIOS 137-139,
+			// SMB 445, QOTD 17, Chargen 19, SSDP 1900, Memcached 11211).
+			rule("outguard", `tcp dport { 23, 135, 137-139, 445 } counter name "outbound_abuse" drop`)
+			rule("outguard", `udp dport { 17, 19, 135, 137-139, 445, 1900, 11211 } counter name "outbound_abuse" drop`)
+		}
+		if p.OutboundScanGuard {
+			// Dampen targeted outbound port-scans / SYN floods against a single
+			// external host on non-web/non-DNS ports without touching normal
+			// HTTP/HTTPS/DNS/CDN traffic.
+			rule("outguard", `tcp dport != { 53, 80, 443, 8080, 8443 } add @outflood4 { ip daddr limit rate over 40/second burst 80 packets } counter name "outbound_abuse" drop`)
+			rule("outguard", `tcp dport != { 53, 80, 443, 8080, 8443 } add @outflood6 { ip6 daddr & ffff:ffff:ffff:ffff:: limit rate over 40/second burst 80 packets } counter name "outbound_abuse" drop`)
+		}
 	}
 	return b.String()
 }

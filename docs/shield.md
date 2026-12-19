@@ -191,6 +191,8 @@ Every field is optional:
     "UntrackMDNS": true,
     "Hardening": true,
     "BlockOutboundSMTP": true,
+    "BlockOutboundAbusePorts": true,
+    "OutboundScanGuard": true,
     "StealthPing": false
   }
 }
@@ -209,6 +211,13 @@ Every field is optional:
   every core so spam bots behind a subscription cannot blacklist the server IP
   (default on; authenticated mail submission 465/587, loopback, private
   networks and `AllowList` stay open).
+- `BlockOutboundAbusePorts`: block outbound connections to worm, telnet and
+  UDP amplification ports (TCP 23/135/137-139/445, UDP
+  17/19/135/137-139/445/1900/11211) on public addresses across every core
+  (default on; loopback, private networks and `AllowList` stay open).
+- `OutboundScanGuard`: dampen targeted outbound non-web TCP bursts against any
+  single external host (`>40/s burst 80`) to stop outbound port-scan
+  blacklisting without touching HTTP/HTTPS/DNS/CDN traffic (default on).
 - `StealthPing`: drop ICMP/ICMPv6 echo requests from untrusted strangers while
   `AllowList` and trusted users still receive replies (default off).
 - `Enable: false` turns the whole shield off. Changes take effect on restart.

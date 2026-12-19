@@ -335,13 +335,15 @@ func RemoveNode(tag string) {
 // before the loop starts.
 func (m *Manager) params() params {
 	p := params{
-		Allow:       append(slices.Clone(m.allow), m.panelIPs...),
-		Ban:         m.warmed,
-		Lockdown:    m.adapt.lockdown,
-		Firewall:    m.firewall,
-		NoConnCap:   m.noConnCap,
-		BlockSMTP:   m.cfg.BlockOutboundSMTPEnabled(),
-		StealthPing: m.cfg.StealthPingEnabled(),
+		Allow:             append(slices.Clone(m.allow), m.panelIPs...),
+		Ban:               m.warmed,
+		Lockdown:          m.adapt.lockdown,
+		Firewall:          m.firewall,
+		NoConnCap:         m.noConnCap,
+		BlockSMTP:         m.cfg.BlockOutboundSMTPEnabled(),
+		BlockAbusePorts:   m.cfg.BlockOutboundAbusePortsEnabled(),
+		OutboundScanGuard: m.cfg.OutboundScanGuardEnabled(),
+		StealthPing:       m.cfg.StealthPingEnabled(),
 	}
 	exempt := map[int]bool{}
 	for _, n := range m.nodes {

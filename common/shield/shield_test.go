@@ -954,18 +954,40 @@ func TestRenderOutboundSMTPGuardAndScannerFlags(t *testing.T) {
 	if !((conf.ShieldConfig{}).BlockOutboundSMTPEnabled()) {
 		t.Fatal("BlockOutboundSMTP should default to true")
 	}
+	if !((conf.ShieldConfig{}).BlockOutboundAbusePortsEnabled()) {
+		t.Fatal("BlockOutboundAbusePorts should default to true")
+	}
+	if !((conf.ShieldConfig{}).OutboundScanGuardEnabled()) {
+		t.Fatal("OutboundScanGuard should default to true")
+	}
 	if (conf.ShieldConfig{}).StealthPingEnabled() {
 		t.Fatal("StealthPing should default to false")
 	}
 
-	s := render(params{Firewall: true, BlockSMTP: true, Rate: 20, Burst: 100, MaxConn: 400, BanSeconds: 600})
+	s := render(params{
+		Firewall:          true,
+		BlockSMTP:         true,
+		BlockAbusePorts:   true,
+		OutboundScanGuard: true,
+		Rate:              20,
+		Burst:             100,
+		MaxConn:           400,
+		BanSeconds:        600,
+	})
 	for _, want := range []string{
 		`add counter inet v2bx_shield outbound_abuse`,
+		`add set inet v2bx_shield outflood4`,
+		`add set inet v2bx_shield outflood6`,
 		`add chain inet v2bx_shield outguard { type filter hook output priority 0; policy accept; }`,
 		`add rule inet v2bx_shield outguard oifname "lo" return`,
+		`add rule inet v2bx_shield outguard ct state != new return`,
 		`add rule inet v2bx_shield outguard ip daddr @allow4 return`,
 		`add rule inet v2bx_shield outguard ip6 daddr @allow6 return`,
-		`add rule inet v2bx_shield outguard ct state new tcp dport 25 counter name "outbound_abuse" drop`,
+		`add rule inet v2bx_shield outguard tcp dport 25 counter name "outbound_abuse" drop`,
+		`add rule inet v2bx_shield outguard tcp dport { 23, 135, 137-139, 445 } counter name "outbound_abuse" drop`,
+		`add rule inet v2bx_shield outguard udp dport { 17, 19, 135, 137-139, 445, 1900, 11211 } counter name "outbound_abuse" drop`,
+		`add rule inet v2bx_shield outguard tcp dport != { 53, 80, 443, 8080, 8443 } add @outflood4 { ip daddr limit rate over 40/second burst 80 packets } counter name "outbound_abuse" drop`,
+		`add rule inet v2bx_shield outguard tcp dport != { 53, 80, 443, 8080, 8443 } add @outflood6 { ip6 daddr & ffff:ffff:ffff:ffff:: limit rate over 40/second burst 80 packets } counter name "outbound_abuse" drop`,
 		`tcp flags & (syn|urg) == (syn|urg) goto badflags`,
 		`tcp flags & (syn|psh) == (syn|psh) goto badflags`,
 		`tcp flags & (fin|rst) == (fin|rst) goto badflags`,
@@ -979,10 +1001,10 @@ func TestRenderOutboundSMTPGuardAndScannerFlags(t *testing.T) {
 		}
 	}
 
-	// Disabling BlockSMTP leaves outguard empty.
-	off := render(params{BlockSMTP: false, Rate: 20, Burst: 100, MaxConn: 400, BanSeconds: 600})
+	// Disabling all outbound guards leaves outguard empty.
+	off := render(params{BlockSMTP: false, BlockAbusePorts: false, OutboundScanGuard: false, Rate: 20, Burst: 100, MaxConn: 400, BanSeconds: 600})
 	if strings.Contains(off, "add rule inet v2bx_shield outguard") {
-		t.Fatalf("outguard had rules when BlockSMTP=false:\n%s", off)
+		t.Fatalf("outguard had rules when outbound guards were off:\n%s", off)
 	}
 
 	// StealthPing drops strangers' echo-request while allowing trust/known and keeping NDP/PMTUD.

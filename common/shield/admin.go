@@ -77,8 +77,8 @@ func describe(data []byte) string {
 	fmt.Fprintf(&b, "Known (7 days):  %d addresses\n", sizes["known4"]+sizes["known6"])
 	fmt.Fprintf(&b, "CDN and relays:  %d addresses (carried real traffic: never limited)\n", sizes["busy4"]+sizes["busy6"])
 	fmt.Fprintf(&b, "Scanner bots:    %d addresses banned (knocked on ports where nothing listens)\n", sizes["scan4"]+sizes["scan6"])
-	fmt.Fprintf(&b, "Packets dropped: banned %d, flood %d, too many connections %d, malformed %d, lockdown %d, closed ports %d, scanners %d\n",
-		counts["banned"], counts["flood"], counts["conncap"], counts["invalid"], counts["lockdown"], counts["closed"], counts["scanned"])
+	fmt.Fprintf(&b, "Packets dropped: banned %d, flood %d, too many connections %d, malformed %d, lockdown %d, closed ports %d, scanners %d, outbound abuse %d\n",
+		counts["banned"], counts["flood"], counts["conncap"], counts["invalid"], counts["lockdown"], counts["closed"], counts["scanned"], counts["outbound_abuse"])
 	return b.String()
 }
 
