@@ -312,8 +312,31 @@ func (c *Controller) markRemovedTrafficUsers(users []panel.UserInfo) {
 	}
 }
 
+// membershipChange says what a new list means for the users the node serves:
+// who left, who joined, and whose limits may be others now. The panel often
+// says so itself, which spares comparing two long lists for a few users - but
+// only for the list it sent before, and a failed reload may have left the node
+// with an older one.
+func (c *Controller) membershipChange(update *panel.UserUpdate) (deleted, added, limits []panel.UserInfo) {
+	if update.From != nil && len(update.From) == len(c.userList) &&
+		(len(c.userList) == 0 || &update.From[0] == &c.userList[0]) {
+		return update.Removed, update.Added, update.Limits
+	}
+	deleted, added = compareUserList(c.userList, update.Users)
+	return deleted, added, update.Users
+}
+
+// setUserList remembers the list the node serves from now on.
+func (c *Controller) setUserList(users, deleted, added []panel.UserInfo) {
+	c.userList = users
+	c.userCount.Store(int64(len(users)))
+	c.updateUIDIndex(deleted, added)
+}
+
 // compareUserList reports pure *membership* changes: who joined this node's
-// group and who left. It keys on the UUID alone.
+// group and who left. It keys on the UUID, and on the account it belongs to:
+// one that moved to another account leaves and joins, or its traffic would
+// still be billed to the account it had.
 //
 // It deliberately ignores the users' limits. The added/deleted sets it returns
 // drive DelUsers/AddUsers on the core, which tears the user out of the inbound
@@ -328,7 +351,7 @@ func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo
 	}
 
 	for _, user := range new {
-		if _, exists := oldMap[user.Uuid]; !exists {
+		if i, exists := oldMap[user.Uuid]; !exists || old[i].Id != user.Id {
 			added = append(added, user)
 		} else {
 			delete(oldMap, user.Uuid)

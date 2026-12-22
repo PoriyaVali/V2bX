@@ -101,15 +101,14 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	}
 	// get user info
 	//
-	// userListFresh separates "the panel sent a list" from "the panel said
-	// nothing changed". Only the first lets us act on membership below - and
+	// No update separates "the panel said nothing changed" from "the panel
+	// sent a list". Only the second lets us act on membership below - and
 	// crucially, a fresh list that is EMPTY is an answer, not a non-answer: it
-	// means nobody is authorised here any more. Testing len(newU) instead
+	// means nobody is authorised here any more. Testing its length instead
 	// collapsed those two cases and left cut-off users connected.
-	newU, err := c.apiClient.GetUserList()
-	userListFresh := true
+	update, err := c.apiClient.GetUserUpdate()
 	if errors.Is(err, panel.ErrUserListNotModified) {
-		userListFresh, newU, err = false, nil, nil
+		update, err = nil, nil
 	}
 	if err != nil {
 		log.WithFields(log.Fields{
@@ -158,7 +157,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		newN = nil
 	}
 	if newN != nil {
-		c.reloadNode(newN, newU, userListFresh, newA)
+		c.reloadNode(newN, update, newA)
 		return nil
 	}
 	// update alive list
@@ -166,10 +165,10 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		c.limiter.SetAliveList(newA)
 	}
 	// node no changed, check users
-	if !userListFresh {
+	if update == nil {
 		return nil
 	}
-	deleted, added := compareUserList(c.userList, newU)
+	deleted, added, limits := c.membershipChange(update)
 	if len(deleted) > 0 {
 		// have deleted users
 		err = c.server.DelUsers(deleted, c.tag, c.info)
@@ -223,9 +222,9 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	}
 	// Speed/device limits can change without membership changing, and the panel
 	// pushes them on every /user poll — sync them in place so an admin's edit
-	// lands within one pull interval instead of waiting for a node reload. Cheap
-	// (one sync.Map load per user) and it never disturbs a live connection.
-	c.limiter.UpdateUserLimits(c.tag, newU)
+	// lands within one pull interval instead of waiting for a node reload. It
+	// never disturbs a live connection.
+	c.limiter.UpdateUserLimits(c.tag, limits)
 	// One core enforces its limits itself rather than through the limiter, so
 	// the line above never reaches it: an admin's change would only apply to
 	// users who joined afterwards, and a subscriber whose plan changed would
@@ -234,11 +233,9 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	if up, ok := c.server.(interface {
 		UpdateUserLimits(tag string, users []panel.UserInfo)
 	}); ok {
-		up.UpdateUserLimits(c.tag, newU)
+		up.UpdateUserLimits(c.tag, limits)
 	}
-	c.userList = newU
-	c.userCount.Store(int64(len(newU)))
-	c.syncUIDIndex()
+	c.setUserList(update.Users, deleted, added)
 	if len(added)+len(deleted) != 0 {
 		storeProblem(&c.reloadProblem, nil)
 		log.WithField("tag", c.tag).
@@ -251,7 +248,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 // node-info goroutine with opMu held. Any step that fails leaves needsReload
 // set, so the next poll carries on from here instead of trusting a config
 // that never made it into the core.
-func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, userListFresh bool, newA map[int]int) {
+func (c *Controller) reloadNode(newN *panel.NodeInfo, update *panel.UserUpdate, newA map[int]int) {
 	c.needsReload = true
 	tag, l := c.tag, c.limiter
 	if l == nil {
@@ -278,13 +275,12 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, use
 	// every device registration was thrown away, so a device_limit=1 user
 	// reconnecting after the reload was counted against their own device.
 	var deleted, added []panel.UserInfo
-	if userListFresh {
-		deleted, added = compareUserList(c.userList, newU)
+	if update != nil {
+		var limits []panel.UserInfo
+		deleted, added, limits = c.membershipChange(update)
 		l.UpdateUser(tag, added, deleted)
-		l.UpdateUserLimits(tag, newU)
-		c.userList = newU
-		c.userCount.Store(int64(len(newU)))
-		c.syncUIDIndex()
+		l.UpdateUserLimits(tag, limits)
+		c.setUserList(update.Users, deleted, added)
 	}
 	if c.LimitConfig.EnableDynamicSpeedLimit {
 		c.trafficMu.Lock()

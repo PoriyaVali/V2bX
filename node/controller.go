@@ -142,22 +142,25 @@ func (c *Controller) setIdentity(tag string, l *limiter.Limiter) {
 	c.stateMu.Unlock()
 }
 
-// syncUIDIndex rebuilds the UID->UUID lookup that SpeedChecker uses to resolve
-// a user without racing on userList (which only the nodeInfoMonitor goroutine
-// owns). It is a no-op unless dynamic speed limiting is enabled, so nodes that
-// don't use the feature pay nothing. Callers must already own the userList
-// (i.e. run on the nodeInfoMonitor goroutine or during Start).
-func (c *Controller) syncUIDIndex() {
+// updateUIDIndex keeps the UID->UUID lookup in step with userList. SpeedChecker
+// uses it to resolve a user without racing on userList (which only the
+// nodeInfoMonitor goroutine owns). It is a no-op unless dynamic speed limiting
+// is enabled, so nodes that don't use the feature pay nothing.
+func (c *Controller) updateUIDIndex(deleted, added []panel.UserInfo) {
 	if !c.LimitConfig.EnableDynamicSpeedLimit {
 		return
 	}
-	m := make(map[int]string, len(c.userList))
-	for i := range c.userList {
-		m[c.userList[i].Id] = c.userList[i].Uuid
-	}
 	c.trafficMu.Lock()
-	c.uidToUUID = m
-	c.trafficMu.Unlock()
+	defer c.trafficMu.Unlock()
+	if c.uidToUUID == nil {
+		c.uidToUUID = make(map[int]string, len(added))
+	}
+	for i := range deleted {
+		delete(c.uidToUUID, deleted[i].Id)
+	}
+	for i := range added {
+		c.uidToUUID[added[i].Id] = added[i].Uuid
+	}
 }
 
 // Start implement the Start() function of the service interface
@@ -258,12 +261,11 @@ func (c *Controller) Start() (err error) {
 		return fmt.Errorf("add users error: %s", err)
 	}
 	log.WithField("tag", tag).Infof("Added %d new users", added)
-	c.userCount.Store(int64(len(c.userList)))
 	c.setInfo(node)
 	c.opMu.Lock()
 	c.nodeUp = true
 	c.opMu.Unlock()
-	c.syncUIDIndex()
+	c.setUserList(c.userList, nil, c.userList)
 	c.startTasks(node)
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 
 	"encoding/json/v2"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -45,17 +46,43 @@ type AliveMap struct {
 // ResetUserCache makes the next poll fetch a full list after an application
 // failure. A parsed response is not necessarily a successfully applied list.
 func (c *Client) ResetUserCache() {
-	c.userEtag = ""
+	c.userEtag, c.users = "", nil
 }
 
-// GetUserList will pull user from v2board
+// GetUserList returns everybody who may use the node.
 func (c *Client) GetUserList() ([]UserInfo, error) {
+	update, err := c.GetUserUpdate()
+	if err != nil {
+		return nil, err
+	}
+	return update.Users, nil
+}
+
+// GetUserUpdate asks the panel who may use the node. An Irboard that knows
+// which list this client has sends what changed since; every other answer is
+// the whole list.
+func (c *Client) GetUserUpdate() (*UserUpdate, error) {
+	update, err := c.requestUsers()
+	if errors.Is(err, errUserChanges) {
+		// Our list is not the one the panel took the changes for. They are of
+		// no use then, and a wrong list must not outlive this poll.
+		log.WithError(err).Warn("The panel's user changes do not fit; fetching the whole list")
+		c.ResetUserCache()
+		update, err = c.requestUsers()
+	}
+	return update, err
+}
+
+func (c *Client) requestUsers() (*UserUpdate, error) {
 	const path = "/api/v1/server/UniProxy/user"
-	r, err := c.client.R().
+	req := c.client.R().
 		SetHeader("If-None-Match", c.userEtag).
 		SetHeader("X-Response-Format", "msgpack").
-		SetDoNotParseResponse(true).
-		Get(path)
+		SetDoNotParseResponse(true)
+	if c.userEtag != "" {
+		req.SetHeader(userDeltaHeader, "1")
+	}
+	r, err := req.Get(path)
 	if r != nil && r.RawResponse != nil && r.RawResponse.Body != nil {
 		defer r.RawResponse.Body.Close()
 	}
@@ -78,6 +105,14 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 		limit = maxPanelResponseBytes
 	}
 	reader := &io.LimitedReader{R: r.RawResponse.Body, N: int64(limit) + 1}
+	if c.userEtag != "" && r.Header().Get(userDeltaHeader) == "1" {
+		update, err := c.applyUserChanges(reader)
+		if err != nil {
+			return nil, err
+		}
+		c.userEtag, c.users = r.Header().Get("ETag"), update.Users
+		return update, nil
+	}
 	userlist := &UserListBody{}
 	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
 		decoder := msgpack.NewDecoder(reader)
@@ -104,8 +139,8 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 			return nil, fmt.Errorf("decode user list error: invalid identity at index %d", i)
 		}
 	}
-	c.userEtag = r.Header().Get("ETag")
-	return userlist.Users, nil
+	c.userEtag, c.users = r.Header().Get("ETag"), userlist.Users
+	return &UserUpdate{Users: userlist.Users}, nil
 }
 
 func decodeMsgpackUserList(decoder *msgpack.Decoder, userlist *UserListBody) error {
@@ -127,21 +162,8 @@ func decodeMsgpackUserList(decoder *msgpack.Decoder, userlist *UserListBody) err
 		}
 		seen[name] = struct{}{}
 		if name == "users" {
-			n, err := decoder.DecodeArrayLen()
-			if err != nil {
+			if userlist.Users, err = decodeMsgpackUsers(decoder); err != nil {
 				return err
-			}
-			if n < 0 {
-				return fmt.Errorf("expected users array")
-			}
-			// A MessagePack array header alone can claim billions of users.
-			// Grow as records arrive, rather than allocating from that claim.
-			userlist.Users = make([]UserInfo, 0, min(n, 1024))
-			for j := 0; j < n; j++ {
-				userlist.Users = append(userlist.Users, UserInfo{})
-				if err := decoder.Decode(&userlist.Users[j]); err != nil {
-					return err
-				}
 			}
 		} else if err := decoder.Skip(); err != nil {
 			return err
@@ -154,6 +176,26 @@ func decodeMsgpackUserList(decoder *msgpack.Decoder, userlist *UserListBody) err
 		return fmt.Errorf("unexpected data after user-list object")
 	}
 	return nil
+}
+
+func decodeMsgpackUsers(decoder *msgpack.Decoder) ([]UserInfo, error) {
+	n, err := decoder.DecodeArrayLen()
+	if err != nil {
+		return nil, err
+	}
+	if n < 0 {
+		return nil, fmt.Errorf("expected users array")
+	}
+	// A MessagePack array header alone can claim billions of users.
+	// Grow as records arrive, rather than allocating from that claim.
+	users := make([]UserInfo, 0, min(n, 1024))
+	for i := 0; i < n; i++ {
+		users = append(users, UserInfo{})
+		if err := decoder.Decode(&users[i]); err != nil {
+			return nil, err
+		}
+	}
+	return users, nil
 }
 
 // GetUserAlive fetches the fleet-wide alive_ip count per user.

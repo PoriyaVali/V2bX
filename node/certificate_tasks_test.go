@@ -95,7 +95,7 @@ func TestCertificateFailurePreservesTheLiveCoreDuringReload(t *testing.T) {
 	_, beforeInfo, _ := c.state()
 	node := &panel.NodeInfo{Type: "anytls", Security: panel.Tls, Common: &panel.CommonNode{ServerPort: 5555}}
 	c.opMu.Lock()
-	c.reloadNode(node, []panel.UserInfo{{Id: 2, Uuid: "u2"}}, true, nil)
+	c.reloadNode(node, &panel.UserUpdate{Users: []panel.UserInfo{{Id: 2, Uuid: "u2"}}}, nil)
 	c.opMu.Unlock()
 	if got := core.servedPort(c.tag); got != before || !c.nodeUp || !c.needsReload {
 		t.Fatalf("certificate failure retired the working core: before=%d after=%d up=%v retry=%v", before, got, c.nodeUp, c.needsReload)

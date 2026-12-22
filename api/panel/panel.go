@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -46,20 +48,49 @@ type Client struct {
 	NodeId           int
 	nodeEtag         string
 	userEtag         string
+	users            []UserInfo // the list userEtag stands for; its changes are applied to it
 	responseBodyHash string
 	UserList         *UserListBody
 	AliveMap         *AliveMap
 }
 
-func New(c *conf.ApiConfig) (*Client, error) {
-	var client *resty.Client
-	if c.APISendIP != "" {
-		client = resty.NewWithLocalAddr(&net.TCPAddr{
-			IP: net.ParseIP(c.APISendIP),
-		})
-	} else {
-		client = resty.New()
+// transports holds the connections to the panels, by the address they are made
+// from: *http.Transport by APISendIP. One process serves many nodes of the same
+// panel, and each of them used to keep a TLS connection of its own to it.
+var transports sync.Map
+
+func transportFrom(sendIP string) *http.Transport {
+	if t, ok := transports.Load(sendIP); ok {
+		return t.(*http.Transport)
 	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	if sendIP != "" {
+		dialer.LocalAddr = &net.TCPAddr{IP: net.ParseIP(sendIP)}
+	}
+	t, _ := transports.LoadOrStore(sendIP, &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   runtime.GOMAXPROCS(0) + 1,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		// A connection that dies without a word - the panel's server lost
+		// power, a firewall on the way forgot it - is not noticed by HTTP/2:
+		// a request that times out ends its stream, and the next one goes out
+		// on the same connection. Every poll and report failed until the
+		// kernel gave up on it, a quarter of an hour later. So ask after 15
+		// silent seconds, and drop a connection that does not answer.
+		HTTP2: &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 10 * time.Second},
+	})
+	return t.(*http.Transport)
+}
+
+func New(c *conf.ApiConfig) (*Client, error) {
+	// Each client has its own timeout, cookies, redirect policy and retries;
+	// only the connections are shared.
+	client := resty.New().SetTransport(transportFrom(c.APISendIP))
 	client.SetHeader("User-Agent", userAgent)
 	client.SetLogger(panelLogger{token: c.Key})
 	client.SetResponseBodyLimit(maxPanelResponseBytes)
