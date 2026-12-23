@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -289,5 +291,48 @@ func TestLargeWriteIsSplitIntoFrames(t *testing.T) {
 	}
 	if !bytes.Equal(got, data) {
 		t.Fatal("the stream's bytes changed in transit")
+	}
+}
+
+// takingLink takes every write at once and keeps the sizes of them.
+type takingLink struct {
+	net.Conn
+	writes []int
+}
+
+func (l *takingLink) Write(b []byte) (int, error) {
+	l.writes = append(l.writes, len(b))
+	return len(b), nil
+}
+
+// 🔴 Regression: a download costs no memory of its own. sing copies it in
+// pieces of 65535 bytes, and one with its header was put together in a new
+// buffer of 65542 bytes, over the largest size that is pooled, so a node
+// allocated and cleared 1.1 GB for every GB it sent.
+//
+// What leaves is unchanged: full chunks of 16 KiB, the header in the first of
+// them, so the records on the wire look as they did.
+func TestDownloadsAllocateNothing(t *testing.T) {
+	const pieces = 200
+	link := &takingLink{writes: make([]int, 0, 8*pieces)}
+	s := NewServerSession(link, nil, nil, logger.NOP())
+	data := make([]byte, maxFrameDataLen)
+	if n, err := s.writeDataFrame(3, data); n != len(data) || err != nil {
+		t.Fatalf("%d bytes written, %v", n, err)
+	}
+	if want := []int{writeChunk, writeChunk, writeChunk, writeChunk, headerOverHeadSize - 1}; !slices.Equal(link.writes, want) {
+		t.Errorf("a piece left in writes of %v bytes, want %v", link.writes, want)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range pieces {
+		if _, err := s.writeDataFrame(3, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if each := (after.TotalAlloc - before.TotalAlloc) / pieces; each > writeChunk/2 {
+		t.Errorf("%d bytes allocated for every %d sent", each, len(data))
 	}
 }

@@ -392,14 +392,15 @@ func (s *Session) writeDataFrame(sid uint32, data []byte) (int, error) {
 	if dataLen == 0 {
 		return 0, nil
 	}
+	if !s.isClient {
+		return s.writeServerData(sid, data)
+	}
 	frames := (dataLen + maxFrameDataLen - 1) / maxFrameDataLen
 	buffer := buf.NewSize(dataLen + frames*headerOverHeadSize)
 	for rest := data; len(rest) > 0; {
 		chunk := rest[:min(len(rest), maxFrameDataLen)]
 		rest = rest[len(chunk):]
-		buffer.WriteByte(cmdPSH)
-		binary.BigEndian.PutUint32(buffer.Extend(4), sid)
-		binary.BigEndian.PutUint16(buffer.Extend(2), uint16(len(chunk)))
+		putDataHeader(buffer.Extend(headerOverHeadSize), sid, len(chunk))
 		buffer.Write(chunk)
 	}
 	_, err := s.writeConn(buffer.Bytes())
@@ -409,6 +410,39 @@ func (s *Session) writeDataFrame(sid uint32, data []byte) (int, error) {
 	}
 
 	return dataLen, nil
+}
+
+func putDataHeader(header []byte, sid uint32, dataLen int) {
+	header[0] = cmdPSH
+	binary.BigEndian.PutUint32(header[1:], sid)
+	binary.BigEndian.PutUint16(header[5:], uint16(dataLen))
+}
+
+// writeServerData is writeDataFrame for the server, which neither pads nor
+// holds back what it writes. Only the chunk with the header is put together in
+// a buffer, the others leave from data as they are. One buffer for all of it
+// was larger than any that is pooled once a download is copied 64 KB at a
+// time: more memory was allocated, cleared and collected than traffic moved.
+func (s *Session) writeServerData(sid uint32, data []byte) (int, error) {
+	s.connLock.Lock()
+	defer s.connLock.Unlock()
+	s.progress.Store(time.Now().UnixNano())
+
+	first := buf.Get(min(writeChunk, headerOverHeadSize+len(data)))
+	defer buf.Put(first)
+	for rest := data; len(rest) > 0; {
+		frame := rest[:min(len(rest), maxFrameDataLen)]
+		rest = rest[len(frame):]
+		putDataHeader(first, sid, len(frame))
+		taken := copy(first[headerOverHeadSize:], frame)
+		if _, err := s.writeInChunks(first[:headerOverHeadSize+taken]); err != nil {
+			return 0, err
+		}
+		if _, err := s.writeInChunks(frame[taken:]); err != nil {
+			return 0, err
+		}
+	}
+	return len(data), nil
 }
 
 func (s *Session) writeControlFrame(frame frame) (int, error) {
