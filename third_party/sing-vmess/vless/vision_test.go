@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -292,5 +293,41 @@ func TestVisionFiltersBothDirectionsAtOnce(t *testing.T) {
 	}
 	if err := <-written; err != nil {
 		t.Error(err)
+	}
+}
+
+// The memory for a block was somebody's before. What they left in it went to the
+// other side as padding.
+func TestPaddingIsNotWhatWasInMemory(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	vision, err := NewVisionConn(&records{Conn: a}, tls.Server(a, &tls.Config{}), visionUser, logger.NOP())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		var used []*buf.Buffer
+		for size := 64; size <= 2048; size *= 2 {
+			for j := 0; j < 4; j++ {
+				buffer := buf.NewSize(size)
+				buffer.Write(bytes.Repeat([]byte("secret, "), size/8))
+				used = append(used, buffer)
+			}
+		}
+		buf.ReleaseMulti(used)
+		vision.writeUUID = i%2 == 0
+		header := 5
+		if vision.writeUUID {
+			header += 16
+		}
+		sent := vision.padding(buf.As([]byte("content")), commandPaddingContinue, i%4 < 2)
+		if got := sent.From(header)[:7]; string(got) != "content" {
+			t.Fatalf("the block has %q", got)
+		}
+		if padding := sent.From(header + 7); len(bytes.Trim(padding, "\x00")) != 0 {
+			t.Fatalf("the padding is %q", padding)
+		}
+		sent.Release()
 	}
 }

@@ -340,7 +340,8 @@ func (c *VisionConn) padding(buffer *buf.Buffer, command byte, isTLS bool) *buf.
 		common.Must1(newBuffer.Write(buffer.Bytes()))
 		buffer.Release()
 	}
-	newBuffer.Extend(paddingLen)
+	// What was in this memory before is not for the other side.
+	common.Must(newBuffer.WriteZeroN(paddingLen))
 	c.logger.Trace("XtlsPadding ", contentLen, " ", paddingLen, " ", command)
 	return newBuffer
 }
