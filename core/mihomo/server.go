@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/PoriyaVali/V2bX/api/panel"
+	"github.com/PoriyaVali/V2bX/common/sockopt"
 	"github.com/PoriyaVali/V2bX/common/tlscert"
+	"github.com/PoriyaVali/V2bX/conf"
 	A "github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/auth"
 	C "github.com/metacubex/mihomo/constant"
@@ -460,8 +462,19 @@ func (s *socketFactory) Close() {
 		_ = c.Close()
 	}
 }
+
+// keepAlive and tuneTCP are what the sing and xray cores do to a node's
+// connections: see DefaultTCPKeepAliveIdle, DefaultTCPNotSentLowat and
+// TCPCongestionName in conf.
+var keepAlive = net.KeepAliveConfig{Enable: true, Idle: conf.DefaultTCPKeepAliveIdle * time.Second, Interval: conf.DefaultTCPKeepAliveInterval * time.Second, Count: 8}
+
+func tuneTCP(c net.Conn) {
+	sockopt.SetNotSentLowat(c, conf.DefaultTCPNotSentLowat)
+	sockopt.SetCongestion(c, "bbr")
+}
+
 func (s *socketFactory) Listen(ctx context.Context, network, address string) (net.Listener, error) {
-	l, e := new(net.ListenConfig).Listen(ctx, network, address)
+	l, e := (&net.ListenConfig{KeepAliveConfig: keepAlive}).Listen(ctx, network, address)
 	if e != nil {
 		return nil, e
 	}
@@ -476,7 +489,12 @@ func (s *socketFactory) ListenPacket(ctx context.Context, network, address strin
 	if e != nil {
 		return nil, e
 	}
-	t := &trackedPacket{PacketConn: c, owner: s}
+	udp, ok := c.(*net.UDPConn)
+	if !ok {
+		_ = c.Close()
+		return nil, fmt.Errorf("%s is not a UDP socket", network)
+	}
+	t := &trackedPacket{UDPConn: udp, owner: s}
 	if !s.add(t) {
 		return nil, net.ErrClosed
 	}
@@ -493,6 +511,7 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 	if e != nil {
 		return nil, e
 	}
+	tuneTCP(c)
 	t := &trackedConn{Conn: c, owner: l.owner}
 	if !l.owner.add(t) {
 		return nil, net.ErrClosed
@@ -516,12 +535,17 @@ func (c *trackedConn) CloseWrite() error {
 	return errors.ErrUnsupported
 }
 
+// trackedPacket keeps the methods of its UDP socket. The QUIC library looks for
+// them: with them it hands the kernel a batch of packets at a time (GSO), reads
+// in batches and enlarges the socket's buffers; behind a plain net.PacketConn it
+// makes one system call for every packet of 1.2 KB, and a burst from a client
+// overflows a buffer of 200 KB.
 type trackedPacket struct {
-	net.PacketConn
+	*net.UDPConn
 	owner *socketFactory
 }
 
-func (c *trackedPacket) Close() error { e := c.PacketConn.Close(); c.owner.remove(c); return e }
+func (c *trackedPacket) Close() error { e := c.UDPConn.Close(); c.owner.remove(c); return e }
 
 // Decoy packets are node infrastructure, kept outside the user traffic ledger.
 // Only the configured JLS endpoint can be reached through this callback.

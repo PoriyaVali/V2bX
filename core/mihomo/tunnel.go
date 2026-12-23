@@ -13,8 +13,6 @@ import (
 	"github.com/PoriyaVali/V2bX/common/counter"
 	"github.com/PoriyaVali/V2bX/common/format"
 	"github.com/PoriyaVali/V2bX/common/rate"
-	"github.com/PoriyaVali/V2bX/common/sockopt"
-	"github.com/PoriyaVali/V2bX/conf"
 	"github.com/PoriyaVali/V2bX/limiter"
 	C "github.com/metacubex/mihomo/constant"
 	M "github.com/sagernet/sing/common/metadata"
@@ -133,15 +131,7 @@ func (n *node) finish(f *flow) {
 	close(f.done)
 }
 func (n *node) dialer(network string) (*net.Dialer, error) {
-	d := &net.Dialer{
-		Timeout: time.Duration(n.config.DialTimeout) * time.Second,
-		KeepAliveConfig: net.KeepAliveConfig{
-			Enable:   true,
-			Idle:     conf.DefaultTCPKeepAliveIdle,
-			Interval: conf.DefaultTCPKeepAliveInterval,
-			Count:    8,
-		},
-	}
+	d := &net.Dialer{Timeout: time.Duration(n.config.DialTimeout) * time.Second, KeepAliveConfig: keepAlive}
 	if ip := n.options.SendIP; ip != "" {
 		addr := net.ParseIP(ip)
 		if addr == nil {
@@ -235,8 +225,7 @@ func (n *node) dialTCP(ctx context.Context, ips []netip.Addr, port uint16) (net.
 	if e != nil {
 		return nil, e
 	}
-	sockopt.SetNotSentLowat(conn, conf.DefaultTCPNotSentLowat)
-	sockopt.SetCongestion(conn, "bbr")
+	tuneTCP(conn)
 	return conn, nil
 }
 
