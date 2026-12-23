@@ -263,7 +263,12 @@ func (n *node) addUsers(users []panel.UserInfo) (int, error) {
 	}
 	next := cloneUsers(n.users)
 	n.mu.Unlock()
-	added := []*user{}
+	ids := make(map[int]struct{}, len(next)+len(users))
+	uuids := make(map[string]struct{}, len(next)+len(users))
+	for _, u := range next {
+		ids[u.id], uuids[u.uuid] = struct{}{}, struct{}{}
+	}
+	added := make([]*user, 0, len(users))
 	for _, u := range users {
 		v, e := n.makeUser(u)
 		if e != nil {
@@ -275,11 +280,12 @@ func (n *node) addUsers(users []panel.UserInfo) (int, error) {
 			}
 			return 0, errors.New("credentials shared by multiple users cannot be metered independently")
 		}
-		for _, old := range next {
-			if old.id == v.id || old.uuid == v.uuid {
-				return 0, errors.New("duplicate panel user identity")
-			}
+		_, sameID := ids[v.id]
+		_, sameUUID := uuids[v.uuid]
+		if sameID || sameUUID {
+			return 0, errors.New("duplicate panel user identity")
 		}
+		ids[v.id], uuids[v.uuid] = struct{}{}, struct{}{}
 		next[v.name] = v
 		added = append(added, v)
 	}
@@ -295,13 +301,15 @@ func (n *node) addUsers(users []panel.UserInfo) (int, error) {
 	return len(added), nil
 }
 func (n *node) delUsers(users []panel.UserInfo) error {
-	n.mu.Lock()
-	next := cloneUsers(n.users)
+	gone := make(map[string]struct{}, len(users))
 	for _, u := range users {
-		for name, v := range next {
-			if v.uuid == u.Uuid {
-				delete(next, name)
-			}
+		gone[u.Uuid] = struct{}{}
+	}
+	n.mu.Lock()
+	next := make(map[string]*user, len(n.users))
+	for name, u := range n.users {
+		if _, ok := gone[u.uuid]; !ok {
+			next[name] = u
 		}
 	}
 	unchanged := len(next) == len(n.users)
@@ -318,13 +326,14 @@ func (n *node) delUsers(users []panel.UserInfo) error {
 const maxRevoked = 4096
 
 func (n *node) replaceUsers(next map[string]*user) error {
+	// In place first: it needs no second listener, nor the certificate files,
+	// which must not keep a removed user connected while they are unreadable.
+	if n.updateUsers(next) {
+		return nil
+	}
 	prepared, e := n.buildServer(next)
 	if e != nil {
 		return e
-	}
-	if n.updateUsers(next) {
-		_ = prepared.Close()
-		return nil
 	}
 	n.mu.Lock()
 	if n.closed {
@@ -542,6 +551,11 @@ func (n *node) deviceTraffic(reset bool) map[int]map[string]int64 {
 		for ip, s := range u.devices {
 			b := atomicValue(&s.UpCounter, reset) + atomicValue(&s.DownCounter, reset)
 			if b == 0 {
+				// Subscribers change addresses all the time. One that has gone
+				// quiet and holds no flow is forgotten.
+				if reset && u.sourceFlows[ip] == 0 {
+					delete(u.devices, ip)
+				}
 				continue
 			}
 			if out[u.id] == nil {
@@ -575,7 +589,11 @@ func (n *node) online() []panel.OnlineUser {
 }
 
 func (n *node) pruneRecordsLocked() {
-	live := map[*user]bool{}
+	// One record per user who is still here: nobody to forget.
+	if len(n.records) == len(n.users) {
+		return
+	}
+	live := make(map[*user]bool, len(n.users))
 	for _, u := range n.users {
 		live[u] = true
 	}

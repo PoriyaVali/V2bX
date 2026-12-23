@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -194,6 +196,59 @@ func TestMembershipChangesKeepOtherUsersConnected(t *testing.T) {
 				t.Fatalf("removed user's upload=%d", billed[other.Id])
 			}
 		})
+	}
+}
+
+// A node can have tens of thousands of users. Each one who joined used to be
+// compared with all the others, and so was each one who left.
+func TestThousandsOfUsersJoinAndLeaveAtOnce(t *testing.T) {
+	c, info, _ := fixture(t, "socks5", nil)
+	users := make([]panel.UserInfo, 30000)
+	for i := range users {
+		users[i] = panel.UserInfo{Id: i + 100, Uuid: fmt.Sprintf("%08x-0000-4000-8000-000000000000", i)}
+	}
+	began := time.Now()
+	addUsers(t, c, users...)
+	addUsers(t, c, subscriber)
+	delUsers(t, c, info, users[:len(users)/2]...)
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("it took %v", took)
+	}
+	n, _ := c.get(t.Name())
+	if len(n.users) != len(users)/2+1 {
+		t.Fatalf("%d users, want %d", len(n.users), len(users)/2+1)
+	}
+	if _, e := c.AddUsers(&vCore.AddUsersParams{Tag: t.Name(), Users: []panel.UserInfo{{Id: 7, Uuid: users[len(users)-1].Uuid}}}); e == nil {
+		t.Error("two accounts share a UUID")
+	}
+	target := tcpEcho(t)
+	if e := tryRoundtrip(client(t, info, subscriber), target, "one of thousands"); e != nil {
+		t.Error(e)
+	}
+	if e := tryRoundtrip(client(t, info, users[0]), target, "gone"); e == nil {
+		t.Error("a removed user still connects")
+	}
+}
+
+// Users change in place without the certificate: while its files could not be
+// read, a user the panel had removed stayed.
+func TestUserLeavesWhileTheCertificateIsUnreadable(t *testing.T) {
+	other := panel.UserInfo{Id: 18, Uuid: "5b0c5bb7-3c2f-4d0e-8a44-5f7b9a5f2e11"}
+	c, info, options := fixture(t, "trusttunnel", []panel.UserInfo{subscriber, other})
+	target := tcpEcho(t)
+	kept := dial(t, client(t, info, subscriber), target)
+	if e := roundtrip(kept, []byte("before")); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.Remove(options.CertConfig.CertFile); e != nil {
+		t.Fatal(e)
+	}
+	delUsers(t, c, info, other)
+	if e := roundtrip(kept, []byte("after")); e != nil {
+		t.Errorf("a user leaving disconnected another: %v", e)
+	}
+	if e := tryRoundtrip(client(t, info, other), target, "removed"); e == nil {
+		t.Error("the removed user still connects")
 	}
 }
 
