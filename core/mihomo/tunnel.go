@@ -3,11 +3,9 @@ package mihomo
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/PoriyaVali/V2bX/common/counter"
@@ -15,16 +13,11 @@ import (
 	"github.com/PoriyaVali/V2bX/common/rate"
 	"github.com/PoriyaVali/V2bX/limiter"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
-
-var udpBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 65535)
-		return &b
-	},
-}
 
 type nodeTunnel struct {
 	*node
@@ -297,14 +290,17 @@ func (n *node) handleTCP(client net.Conn, m *C.Metadata, generation uint64) {
 	}
 	metered := counter.NewConnCounter(limited, &f.user.traffic, device)
 	done := make(chan struct{})
+	// sing's copy, as on the sing core: a connection with nothing to say waits
+	// with one small buffer, and busy ones share a pool of large ones. io.Copy
+	// makes two of 32 KB for every connection and keeps them until it is over.
 	go func() {
-		_, err := io.Copy(remote, metered)
+		_, err := bufio.Copy(remote, metered)
 		if err != nil || !closeWrite(remote) {
 			f.close()
 		}
 		close(done)
 	}()
-	_, err := io.Copy(metered, remote)
+	_, err := bufio.Copy(metered, remote)
 	if err != nil || !closeWrite(client) {
 		f.close()
 	}
@@ -342,7 +338,7 @@ type udpFlow struct {
 	key      udpKey
 	metadata C.Metadata
 	conn     net.Conn    // set by runUDP before it starts reading or writing
-	packet   C.UDPPacket // retained until reader stops; owns the reply association
+	packet   C.UDPPacket // the flow's first, dropped; it answers the client
 	device   *counter.TrafficStorage
 	limiter  *rate.LiveLimiter
 	send     chan []byte
@@ -382,9 +378,12 @@ func (n *node) sendUDP(j udpJob) {
 		}
 	}()
 	payload := append([]byte(nil), p.Data()...)
+	// A dropped packet gives its buffer back and still answers its sender. A
+	// flow keeps its first packet to answer with, so one dropped at the end
+	// held 16 KB for every name a user had looked up in the last minutes.
+	p.Drop()
 	source, e := sourceIP(m, nil)
 	if e != nil {
-		p.Drop()
 		return
 	}
 	// SDK packet addresses carry logical session IDs; the IP metadata alone
@@ -401,22 +400,18 @@ func (n *node) sendUDP(j udpJob) {
 	valid := !n.closed && !n.reloading && j.generation == n.generation
 	n.mu.Unlock()
 	if !valid {
-		p.Drop()
 		return
 	}
-	retained := false
 	if uf == nil {
 		f, device, e := n.admit(m, j.generation, source)
 		if e != nil {
 			n.logAdmission(e, source, "udp")
-			p.Drop()
 			return
 		}
 		uf = &udpFlow{flow: f, key: key, metadata: *m, packet: p, device: device, limiter: n.limiter.RateLimiter(format.UserTag(n.tag, f.user.uuid)), send: make(chan []byte, 64)}
 		// A "udp" protocol rule refuses every UDP flow, as on the sing core.
 		if n.limiter.CheckProtocolRule("udp") {
 			n.logDestination(blockedError{"a panel rule blocks UDP"}, f.user.id, source, "udp", m)
-			p.Drop()
 			n.finish(f)
 			return
 		}
@@ -424,7 +419,6 @@ func (n *node) sendUDP(j udpJob) {
 			uf.sniff = &packetSniff{}
 			if n.sniffPacket(uf, payload) {
 				n.logDestination(blockedError{"a panel rule blocks the sniffed protocol or domain"}, f.user.id, source, "udp", m)
-				p.Drop()
 				n.finish(f)
 				return
 			}
@@ -432,7 +426,6 @@ func (n *node) sendUDP(j udpJob) {
 		n.mu.Lock()
 		if n.closed || n.reloading || j.generation != n.generation {
 			n.mu.Unlock()
-			p.Drop()
 			n.finish(f)
 			return
 		}
@@ -442,18 +435,15 @@ func (n *node) sendUDP(j udpJob) {
 			n.mu.Lock()
 			delete(n.udp, key)
 			n.mu.Unlock()
-			p.Drop()
 			n.finish(f)
 			return
 		}
-		retained = true
 		// The flow resolves and dials on its own goroutine. This worker carries
 		// every packet of the node: a slow lookup here stalled all of them.
 		go n.runUDP(uf)
 	} else if uf.sniff != nil && n.sniffPacket(uf, payload) {
 		// The rest of a split QUIC ClientHello named a refused domain.
 		uf.close()
-		p.Drop()
 		return
 	}
 	uf.mu.Lock()
@@ -465,9 +455,6 @@ func (n *node) sendUDP(j udpJob) {
 		}
 	}
 	uf.mu.Unlock()
-	if !retained {
-		p.Drop()
-	}
 }
 func (n *node) runUDP(f *udpFlow) {
 	if e := n.connectUDP(f); e != nil {
@@ -543,23 +530,66 @@ func (n *node) endUDP(f *udpFlow) {
 		delete(n.udp, f.key)
 	}
 	n.mu.Unlock()
-	f.packet.Drop()
 	n.finish(f.flow)
 }
+
+// datagrams returns how to wait for a socket's next datagram, of up to 64 KB,
+// and its sender. The buffer for it is taken once it is there: a flow stays for
+// UDPTimeout after its last one, each name a user looks up is a flow of its own,
+// and most SOCKS associations are silent. The caller releases it.
+func datagrams(udp *net.UDPConn) func() (*buf.Buffer, M.Socksaddr, error) {
+	conn := bufio.NewPacketConn(udp)
+	if waiter, ok := bufio.CreatePacketReadWaiter(conn); ok && !waiter.InitializeReadWaiter(N.ReadWaitOptions{IncreaseBuffer: true}) {
+		return waiter.WaitReadPacket
+	}
+	return func() (*buf.Buffer, M.Socksaddr, error) {
+		b := buf.NewSize(65535)
+		source, e := conn.ReadPacket(b)
+		if e != nil {
+			b.Release()
+			return nil, M.Socksaddr{}, e
+		}
+		return b, source, nil
+	}
+}
+
+// replies is datagrams for a flow's connection, which behind a gateway is not a
+// socket.
+func replies(conn net.Conn) func() (*buf.Buffer, error) {
+	if udp, ok := conn.(*net.UDPConn); ok {
+		next := datagrams(udp)
+		return func() (*buf.Buffer, error) {
+			b, _, e := next()
+			return b, e
+		}
+	}
+	return func() (*buf.Buffer, error) {
+		b := buf.NewSize(65535)
+		count, e := conn.Read(b.FreeBytes())
+		if e != nil {
+			b.Release()
+			return nil, e
+		}
+		b.Truncate(count)
+		return b, nil
+	}
+}
+
 func (n *node) readUDP(f *udpFlow) {
-	bp := udpBufPool.Get().(*[]byte)
-	defer udpBufPool.Put(bp)
-	b := *bp
+	next := replies(f.conn)
 	for {
 		_ = f.conn.SetReadDeadline(time.Now().Add(time.Duration(n.config.UDPTimeout) * time.Second))
-		count, e := f.conn.Read(b)
+		b, e := next()
 		if e != nil {
 			return
 		}
+		count := b.Len()
 		if e = f.limiter.WaitContext(f.ctx, int64(count)); e != nil {
+			b.Release()
 			return
 		}
-		wrote, e := f.packet.WriteBack(b[:count], f.conn.RemoteAddr())
+		wrote, e := f.packet.WriteBack(b.Bytes(), f.conn.RemoteAddr())
+		b.Release()
 		if e != nil {
 			return
 		}

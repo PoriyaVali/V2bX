@@ -133,31 +133,30 @@ func (n *node) socksConn(c net.Conn, sockets *socketFactory, t C.Tunnel, authent
 	udpDone := make(chan struct{})
 	go func() {
 		defer close(udpDone)
-		b := make([]byte, 65535)
+		next := datagrams(relay.(*trackedPacket).UDPConn)
 		for {
-			count, addr, e := relay.ReadFrom(b)
+			b, source, e := next()
 			if e != nil {
 				return
 			}
-			source, ok := addr.(*net.UDPAddr)
-			if !ok {
-				continue
-			}
-			ip, ok := netip.AddrFromSlice(source.IP)
-			if !ok || ip.Unmap() != remoteIP.Unmap() {
+			if source.Addr.Unmap() != remoteIP.Unmap() {
+				b.Release()
 				continue
 			}
 			if pinnedPort == 0 {
-				pinnedPort = source.Port
+				pinnedPort = int(source.Port)
 			}
-			if source.Port != pinnedPort {
+			if int(source.Port) != pinnedPort {
+				b.Release()
 				continue
 			}
-			dst, payload, e := S.DecodeUDPPacket(b[:count])
+			dst, payload, e := S.DecodeUDPPacket(b.Bytes())
 			if e != nil {
+				b.Release()
 				continue
 			}
-			p := &socksPacket{conn: relay, source: addr, payload: append([]byte(nil), payload...), owner: owner}
+			p := &socksPacket{conn: relay, source: source.UDPAddr(), payload: append([]byte(nil), payload...), owner: owner}
+			b.Release()
 			t.HandleUDPPacket(A.NewPacket(dst, p, C.SOCKS5, A.WithInUser(name)))
 		}
 	}()
