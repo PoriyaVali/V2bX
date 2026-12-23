@@ -64,9 +64,16 @@ func NewXrayConfig() *XrayConfig {
 			// showed "connecting" between messages. A vanished device is still
 			// let go: nothing comes from it, so it reaches this same limit -
 			// after five minutes, as sing's keepalive settings do.
-			ConnIdle:     300,
-			UplinkOnly:   2,
-			DownlinkOnly: 4,
+			ConnIdle: 300,
+			// Seconds without traffic after which a connection is closed whose
+			// other direction has ended: the destination's (UplinkOnly) or the
+			// client's (DownlinkOnly). Clients end both at once, and all xray
+			// sees of that is the end of theirs. 1 is xray's own default. With
+			// 2 and 4, a page's worth of connections stayed on the node, with
+			// their buffers and their sockets on both sides, for four seconds
+			// after the browser had closed them.
+			UplinkOnly:   1,
+			DownlinkOnly: 1,
 			BufferSize:   64,
 		},
 	}

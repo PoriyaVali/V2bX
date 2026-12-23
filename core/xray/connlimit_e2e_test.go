@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -15,7 +16,9 @@ import (
 	vCore "github.com/PoriyaVali/V2bX/core"
 	"github.com/PoriyaVali/V2bX/core/xray/app/dispatcher"
 	"github.com/PoriyaVali/V2bX/limiter"
+	"github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
+	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/xtls/xray-core/app/proxyman"
 	coreConf "github.com/xtls/xray-core/infra/conf"
@@ -119,6 +122,11 @@ func dialThrough(t *testing.T, port int, target string) (net.Conn, bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return dialMethod(t, m, port, target)
+}
+
+func dialMethod(t *testing.T, m shadowsocks.Method, port int, target string) (net.Conn, bool) {
+	t.Helper()
 	raw, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatal(err)
@@ -203,6 +211,91 @@ func TestXray_ClosedConnectionsAreForgotten(t *testing.T) {
 		c.Close()
 	}
 	waitLinks(t, x, tag, 0)
+}
+
+// 🔴 Regression: Xray's Shadowsocks 2022 inbound never closed its end of a
+// connection, whoever ended it. Each stayed in the user's set for the life of
+// the process, so the user was refused for good after ConnLimit connections, not
+// all at once but in total - and one the client had closed stayed open on the
+// node, and to its destination, for five minutes.
+func TestXray_Shadowsocks2022ConnectionsAreForgotten(t *testing.T) {
+	const cipher = "2022-blake3-aes-128-gcm"
+	serverKey := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef"))
+	x, tag, port := xrayNodeWith(t, 3, func(info *panel.NodeInfo) {
+		info.Shadowsocks.Cipher, info.Shadowsocks.ServerKey = cipher, serverKey
+	})
+	m, err := shadowaead_2022.NewWithPassword(cipher, serverKey+":"+base64.StdEncoding.EncodeToString([]byte(e2eUUID[:16])), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{"closed by the client": echoServer(t), "closed by the destination": answerOnce(t)} {
+		for i := 0; i < 9; i++ {
+			c, ok := dialMethod(t, m, port, target)
+			if !ok {
+				t.Fatalf("connection %d, %s before it, was refused", i+1, name)
+			}
+			if name == "closed by the destination" {
+				_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				if n, err := c.Read(make([]byte, 1)); err != io.EOF {
+					t.Fatalf("read %d, %v after the destination closed", n, err)
+				}
+			}
+			c.Close()
+			waitLinks(t, x, tag, 0)
+		}
+	}
+}
+
+// answerOnce sends back the first four bytes of a connection and closes it.
+func answerOnce(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); _, _ = io.CopyN(c, c, 4) }()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// A client that closes its connection does not say so to Xray's outbound, which
+// lets go once nothing has moved for DownlinkOnly seconds. All that time the
+// connection costs as much as an open one, on the node and at its destination.
+func TestXray_ClosedConnectionsAreLetGo(t *testing.T) {
+	_, _, port := xrayNode(t, 0)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ended := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(c, c)
+		c.Close()
+		close(ended)
+	}()
+	c, ok := dialThrough(t, port, ln.Addr().String())
+	if !ok {
+		t.Fatal("connection refused")
+	}
+	c.Close()
+	select {
+	case <-ended:
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatal("the node still holds a connection its client closed 2.5 s ago")
+	}
 }
 
 // Removing the user closes what they have open, and nothing more gets in on

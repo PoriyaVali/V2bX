@@ -6,7 +6,7 @@
   "module_sum": "h1:Nf3LbPxI8F7SXIR93DuZfvn5pUz1fjF8R31bEN4t3xU=",
   "go_mod_sum": "h1:obbr2WDmr/cpQ/YLe1k0HTULnFXCO0rTWIeSrHoFk3o=",
   "patch": "xray-tls-lifecycle.patch",
-  "patch_sha256": "7f3bbbeb6b27dfe441ed95e37f1d3e75ea28ed1d344071540390d2c3b2eea494",
+  "patch_sha256": "199f060432aefa224ec9006abe43b1bd13dfbb2f712e4fe28d38365a14077007",
   "files": [
     {
       "path": "transport/internet/tls/config.go",
@@ -132,6 +132,26 @@
       "path": "proxy/vmess/validator_test.go",
       "base_sha256": "5f9c730628146a8bbac207f7494f2cb8dd5a94615678219b8aca0538c24bd9be",
       "patched_sha256": "6202e10965636face48fae503411de17a43506dab87efea4e74cd585b260d2ff"
+    },
+    {
+      "path": "common/singbridge/links_test.go",
+      "base_sha256": null,
+      "patched_sha256": "c8527384496a178e705a596aa9b7c953eb883622de5f817d2d5e5d2f6b8ee290"
+    },
+    {
+      "path": "common/singbridge/packet.go",
+      "base_sha256": "ed69b6c9be65d9b29a31e6bb3e9eecf43976e9514027c439f2d15c4e5b0da178",
+      "patched_sha256": "af5c3d619c3112c947f18db2fdb465b1812245066b9f330701e6ea5a1dbb855d"
+    },
+    {
+      "path": "common/singbridge/pipe.go",
+      "base_sha256": "e79c9921fbd68321fae5940f59aa1f27e5392c68a7e79979825e804cb6aafe9a",
+      "patched_sha256": "eb35eecd7fff31a92978d2e3550599507a2e6f8713e2fbdb241351f5556b3317"
+    },
+    {
+      "path": "proxy/shadowsocks_2022/inbound.go",
+      "base_sha256": "e9cf94394b1ae188b157dc77ac277e3e7a0259ab73a13735baeff0c197a53c26",
+      "patched_sha256": "33d99dba1432fe283f2d793ce9483ecdfdefbd7fcd068f7fddcf9e745cf7a7fa"
     }
   ]
 }

@@ -138,3 +138,29 @@ KB on its own. From 8150 bytes on (8180 with AES-128), the panic "extending out
 of bound" ended the process, for every user of every node in it. Any user could
 cause that with one large datagram to a server that answers in kind. The buffer
 now has room for all four (`TestLargeUDPAnswers`).
+
+## Shadowsocks 2022 connections that never ended
+
+`common/singbridge/pipe.go` and `packet.go` present a link to the dispatcher as
+a connection of sing's, and are what the Shadowsocks 2022 inbounds copy
+through. Their `Close` did nothing and they had no `CloseWrite`, so nobody
+closed the inbound's end of a link:
+
+- The outbound never learned that a client was done. After a client had closed
+  its connection, the connection to the destination, both sockets and the
+  buffers stayed until nothing had moved for five minutes.
+- V2bX counts a link as one of its user's connections until that end is closed.
+  It never was, whoever ended the connection, so the count only went up: after
+  `ConnLimit` connections (1024 unless the panel or the config says otherwise)
+  in total, not at once, the user was refused until V2bX was restarted. The
+  links stayed in memory with it.
+
+Both now close what they were given, `PipeConnWrapper` one direction at a time,
+as every other inbound does. The five-minute timer is stopped at the end of the
+copy instead of holding everything it refers to until it fires. Both give sing's
+copy a buffer once there is something to put in it, where a silent connection
+held one of 64 KB: 1,000 of them take 57 MB instead of 89. A packet no longer
+passes through a buffer of its own that nobody returned to the pool
+(`natPacketConn` in `proxy/shadowsocks_2022/inbound.go` did the same), which
+halves the CPU time of a datagram. `links_test.go` covers all of it, and in V2bX
+`TestXray_Shadowsocks2022ConnectionsAreForgotten` does so through a node.

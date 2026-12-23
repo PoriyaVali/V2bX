@@ -2538,3 +2538,599 @@ diff --git a/proxy/vmess/validator_test.go b/proxy/vmess/validator_test.go
 +		t.Fatal("added a user without an account")
 +	}
 +}
+diff --git a/common/singbridge/links_test.go b/common/singbridge/links_test.go
+new file mode 100644
+--- /dev/null
++++ b/common/singbridge/links_test.go
+@@ -0,0 +1,322 @@
++package singbridge
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"math/rand"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	B "github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/xtls/xray-core/common/buf"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/signal"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++// countedWriter is the inbound's end of a link as V2bX's dispatcher hands it
++// out: a connection counts as open until this is closed.
++type countedWriter struct {
++	buf.Writer
++	open *atomic.Int32
++	once atomic.Bool
++}
++
++func (w *countedWriter) Close() error {
++	if w.once.CompareAndSwap(false, true) {
++		w.open.Add(-1)
++	}
++	return w.Writer.(io.Closer).Close()
++}
++
++func testLinks(open *atomic.Int32) (inbound, outbound *transport.Link) {
++	upReader, upWriter := pipe.New(pipe.WithSizeLimit(64 << 10))
++	downReader, downWriter := pipe.New(pipe.WithSizeLimit(64 << 10))
++	open.Add(1)
++	return &transport.Link{Reader: downReader, Writer: &countedWriter{Writer: upWriter, open: open}},
++		&transport.Link{Reader: upReader, Writer: downWriter}
++}
++
++func tcpPair(t *testing.T) (client, server *net.TCPConn) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	dialed, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	accepted, err := ln.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { dialed.Close(); accepted.Close() })
++	return dialed.(*net.TCPConn), accepted.(*net.TCPConn)
++}
++
++func within(t *testing.T, limit time.Duration, what string, done <-chan struct{}) {
++	t.Helper()
++	select {
++	case <-done:
++	case <-time.After(limit):
++		t.Fatal(what, "took more than", limit)
++	}
++}
++
++// A connection that ended left its link open for 5 minutes, and never closed the
++// writer of it: the user it belonged to had one connection less from then on.
++func TestLinksEndWithTheirConnections(t *testing.T) {
++	for name, end := range map[string]func(client *net.TCPConn, remote *transport.Link){
++		"the client closes": func(client *net.TCPConn, remote *transport.Link) {
++			client.Close()
++			// What an outbound does once nothing more comes.
++			if _, err := remote.Reader.ReadMultiBuffer(); err != io.EOF {
++				t.Error("the outbound read", err)
++			}
++			remote.Writer.(io.Closer).Close()
++		},
++		"the client goes away": func(client *net.TCPConn, _ *transport.Link) {
++			client.SetLinger(0)
++			client.Close()
++		},
++		"the remote closes": func(client *net.TCPConn, remote *transport.Link) {
++			remote.Writer.(io.Closer).Close()
++			if _, err := client.Read(make([]byte, 1)); err != io.EOF {
++				t.Error("the client read", err)
++			}
++			client.Close()
++		},
++		"the outbound fails": func(_ *net.TCPConn, remote *transport.Link) {
++			remote.Writer.(*pipe.Writer).Interrupt()
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			var open atomic.Int32
++			inbound, outbound := testLinks(&open)
++			client, server := tcpPair(t)
++			ended := make(chan struct{})
++			go func() {
++				CopyConn(context.Background(), nil, inbound, server)
++				close(ended)
++			}()
++			client.Write([]byte("request"))
++			if mb, err := outbound.Reader.ReadMultiBuffer(); err != nil || mb.String() != "request" {
++				t.Fatal(mb.String(), err)
++			}
++			outbound.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("answer")))
++			answer := make([]byte, 6)
++			if _, err := io.ReadFull(client, answer); err != nil || string(answer) != "answer" {
++				t.Fatal(string(answer), err)
++			}
++			if open.Load() != 1 {
++				t.Fatal("the connection does not count as open")
++			}
++			go end(client, outbound)
++			within(t, 4*time.Second, "the end of the connection", ended)
++			if open.Load() != 0 {
++				t.Fatal("the connection still counts as open")
++			}
++		})
++	}
++}
++
++// The other direction goes on after a client that has said all it wants to say.
++func TestAnswerAfterTheClientIsDone(t *testing.T) {
++	var open atomic.Int32
++	inbound, outbound := testLinks(&open)
++	client, server := tcpPair(t)
++	go CopyConn(context.Background(), nil, inbound, server)
++	request, answer := make([]byte, 300000), make([]byte, 700001)
++	rand.Read(request)
++	rand.Read(answer)
++	go func() {
++		client.Write(request)
++		client.CloseWrite()
++	}()
++	var received []byte
++	for {
++		mb, err := outbound.Reader.ReadMultiBuffer()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, b := range mb {
++			received = append(received, b.Bytes()...)
++		}
++		buf.ReleaseMulti(mb)
++	}
++	if !bytes.Equal(received, request) {
++		t.Fatalf("%d bytes arrived, not the %d sent", len(received), len(request))
++	}
++	go func() {
++		for rest := answer; len(rest) > 0; {
++			n := min(1+rand.Intn(100000), len(rest))
++			outbound.Writer.WriteMultiBuffer(buf.MergeBytes(nil, rest[:n]))
++			rest = rest[n:]
++		}
++		outbound.Writer.(io.Closer).Close()
++	}()
++	client.SetReadDeadline(time.Now().Add(10 * time.Second))
++	received, err := io.ReadAll(client)
++	if err != nil || !bytes.Equal(received, answer) {
++		t.Fatalf("%d bytes came back, not %d, %v", len(received), len(answer), err)
++	}
++}
++
++// Nothing is allocated for a link before there is something to read, and what is
++// read has the room its next writer asks for.
++func TestLinksWaitWithoutABuffer(t *testing.T) {
++	options := N.ReadWaitOptions{FrontHeadroom: 100, RearHeadroom: 50}
++	timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
++	defer timer.SetTimeout(0)
++	link := func(sizes ...int) (reader *pipe.Reader, sent []byte) {
++		reader, writer := pipe.New(pipe.WithoutSizeLimit())
++		for _, size := range sizes {
++			content := make([]byte, size)
++			rand.Read(content)
++			sent = append(sent, content...)
++			b := buf.NewWithSize(int32(size))
++			b.Write(content)
++			writer.WriteMultiBuffer(buf.MultiBuffer{b})
++		}
++		writer.Close()
++		return reader, sent
++	}
++	check := func(b *B.Buffer) {
++		if b.Start() != 100 || b.Cap()-b.Start()-b.Len() < 50 {
++			t.Fatalf("%d bytes in front, %d behind", b.Start(), b.Cap()-b.Start()-b.Len())
++		}
++	}
++
++	reader, sent := link(1, 8192, 8192, 32768, 32768, 7)
++	conn := &PipeConnWrapper{R: reader, T: timer}
++	waiter, ok := bufio.CreateReadWaiter(bufio.NewExtendedReader(conn))
++	if !ok || waiter.InitializeReadWaiter(options) {
++		t.Fatal("sing's copy will not use the reader")
++	}
++	var received []byte
++	for {
++		b, err := waiter.WaitReadBuffer()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		check(b)
++		received = append(received, b.Bytes()...)
++		b.Release()
++	}
++	if !bytes.Equal(received, sent) {
++		t.Fatalf("%d bytes arrived, not the %d sent", len(received), len(sent))
++	}
++
++	reader, sent = link(1200, 1, 9000, 20000)
++	packets := &PacketConnWrapper{Reader: reader, T: timer, Dest: xnet.UDPDestination(xnet.LocalHostIP, 53)}
++	packetWaiter, ok := bufio.CreatePacketReadWaiter(packets)
++	if !ok || packetWaiter.InitializeReadWaiter(options) {
++		t.Fatal("sing's copy will not use the packet reader")
++	}
++	received = nil
++	for _, size := range []int{1200, 1, 9000, 20000} {
++		b, from, err := packetWaiter.WaitReadPacket()
++		if err != nil || b.Len() != size || from.String() != "127.0.0.1:53" {
++			t.Fatal(b.Len(), from, err)
++		}
++		check(b)
++		received = append(received, b.Bytes()...)
++		b.Release()
++	}
++	if !bytes.Equal(received, sent) {
++		t.Fatal("the packets have changed")
++	}
++	if _, _, err := packetWaiter.WaitReadPacket(); err != io.EOF {
++		t.Fatal("the end of the link is", err)
++	}
++	if _, err := packets.ReadPacket(B.New()); err != io.EOF {
++		t.Fatal("the end of the link is", err)
++	}
++}
++
++// packetConn is a client's session with one packet from it.
++type packetConn struct {
++	N.PacketConn
++	packet  chan string
++	written chan string
++	closed  chan struct{}
++	once    sync.Once
++}
++
++func (c *packetConn) ReadPacket(buffer *B.Buffer) (M.Socksaddr, error) {
++	select {
++	case content := <-c.packet:
++		buffer.WriteString(content)
++		return M.ParseSocksaddr("192.0.2.1:53"), nil
++	case <-c.closed:
++		return M.Socksaddr{}, net.ErrClosed
++	}
++}
++
++func (c *packetConn) WritePacket(buffer *B.Buffer, _ M.Socksaddr) error {
++	defer buffer.Release()
++	c.written <- string(buffer.Bytes())
++	return nil
++}
++
++func (c *packetConn) Close() error {
++	c.once.Do(func() { close(c.closed) })
++	return nil
++}
++
++func TestPacketLinksEnd(t *testing.T) {
++	for name, end := range map[string]func(client *packetConn, remote *transport.Link){
++		"the session is over": func(client *packetConn, _ *transport.Link) { client.Close() },
++		"the remote is done":  func(_ *packetConn, remote *transport.Link) { remote.Writer.(io.Closer).Close() },
++		"the outbound fails":  func(_ *packetConn, remote *transport.Link) { remote.Writer.(*pipe.Writer).Interrupt() },
++	} {
++		t.Run(name, func(t *testing.T) {
++			var open atomic.Int32
++			inbound, outbound := testLinks(&open)
++			client := &packetConn{packet: make(chan string, 1), closed: make(chan struct{}), written: make(chan string, 1)}
++			ended := make(chan struct{})
++			wrapper := &PacketConnWrapper{
++				Reader: inbound.Reader, Writer: inbound.Writer, Dest: xnet.UDPDestination(xnet.LocalHostIP, 53),
++				T: signal.CancelAfterInactivity(context.Background(), func() { inbound.Reader.(*pipe.Reader).Interrupt() }, 300*time.Second),
++			}
++			go func() {
++				bufio.CopyPacketConn(context.Background(), client, wrapper)
++				close(ended)
++			}()
++			client.packet <- "question"
++			mb, err := outbound.Reader.ReadMultiBuffer()
++			if err != nil || mb.String() != "question" || mb[0].UDP.NetAddr() != "192.0.2.1:53" {
++				t.Fatal(mb, err)
++			}
++			outbound.Writer.WriteMultiBuffer(buf.MergeBytes(nil, []byte("answer")))
++			if got := <-client.written; got != "answer" {
++				t.Fatal(got)
++			}
++			end(client, outbound)
++			within(t, 4*time.Second, "the end of the session", ended)
++			if open.Load() != 0 {
++				t.Fatal("the session still counts as open")
++			}
++			if _, err := outbound.Reader.ReadMultiBuffer(); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
++				t.Fatal("the outbound read", err)
++			}
++		})
++	}
++}
+diff --git a/common/singbridge/packet.go b/common/singbridge/packet.go
+--- a/common/singbridge/packet.go
++++ b/common/singbridge/packet.go
+@@ -7,6 +7,7 @@
+ 	B "github.com/sagernet/sing/common/buf"
+ 	"github.com/sagernet/sing/common/bufio"
+ 	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -33,57 +34,64 @@
+ 	buf.Reader
+ 	buf.Writer
+ 	net.Conn
+-	Dest   net.Destination
+-	cached buf.MultiBuffer
++	Dest    net.Destination
++	cached  buf.MultiBuffer
++	options N.ReadWaitOptions
+ 
+ 	// A simple patch to avoid goroutine leak since sing infra cannot awake read block by write err
+ 	T *signal.ActivityTimer
+ }
+ 
+ func (w *PacketConnWrapper) ReadPacket(buffer *B.Buffer) (addr M.Socksaddr, err error) {
++	packet, addr, err := w.next()
++	if err != nil {
++		return addr, err
++	}
++	defer packet.Release()
++	buffer.Write(packet.Bytes())
++	return addr, nil
++}
++
++// InitializeReadWaiter implements N.PacketReadWaiter, so that a silent link does
++// not hold a buffer.
++func (w *PacketConnWrapper) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
++	w.options = options
++	return false
++}
++
++func (w *PacketConnWrapper) WaitReadPacket() (buffer *B.Buffer, addr M.Socksaddr, err error) {
++	packet, addr, err := w.next()
++	if err != nil {
++		return nil, addr, err
++	}
++	defer packet.Release()
++	buffer = newBuffer(w.options, int(packet.Len()))
++	buffer.Write(packet.Bytes())
++	return buffer, addr, nil
++}
++
++// next waits for a packet. It returns where it is from.
++func (w *PacketConnWrapper) next() (packet *buf.Buffer, addr M.Socksaddr, err error) {
+ 	w.T.Update()
+-	defer func() {
+-		if err != nil {
+-			// uplinkonly
+-			w.T.SetTimeout(2 * time.Second)
+-		}
+-	}()
+-	if w.cached != nil {
+-		mb, bb := buf.SplitFirst(w.cached)
+-		if bb == nil {
+-			w.cached = nil
+-		} else {
+-			buffer.Write(bb.Bytes())
+-			w.cached = mb
+-			var destination net.Destination
+-			if bb.UDP != nil {
+-				destination = *bb.UDP
+-			} else {
+-				destination = w.Dest
++	for packet == nil {
++		if len(w.cached) == 0 {
++			w.cached, err = w.ReadMultiBuffer()
++			if err != nil && len(w.cached) == 0 {
++				// uplinkonly
++				w.T.SetTimeout(2 * time.Second)
++				return nil, M.Socksaddr{}, err
+ 			}
+-			bb.Release()
+-			return ToSocksaddr(destination), nil
+ 		}
++		w.cached, packet = buf.SplitFirst(w.cached)
+ 	}
+-	mb, err := w.ReadMultiBuffer()
+-	nb, bb := buf.SplitFirst(mb)
+-	if bb == nil {
+-		return M.Socksaddr{}, nil
+-	} else {
+-		buffer.Write(bb.Bytes())
+-		w.cached = nb
+-		var destination net.Destination
+-		if bb.UDP != nil {
+-			destination = *bb.UDP
+-		} else {
+-			destination = w.Dest
+-		}
+-		bb.Release()
+-		return ToSocksaddr(destination), nil
++	if packet.UDP != nil {
++		return packet, ToSocksaddr(*packet.UDP), nil
+ 	}
++	return packet, ToSocksaddr(w.Dest), nil
+ }
+ 
+ func (w *PacketConnWrapper) WritePacket(buffer *B.Buffer, destination M.Socksaddr) (err error) {
++	defer buffer.Release()
+ 	w.T.Update()
+ 	defer func() {
+ 		if err != nil {
+@@ -95,13 +103,17 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	vBuf := buf.New()
++	vBuf := buf.NewWithSize(int32(buffer.Len()))
+ 	vBuf.Write(buffer.Bytes())
+ 	vBuf.UDP = &endpoint
+ 	return w.WriteMultiBuffer(buf.MultiBuffer{vBuf})
+ }
+ 
++// Close ends the link, and the timer with it. The dispatcher counts a link as
++// one of the user's connections until its writer is closed. What is cached is
++// left alone: someone may be reading it.
+ func (w *PacketConnWrapper) Close() error {
+-	buf.ReleaseMulti(w.cached)
+-	return nil
++	w.T.SetTimeout(0)
++	common.Interrupt(w.Reader)
++	return common.Close(w.Writer)
+ }
+diff --git a/common/singbridge/pipe.go b/common/singbridge/pipe.go
+--- a/common/singbridge/pipe.go
++++ b/common/singbridge/pipe.go
+@@ -2,11 +2,12 @@
+ 
+ import (
+ 	"context"
+-	"io"
+ 	"net"
+ 	"time"
+ 
++	B "github.com/sagernet/sing/common/buf"
+ 	"github.com/sagernet/sing/common/bufio"
++	N "github.com/sagernet/sing/common/network"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/signal"
+@@ -15,43 +16,94 @@
+ 
+ func CopyConn(ctx context.Context, inboundConn net.Conn, link *transport.Link, serverConn net.Conn) error {
+ 	conn := &PipeConnWrapper{
++		R:    link.Reader,
+ 		W:    link.Writer,
+ 		Conn: inboundConn,
+ 	}
+-	if ir, ok := link.Reader.(io.Reader); ok {
+-		conn.R = ir
+-	} else {
+-		conn.R = &buf.BufferedReader{Reader: link.Reader}
+-	}
+ 	cancel := func() {
+ 		common.Interrupt(link.Reader)
+ 		common.Interrupt(serverConn)
+ 	}
+ 	conn.T = signal.CancelAfterInactivity(ctx, cancel, 300*time.Second)
++	// The timer keeps all of this in memory until it is over.
++	defer conn.T.SetTimeout(0)
+ 	return ReturnError(bufio.CopyConn(ctx, conn, serverConn))
+ }
+ 
++// PipeConnWrapper is a link in the form of a connection.
+ type PipeConnWrapper struct {
+-	R io.Reader
++	R buf.Reader
+ 	W buf.Writer
+ 	net.Conn
+ 
+ 	// A simple patch to avoid goroutine leak since sing infra cannot awake read block by write err
+ 	T *signal.ActivityTimer
++
++	unread  buf.MultiBuffer
++	options N.ReadWaitOptions
+ }
+ 
++// Close ends both directions of the link. The dispatcher counts a link as one of
++// the user's connections until its writer is closed.
+ func (w *PipeConnWrapper) Close() error {
+-	return nil
++	common.Interrupt(w.R)
++	return common.Close(w.W)
++}
++
++// CloseWrite tells the other end of the link that nothing more comes, as every
++// inbound does by closing its writer. The other direction goes on.
++func (w *PipeConnWrapper) CloseWrite() error {
++	return common.Close(w.W)
+ }
+ 
+ func (w *PipeConnWrapper) Read(b []byte) (n int, err error) {
++	if err = w.fill(); err != nil {
++		return 0, err
++	}
++	w.unread, n = buf.SplitBytes(w.unread, b)
++	return n, nil
++}
++
++// InitializeReadWaiter implements N.ReadWaiter. It is how sing's copy gets a
++// buffer once there is something to put in it. For Read it has to bring one of
++// 64 KB, for as long as the link is silent.
++func (w *PipeConnWrapper) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
++	w.options = options
++	return false
++}
++
++func (w *PipeConnWrapper) WaitReadBuffer() (*B.Buffer, error) {
++	if err := w.fill(); err != nil {
++		return nil, err
++	}
++	const largest = 65535 // more is not pooled
++	size := min(int(w.unread.Len()), largest-w.options.FrontHeadroom-w.options.RearHeadroom)
++	buffer := newBuffer(w.options, size)
++	w.unread, size = buf.SplitBytes(w.unread, buffer.FreeBytes()[:size])
++	buffer.Truncate(size)
++	return buffer, nil
++}
++
++// newBuffer returns a buffer with room for size bytes and for what the next
++// writer puts around them.
++func newBuffer(options N.ReadWaitOptions, size int) *B.Buffer {
++	buffer := B.NewSize(options.FrontHeadroom + size + options.RearHeadroom)
++	buffer.Resize(options.FrontHeadroom, 0)
++	return buffer
++}
++
++// fill waits for something to read.
++func (w *PipeConnWrapper) fill() (err error) {
+ 	w.T.Update()
+-	n, err = w.R.Read(b)
+-	if err != nil {
+-		// uplinkonly
+-		w.T.SetTimeout(2 * time.Second)
++	for w.unread.IsEmpty() {
++		w.unread, err = w.R.ReadMultiBuffer()
++		if err != nil && w.unread.IsEmpty() {
++			// uplinkonly
++			w.T.SetTimeout(2 * time.Second)
++			return err
++		}
+ 	}
+-	return
++	return nil
+ }
+ 
+ func (w *PipeConnWrapper) Write(p []byte) (n int, err error) {
+diff --git a/proxy/shadowsocks_2022/inbound.go b/proxy/shadowsocks_2022/inbound.go
+--- a/proxy/shadowsocks_2022/inbound.go
++++ b/proxy/shadowsocks_2022/inbound.go
+@@ -178,6 +178,7 @@
+ }
+ 
+ func (c *natPacketConn) WritePacket(buffer *B.Buffer, addr M.Socksaddr) error {
++	defer buffer.Release()
+ 	_, err := buffer.WriteTo(c)
+ 	return err
+ }
