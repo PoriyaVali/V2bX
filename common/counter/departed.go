@@ -39,7 +39,12 @@ func (d *Departed) Keep(uid int, traffic *TrafficStorage) {
 func (d *Departed) Take(reset bool) []Final {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if len(d.users) == 0 {
+		return nil
+	}
 	var out []Final
+	// Where each user is in out. A panel can remove thousands at once.
+	index := make(map[int]int, len(d.users))
 	kept := d.users[:0]
 	for _, u := range d.users {
 		up, down := u.traffic.UpCounter.Load(), u.traffic.DownCounter.Load()
@@ -47,16 +52,11 @@ func (d *Departed) Take(reset bool) []Final {
 			up, down = u.traffic.UpCounter.Swap(0), u.traffic.DownCounter.Swap(0)
 		}
 		if up+down > 0 {
-			merged := false
-			for i := range out {
-				if out[i].UID == u.uid {
-					out[i].Upload += up
-					out[i].Download += down
-					merged = true
-					break
-				}
-			}
-			if !merged {
+			if i, ok := index[u.uid]; ok {
+				out[i].Upload += up
+				out[i].Download += down
+			} else {
+				index[u.uid] = len(out)
 				out = append(out, Final{UID: u.uid, Upload: up, Download: down})
 			}
 		}

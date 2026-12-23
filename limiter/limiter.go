@@ -333,6 +333,14 @@ func (l *Limiter) RateLimiter(taguuid string) *rate.LiveLimiter {
 	})
 }
 
+// Wait is RateLimiter(taguuid).Wait(count) for a core that asks for each chunk
+// anew: it costs next to nothing for a user without a speed limit.
+func (l *Limiter) Wait(taguuid string, count int64) {
+	if l.speedBucket(taguuid) != nil {
+		l.RateLimiter(taguuid).Wait(count)
+	}
+}
+
 func (l *Limiter) speedBucketValid(taguuid string, u *UserLimitInfo) bool {
 	cur, ok := l.UserLimitInfo.Load(taguuid)
 	if !ok || cur != u {

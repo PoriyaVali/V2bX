@@ -20,6 +20,7 @@ const (
 	geoDlTmpPattern = ".hysteria-geoloader.dlpart.*"
 
 	geoDefaultUpdateInterval = 7 * 24 * time.Hour // 7 days
+	geoDownloadTimeout       = 3 * time.Minute
 )
 
 var _ acl.GeoLoader = (*GeoLoader)(nil)
@@ -58,7 +59,9 @@ func (l *GeoLoader) shouldDownload(filename string) bool {
 func (l *GeoLoader) downloadAndCheck(filename, url string, checkFunc func(filename string) error) error {
 	l.geoDownloadFunc(filename, url)
 
-	resp, err := http.Get(url)
+	// A node starts once this returns: a download that stalls must not keep it
+	// from starting for good.
+	resp, err := (&http.Client{Timeout: geoDownloadTimeout}).Get(url)
 	if err != nil {
 		l.geoDownloadErrFunc(err)
 		return err

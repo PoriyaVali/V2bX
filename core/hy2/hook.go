@@ -48,16 +48,20 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 
 	// LoadOrStore: two first connections on a fresh node each stored their
 	// own counter with Load-then-Store, and the traffic counted into the one
-	// overwritten was never reported.
-	c, _ := h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
-	tc := c.(*counter.TrafficCounter)
-	tc.Rx(id, int(rx))
-	tc.Tx(id, int(tx))
+	// overwritten was never reported. Load first: this runs for every chunk
+	// and datagram, and all but the first find the counter.
+	c, found := h.Counter.Load(h.Tag)
+	if !found {
+		c, _ = h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
+	}
+	traffic := c.(*counter.TrafficCounter).GetCounter(id)
+	traffic.DownCounter.Add(int64(rx))
+	traffic.UpCounter.Add(int64(tx))
 	// The user's speed limit, which this core did not apply at all. Hysteria
 	// logs each chunk of a stream before it writes it on, and each datagram
 	// before it relays it, so the wait here is the limit. Uploads and
 	// downloads share the user's bucket, as on the other cores.
-	limiterinfo.RateLimiter(format.UserTag(h.Tag, id)).Wait(int64(tx + rx))
+	limiterinfo.Wait(format.UserTag(h.Tag, id), int64(tx+rx))
 	return true
 }
 

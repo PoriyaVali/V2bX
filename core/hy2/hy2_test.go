@@ -332,6 +332,75 @@ func TestHy2_RemovedUsersTrafficIsStillReported(t *testing.T) {
 	}
 }
 
+// A user is one entry of a report, however their traffic is spread: removed and
+// added back since the last one, or under an old and a new uuid. Finding them
+// compared every user with every other, which with a few thousand of them took
+// longer than all the rest of the report.
+func TestHy2_ReportsEachUserOnce(t *testing.T) {
+	r := newHyRig(t)
+	users := make([]panel.UserInfo, 5000)
+	for i := range users {
+		users[i] = panel.UserInfo{Id: i + 1, Uuid: fmt.Sprintf("old-%d", i+1)}
+	}
+	r.addNode(t, "A", users...)
+	hook := r.h.node("A").TrafficLogger.(*HookServer)
+	log := func(users []panel.UserInfo) {
+		for _, u := range users {
+			if !hook.LogTraffic(u.Uuid, uint64(u.Id), uint64(2*u.Id)) {
+				t.Fatalf("%s was refused", u.Uuid)
+			}
+		}
+	}
+	add := func(users []panel.UserInfo) {
+		if _, err := r.h.AddUsers(&vCore.AddUsersParams{Tag: "A", Users: users, NodeInfo: r.infos["A"]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log(users)
+	if err := r.h.DelUsers(users, "A", r.infos["A"]); err != nil {
+		t.Fatal(err)
+	}
+	add(users)
+	log(users)
+	changed := make([]panel.UserInfo, 1000)
+	for i := range changed {
+		changed[i] = panel.UserInfo{Id: i + 1, Uuid: fmt.Sprintf("new-%d", i+1)}
+	}
+	add(changed)
+	log(changed)
+	got, err := r.h.GetUserTrafficSlice("A", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(users) {
+		t.Fatalf("%d entries for %d users", len(got), len(users))
+	}
+	for _, u := range got {
+		times := int64(2)
+		if u.UID <= len(changed) {
+			times = 3
+		}
+		if u.Upload != times*int64(u.UID) || u.Download != 2*times*int64(u.UID) {
+			t.Fatalf("user %d is billed %d/%d", u.UID, u.Upload, u.Download)
+		}
+	}
+}
+
+// Hysteria calls the hook for every chunk of a stream and every datagram.
+func TestHy2_TrafficHookIsCheap(t *testing.T) {
+	r := newHyRig(t)
+	r.addNode(t, "A", panel.UserInfo{Id: 1, Uuid: "bf0fb0b8-3a3c-4b5c-9b1f-0a5a4a0b1c2d"})
+	hook := r.h.node("A").TrafficLogger.(*HookServer)
+	allocations := testing.AllocsPerRun(1000, func() {
+		if !hook.LogTraffic("bf0fb0b8-3a3c-4b5c-9b1f-0a5a4a0b1c2d", 1200, 0) {
+			t.Fatal("refused")
+		}
+	})
+	if allocations > 1 { // the user's key in the limiter
+		t.Fatalf("%v allocations for each chunk", allocations)
+	}
+}
+
 // The panel's speed limit holds a user on this core too. Hysteria logs each
 // chunk it copies before it writes it on, and this core let every one through
 // at once: a user's plan limit did nothing here. 1 Mbit/s is 125 kB/s after a

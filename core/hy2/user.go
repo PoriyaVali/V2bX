@@ -109,10 +109,22 @@ func (h *Hysteria2) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTra
 
 func drainHookTraffic(hook *HookServer, tag string, auth *V2bX, reset, respectMin bool) []panel.UserTraffic {
 	var trafficSlice []panel.UserTraffic
+	// One who was removed and added back, or whose uuid is changing, is
+	// reported once: the report to the panel holds one entry a user.
+	index := make(map[int]int)
+	add := func(uid int, up, down int64) {
+		if i, ok := index[uid]; ok {
+			trafficSlice[i].Upload += up
+			trafficSlice[i].Download += down
+			return
+		}
+		index[uid] = len(trafficSlice)
+		trafficSlice = append(trafficSlice, panel.UserTraffic{UID: uid, Upload: up, Download: down})
+	}
 	// Removed users, whatever the node's reporting threshold: they will not
 	// add to what they ran up.
 	for _, d := range hook.departed.Take(reset) {
-		trafficSlice = append(trafficSlice, panel.UserTraffic{UID: d.UID, Upload: d.Upload, Download: d.Download})
+		add(d.UID, d.Upload, d.Download)
 	}
 	v, ok := hook.Counter.Load(tag)
 	if !ok {
@@ -142,19 +154,7 @@ func drainHookTraffic(hook *HookServer, tag string, auth *V2bX, reset, respectMi
 			up = traffic.UpCounter.Swap(0)
 			down = traffic.DownCounter.Swap(0)
 		}
-		// One who was removed and added back is reported once.
-		for i := range trafficSlice {
-			if trafficSlice[i].UID == uid {
-				trafficSlice[i].Upload += up
-				trafficSlice[i].Download += down
-				return true
-			}
-		}
-		trafficSlice = append(trafficSlice, panel.UserTraffic{
-			UID:      uid,
-			Upload:   up,
-			Download: down,
-		})
+		add(uid, up, down)
 		return true
 	})
 	return trafficSlice

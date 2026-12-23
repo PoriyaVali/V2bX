@@ -101,18 +101,18 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 	}
 	// Removed users, whatever the node's reporting threshold: they will not
 	// add to what they ran up. One who was added back is reported once.
-	for _, d := range x.users.departedOf(tag).Take(reset) {
-		merged := false
+	if departed := x.users.departedOf(tag).Take(reset); len(departed) > 0 {
+		index := make(map[int]int, len(trafficSlice))
 		for i := range trafficSlice {
-			if trafficSlice[i].UID == d.UID {
+			index[trafficSlice[i].UID] = i
+		}
+		for _, d := range departed {
+			if i, ok := index[d.UID]; ok {
 				trafficSlice[i].Upload += d.Upload
 				trafficSlice[i].Download += d.Download
-				merged = true
-				break
+			} else {
+				trafficSlice = append(trafficSlice, panel.UserTraffic{UID: d.UID, Upload: d.Upload, Download: d.Download})
 			}
-		}
-		if !merged {
-			trafficSlice = append(trafficSlice, panel.UserTraffic{UID: d.UID, Upload: d.Upload, Download: d.Download})
 		}
 	}
 	if len(trafficSlice) == 0 {
