@@ -92,6 +92,7 @@ func (a *liveAuth) set(users map[string]*user) {
 	a.table.Store(&table)
 }
 func (a *liveAuth) Verify(u, p string) bool { v, ok := (*a.table.Load())[u]; return ok && v == p }
+func (a *liveAuth) has(u string) bool       { _, ok := (*a.table.Load())[u]; return ok }
 func (a *liveAuth) Users() []string {
 	table := *a.table.Load()
 	out := make([]string, 0, len(table))
@@ -366,15 +367,19 @@ func (n *node) buildServer(users map[string]*user) (*managedServer, error) {
 			return nil, e
 		}
 	case "trusttunnel":
-		var u I.AuthUsers
-		for name, v := range actual {
-			u = append(u, I.AuthUser{Username: name, Password: v.password})
+		if sock.certificate == nil {
+			return nil, errors.New("trusttunnel requires a TLS certificate")
 		}
-		var e error
-		s.inbound, e = I.NewTrustTunnel(&I.TrustTunnelOption{BaseOption: base, Users: u, Certificate: cert, PrivateKey: key, Network: []string{"tcp", "udp"}})
-		if e != nil {
-			return nil, e
+		a := newLiveAuth(users)
+		var running *trustTunnel
+		s.start = func(t C.Tunnel) (server, error) {
+			var e error
+			if running, e = n.startTrustTunnel(sock, t, a, cert, key); e != nil {
+				return nil, e
+			}
+			return running, nil
 		}
+		s.update = func(users map[string]*user) error { running.update(users); return nil }
 	default:
 		return nil, errors.New("unsupported mihomo server protocol")
 	}

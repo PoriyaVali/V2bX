@@ -101,19 +101,23 @@ func (s *udpSession) roundtrip(payload string) error {
 	return nil
 }
 
-// HTTP, SOCKS, Mieru, ShadowQUIC, Sudoku and Snell listeners change users in place: a user
-// joining or leaving disconnects nobody else, and the user who leaves loses
-// every session and cannot start another.
+// HTTP, SOCKS, Mieru, ShadowQUIC, Sudoku, Snell and TrustTunnel listeners
+// change users in place: a user joining or leaving disconnects nobody else, and
+// the user who leaves loses every session and cannot start another.
 func TestMembershipChangesKeepOtherUsersConnected(t *testing.T) {
 	other := panel.UserInfo{Id: 18, Uuid: "5b0c5bb7-3c2f-4d0e-8a44-5f7b9a5f2e11"}
 	joining := panel.UserInfo{Id: 19, Uuid: "0f3c7a5e-8d41-4b2a-9c6e-2a7d1e4b9f30"}
 	for _, variant := range []struct{ protocol, transport string }{
 		{"http", ""}, {"socks5", ""}, {"mieru", "TCP"}, {"mieru", "UDP"}, {"shadowquic", ""}, {"sudoku", ""}, {"snell", ""},
+		{"trusttunnel", "HTTP2"}, {"trusttunnel", "HTTP3"},
 	} {
 		t.Run(variant.protocol+variant.transport, func(t *testing.T) {
 			c, info, _ := fixture(t, variant.protocol, nil)
-			if variant.transport != "" {
+			if variant.protocol == "mieru" {
 				info.Mihomo.Transport = variant.transport
+			}
+			client := func(t *testing.T, info *panel.NodeInfo, u panel.UserInfo) C.Proxy {
+				return client(t, info, u, map[string]any{"quic": variant.transport == "HTTP3"})
 			}
 			tag := t.Name()
 			addUsers(t, c, subscriber, other)

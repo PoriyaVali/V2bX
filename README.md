@@ -311,7 +311,7 @@ flowchart TD
 | DNS هوشمند | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 |
 | آزمون سرتاسری با کلاینت واقعی | ✅ | ✅ | ✅ | ✅ | ➖ | ➖ |
 
-- **هستهٔ Mihomo:** پروتکل‌های HTTP، SOCKS5، Mieru، ShadowQUIC، Sudoku و Snell کاربران را درجا تغییر می‌دهند. پروتکل‌های دیگرش، از جمله TrustTunnel روی Mihomo، با هر تغییر در فهرست کاربران listener نود را از نو می‌سازند و همهٔ کاربران آن نود دوباره وصل می‌شوند.
+- **هستهٔ Mihomo:** پروتکل‌های HTTP، SOCKS5، Mieru، ShadowQUIC، Sudoku، Snell و TrustTunnel کاربران را درجا تغییر می‌دهند. پروتکل‌های دیگرش با هر تغییر در فهرست کاربران listener نود را از نو می‌سازند و همهٔ کاربران آن نود دوباره وصل می‌شوند.
 - **هستهٔ TrustTunnel:** endpoint رسمی با کتابخانهٔ C سیستم resolve می‌کند. اگر هنگام شروع آن UDP خراب تشخیص داده شده باشد، DNS هوشمند فقط آن را به پرسیدن با TCP وامی‌دارد.
 - **درگاه V2bX** برای WireGuard، GOST Relay، SSH، OpenVPN، Tailscale / Headscale، ZeroTier و EasyTier در دسترس است. پنل برای هر کاربر اتصال SOCKS5 با TLS می‌سازد و نود از سرویس انتخابی به عنوان خروجی استفاده می‌کند. سرویس بیرونی و مجوز آن را از قبل آماده کنید. برای ساخت از سورس، مرحلهٔ آماده‌سازی وابستگی‌ها در دستور بالا ضروری است.
 - **جزئیات** هستهٔ Mihomo در [راهنمای Mihomo](docs/mihomo-server.md) است.
@@ -330,7 +330,7 @@ flowchart TD
 این پروتکل روی دو هسته اجرا می‌شود. ستون TrustTunnel در جدول ۵ مربوط به هستهٔ TrustTunnel است؛ اگر TrustTunnel را روی Mihomo اجرا کنید، امکانات ستون Mihomo را دارد.
 
 - **هستهٔ TrustTunnel** (انتخاب خودکار ویزارد): برنامهٔ رسمی endpoint. تغییر کاربران هیچ اتصالی را قطع نمی‌کند، ولی محدودیت سرعت، محدودیت دستگاه و قوانین پنل ندارد. برنامهٔ endpoint را اسکریپت نصب دانلود می‌کند.
-- **هستهٔ Mihomo:** همهٔ آن محدودیت‌ها و قوانین را دارد، ولی با هر تغییر در فهرست کاربران همهٔ کاربران نود یک لحظه قطع و دوباره وصل می‌شوند. برای انتخابش در تنظیم نود `"Core": "mihomo"` بگذارید.
+- **هستهٔ Mihomo:** همهٔ آن محدودیت‌ها و قوانین را دارد و تغییر کاربران در آن هم کسی را قطع نمی‌کند. HTTP/2 و HTTP/3 را روی یک پورت سرویس می‌دهد، با کلاینت‌های رسمی TrustTunnel و Mihomo کار می‌کند، به غریبه‌ها سایت پوششی نشان می‌دهد و به برنامهٔ جداگانه نیاز ندارد. گواهی را از `CertConfig` نود می‌گیرد و ICMP (ping) را عبور نمی‌دهد. برای انتخابش در تنظیم نود `"Core": "mihomo"` بگذارید.
 
 ### ۸. نسخهٔ هسته‌ها
 
@@ -461,7 +461,7 @@ Afterwards, `v2bx menu` manages the service and `v2bx update` upgrades it (`v2bx
 **Cores.** Tables 3 to 5 above show which protocols, transports and management features each core has. Two cores differ from the rest:
 
 - **mdns** carries traffic inside DNS queries. It needs a domain delegated to the server and the node's UDP port (usually 53). It has accounting, speed and device limits, and the private-address block, but no panel rules.
-- **TrustTunnel** runs on its own core (the official endpoint) or on Mihomo. The TrustTunnel core never disconnects users on a user-list change, but has no speed limit, device limit or panel rules. Mihomo has all of those, but reconnects every user of the node on each user-list change.
+- **TrustTunnel** runs on its own core (the official endpoint) or on Mihomo. Neither disconnects users on a user-list change. The TrustTunnel core has no speed limit, device limit or panel rules; Mihomo has all of those, serves HTTP/2 and HTTP/3 to TrustTunnel's own clients and to Mihomo's, shows strangers a cover site and needs no separate program, but does not carry ICMP.
 
 ## Credits
 

@@ -250,12 +250,22 @@ func (n *node) handleTCP(client net.Conn, m *C.Metadata, generation uint64) {
 	if m == nil {
 		return
 	}
+	// Of the protocols that tell the client whether its destination was
+	// reached, the libraries say so before they hand over the connection, all
+	// but TrustTunnel's.
+	waiting, _ := client.(*waitingConn)
+	failed := func(e error) {
+		if waiting != nil {
+			waiting.failed(e)
+		}
+	}
 	source, e := sourceIP(m, client)
 	if e != nil {
 		return
 	}
 	f, device, e := n.admit(m, generation, source)
 	if e != nil {
+		failed(e)
 		n.logAdmission(e, source, "tcp")
 		return
 	}
@@ -272,16 +282,18 @@ func (n *node) handleTCP(client net.Conn, m *C.Metadata, generation uint64) {
 	defer cancel()
 	ips, e := n.destinations(ctx, m)
 	if e != nil {
+		failed(e)
 		n.logDestination(e, f.user.id, source, "tcp", m)
 		return
 	}
 	remote, e := n.dialTCP(ctx, ips, m.DstPort)
 	if e != nil {
+		failed(e)
 		n.logDestination(e, f.user.id, source, "tcp", m)
 		return
 	}
 	n.logAccepted(f.user.id, source, "tcp", m)
-	if !f.attach(remote) {
+	if !f.attach(remote) || waiting != nil && waiting.connected() != nil {
 		return
 	}
 	limited := rate.NewConnRateLimiter(client, n.limiter.RateLimiter(format.UserTag(n.tag, f.user.uuid)))

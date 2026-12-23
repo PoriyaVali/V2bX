@@ -54,7 +54,8 @@ fallback یا masquerade سفارشی اپراتور جایگزین نمی‌ش�
 | Sing، TUIC یا Hysteria نسخهٔ اول با TLS | سایت HTTPS روی TCP همان IP و شمارهٔ پورت؛ پروتکل UDP به HTTP/3 تبدیل نمی‌شود |
 | REALITY | مسیر relay به مقصد تنظیم‌شده حفظ می‌شود |
 | Sing، VLESS/Trojan؛ VMess؛ Shadowsocks؛ انتقال‌های WS/gRPC و سایر حالت‌ها | fallback عمومی تازه‌ای برای این حالت‌ها اضافه نشده است |
-| MDNS و TrustTunnel | این سایت، جایگزین پروتکل DNS یا endpoint اختصاصی TrustTunnel نمی‌شود |
+| Mihomo، TrustTunnel | سایت در HTTP/1.1، HTTP/2 و HTTP/3 روی همان پورت نود، برای هر درخواست بدون مشخصات کاربری |
+| MDNS و هستهٔ TrustTunnel | این سایت، جایگزین پروتکل DNS یا endpoint اختصاصی TrustTunnel نمی‌شود |
 
 ویزارد در حالت `--core auto` برای VLESS بدون رمزگذاری افزوده و Trojan روی TCP+TLS،
 Xray را انتخاب می‌کند؛ انتخاب صریح هسته مقدم است. محدودیت fallback در Sing Trojan

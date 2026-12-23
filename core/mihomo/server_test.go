@@ -383,7 +383,7 @@ func TestForkServerRoundTripsAndRevocation(t *testing.T) {
 }
 
 func TestEmptyNodeCannotBecomeAnOpenProxy(t *testing.T) {
-	for _, protocol := range []string{"http", "socks5", "mieru", "shadowquic"} {
+	for _, protocol := range []string{"http", "socks5", "mieru", "shadowquic", "trusttunnel"} {
 		t.Run(protocol, func(t *testing.T) {
 			_, info, _ := fixture(t, protocol, nil)
 			c, e := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(info.Common.ServerPort)), 100*time.Millisecond)

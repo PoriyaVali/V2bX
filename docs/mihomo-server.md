@@ -18,7 +18,7 @@ panel node. It does not start Mihomo's client proxy ports or HTTP controller.
 | `vmess`, `vless` | Yes | Yes | TCP, WebSocket, gRPC; optional TLS |
 | `trojan` | Yes | Yes | TCP, WebSocket, gRPC; TLS required |
 | `tuic`, `hysteria2`, `anytls` | Yes | Yes | TLS required |
-| `trusttunnel` | Yes | Yes | Embedded HTTP/2 and QUIC; TLS required |
+| `trusttunnel` | Yes | Yes | HTTP/2 and HTTP/3 on one port; TLS required; cover site |
 
 Irboard's six managed server types require the companion managed-server panel
 change. Select **Manage users with V2bX / Mihomo** in the node form. Leave the
@@ -126,6 +126,32 @@ That server must serve TLS 1.3 with the host's certificate, which clients
 verify. Such relays stay outside the traffic ledger; past 4 MiB in a direction
 they are held to 64 KiB/s. Clients must support Snell over ShadowTLS: Surge,
 and Mihomo (v1.19.33 and this fork) do. Versions 3 to 5 carry UDP.
+
+### TrustTunnel
+
+The endpoint is V2bX's own (`core/mihomo/trusttunnel.go`), not the fork's
+listener, which only the fork's client can use: that one negotiates no ALPN,
+answers datagrams without naming the client's address and reports a destination
+as reached before dialing it. Clients that follow the
+[protocol](https://github.com/TrustTunnel/TrustTunnel/blob/master/PROTOCOL.md),
+such as TrustTunnel's own, work as well as Mihomo's:
+
+* HTTP/2 over TLS on the node's TCP port and HTTP/3 on its UDP port. The
+  transport that the panel gives to subscribers (HTTP/2 unless it says
+  `http3`) has to have its port; if another program holds the other one, the
+  node logs a warning and serves without it.
+* Every request is authenticated by itself, so users change in place. A user
+  who is removed also loses the stream that carries their datagrams.
+* The answer waits for the destination. A failed one is a `502` with the
+  `X-Warning` of the official endpoint (`301` unreachable, `302` timed out,
+  `300` anything else), a blocked one `403`, a connection beyond the user's
+  limits `503`, wrong credentials `407`. `_check` is answered; `_icmp` is not
+  offered (`501`).
+* A visitor without credentials finds the node's cover site on HTTP/1.1,
+  HTTP/2 and HTTP/3. With `"DecoySite": false` every request without valid
+  credentials gets `407`.
+* A connection without requests ends after ten minutes, as at the official
+  endpoint, or after 75 seconds if nobody has authenticated on it.
 
 ## Configuration
 
@@ -236,8 +262,8 @@ source socket remain isolated. A UDP mapping expires after `UDPTimeout`
 without traffic in either direction. Queues are
 bounded, with at most 16 MiB of queued outbound UDP payload per node.
 
-HTTP, SOCKS5, Mieru, ShadowQUIC, Sudoku and Snell nodes change users in place:
-a user joining or leaving disconnects nobody else. A removed user's TCP/UDP forwarding closes
+HTTP, SOCKS5, Mieru, ShadowQUIC, Sudoku, Snell and TrustTunnel nodes change
+users in place: a user joining or leaving disconnects nobody else. A removed user's TCP/UDP forwarding closes
 and admission refuses the name at once, so a Mieru or ShadowQUIC session or an
 HTTP keep-alive connection the user still holds can open nothing new. The node
 remembers removed names with their passwords, at most 4,096, and replaces the
@@ -258,7 +284,7 @@ Panel REALITY/ECH/VLESS encryption translation, XHTTP and other transports,
 custom panel DNS, custom outbound routes, and `RejectUnknownSni` are
 currently rejected with explicit errors. Client-only
 outbound options are not automatically server settings. Of this core's
-listeners, only Sudoku's fallback uses the V2bX cover site. These limits are
+listeners, only Sudoku's fallback and TrustTunnel use the V2bX cover site. These limits are
 not advertised as supported features.
 
 ## Validation

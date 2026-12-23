@@ -155,7 +155,7 @@ func TestSniffedDomainAndProtocolRulesApplyToUDP(t *testing.T) {
 	binary.BigEndian.PutUint32(utp[12:], 0x00100000)
 	binary.BigEndian.PutUint16(utp[16:], 1)
 	plain := [][]byte{[]byte("plain datagram")}
-	for _, protocol := range []string{"socks5", "mieru", "shadowquic"} {
+	for _, protocol := range []string{"socks5", "mieru", "shadowquic", "trusttunnel"} {
 		t.Run(protocol, func(t *testing.T) {
 			c, info, _ := fixture(t, protocol, []panel.UserInfo{subscriber})
 			n, _ := c.get(t.Name())

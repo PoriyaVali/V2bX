@@ -56,6 +56,10 @@ func (n *node) sniffTCP(client net.Conn, m *C.Metadata) (net.Conn, bool) {
 	if !n.sniffs(m) {
 		return client, false
 	}
+	// This one says nothing before it hears that it is connected.
+	if waiting, ok := client.(*waitingConn); ok {
+		_ = waiting.connected()
+	}
 	s := &adapter.InboundContext{}
 	buffer := buf.NewPacket()
 	defer buffer.Release()

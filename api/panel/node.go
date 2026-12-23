@@ -320,6 +320,9 @@ type TrustTunnelNode struct {
 	// Required when CertType is "provided".
 	CertChainPath string `json:"cert_chain_path"`
 	CertKeyPath   string `json:"cert_key_path"`
+	// What subscribers are told to use, "http2" or "http3"; empty leaves it to
+	// their client.
+	UpstreamProtocol string `json:"upstream_protocol"`
 	// Whether this host can route IPv6. Subscribers are told the same thing
 	// in their link, so the endpoint has to agree with it. nil (a panel
 	// that does not send it) keeps the endpoint's default.

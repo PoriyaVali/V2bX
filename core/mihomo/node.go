@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -108,6 +109,8 @@ type node struct {
 	// cover answers the probers a Sudoku listener hands over; it lives as
 	// long as the node, across listener replacements.
 	cover *decoy.Site
+	// site is the same for a TrustTunnel listener, which speaks HTTP itself.
+	site http.Handler
 }
 
 func newNode(tag string, info *panel.NodeInfo, opt *conf.Options, cfg conf.MihomoConfig, l *limiter.Limiter) (*node, error) {
@@ -128,19 +131,25 @@ func newNode(tag string, info *panel.NodeInfo, opt *conf.Options, cfg conf.Mihom
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &node{tag: tag, info: info, options: opt, config: cfg, limiter: l, ctx: ctx, cancel: cancel, users: map[string]*user{}, flows: map[*flow]struct{}{}, udp: map[udpKey]*udpFlow{}, packets: make(chan udpJob, 256), nat: nat.New(), lookup: net.DefaultResolver.LookupNetIP}
 	// A Sudoku listener relays a failed handshake to its fallback, so a
-	// prober finds a web site where it would otherwise find a closed socket.
+	// prober finds a web site where it would otherwise find a closed socket;
+	// one of a TrustTunnel node would find a proxy that wants a password.
 	// Losing the disguise is not worth refusing users, unless the operator
 	// configured the site.
-	if info.Type == "sudoku" && (opt.DecoySite == nil || *opt.DecoySite) {
-		d, e := decoy.StartWithConfig(opt.DecoyIdentity(tag), opt.Decoy)
+	if opt.DecoySite == nil || *opt.DecoySite {
+		var e error
+		switch info.Type {
+		case "sudoku":
+			n.cover, e = decoy.StartWithConfig(opt.DecoyIdentity(tag), opt.Decoy)
+		case "trusttunnel":
+			n.site, e = decoy.HandlerWithConfig(opt.DecoyIdentity(tag), opt.Decoy)
+		}
 		if e != nil && opt.Decoy != nil {
 			cancel()
 			return nil, fmt.Errorf("configure cover site: %w", e)
 		}
 		if e != nil {
-			log.WithField("tag", tag).WithError(e).Warn("cover site unavailable; Sudoku probes are closed instead")
+			log.WithField("tag", tag).WithError(e).Warn("cover site unavailable; probes are refused instead")
 		}
-		n.cover = d
 	}
 	// Validate before publishing the node, even when it currently has no users.
 	if _, e := n.buildServer(nil); e != nil {
@@ -173,6 +182,8 @@ func (n *node) listenAddress() string {
 	switch n.info.Type {
 	case "shadowquic", "tuic", "hysteria2":
 		network = "udp"
+	case "trusttunnel":
+		network = "tcp+udp"
 	case "mieru":
 		if n.info.Mihomo != nil && strings.EqualFold(n.info.Mihomo.Transport, "UDP") {
 			network = "udp"
@@ -184,10 +195,20 @@ func (n *node) listenAddress() string {
 // portInUse says in words what "bind: address already in use" means here:
 // something else on this server holds the port, not the panel.
 func portInUse(e error, address string) error {
-	if errors.Is(e, syscall.EADDRINUSE) {
-		return fmt.Errorf("%s is already in use on this server, by another program or by another node in config.json with the same port: %w", address, e)
+	if said := (busyPort{}); errors.Is(e, syscall.EADDRINUSE) && !errors.As(e, &said) {
+		return busyPort{address, e}
 	}
 	return e
+}
+
+type busyPort struct {
+	address string
+	error
+}
+
+func (e busyPort) Unwrap() error { return e.error }
+func (e busyPort) Error() string {
+	return fmt.Sprintf("%s is already in use on this server, by another program or by another node in config.json with the same port: %v", e.address, e.error)
 }
 
 // credentialTemplate is the template an empty panel field stands for.
