@@ -69,21 +69,7 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 		return ErrBadHeader
 	}
 
-	key := buf.NewSize(s.keySaltLength)
-	Kdf(s.key, header.To(s.keySaltLength), key)
-	readCipher, err := s.constructor(key.Bytes())
-	key.Release()
-	if err != nil {
-		return err
-	}
-	reader := NewReader(conn, readCipher, MaxPacketSize)
-
-	err = reader.ReadWithLengthChunk(header.From(s.keySaltLength))
-	if err != nil {
-		return err
-	}
-
-	destination, err := M.SocksaddrSerializer.ReadAddrPort(reader)
+	serverConn, destination, err := s.accept(conn, header.Bytes())
 	if err != nil {
 		return err
 	}
@@ -91,11 +77,26 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 
-	return s.handler.NewConnection(ctx, &serverConn{
-		Method: s.Method,
-		Conn:   conn,
-		reader: reader,
-	}, metadata)
+	return s.handler.NewConnection(ctx, serverConn, metadata)
+}
+
+// accept goes on with a connection of this user behind its salt and first
+// length, up to where it wants to go.
+func (m *Method) accept(conn net.Conn, start []byte) (*serverConn, M.Socksaddr, error) {
+	readCipher, err := m.aead(start[:m.keySaltLength])
+	if err != nil {
+		return nil, M.Socksaddr{}, err
+	}
+	reader := NewReader(conn, readCipher, MaxPacketSize)
+	err = reader.ReadWithLengthChunk(start[m.keySaltLength:])
+	if err != nil {
+		return nil, M.Socksaddr{}, err
+	}
+	destination, err := M.SocksaddrSerializer.ReadAddrPort(reader)
+	if err != nil {
+		return nil, M.Socksaddr{}, err
+	}
+	return &serverConn{Method: m, Conn: conn, reader: reader}, destination, nil
 }
 
 func (s *Service) NewError(ctx context.Context, err error) {
@@ -111,39 +112,12 @@ type serverConn struct {
 }
 
 func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
-	salt := buf.NewSize(c.keySaltLength)
-	salt.WriteRandom(c.keySaltLength)
-
-	key := buf.NewSize(c.keySaltLength)
-
-	Kdf(c.key, salt.Bytes(), key)
-	writeCipher, err := c.constructor(key.Bytes())
-	key.Release()
-	if err != nil {
-		salt.Release()
-		return
-	}
-	writer := NewWriter(c.Conn, writeCipher, MaxPacketSize)
-
-	header := writer.Buffer()
-	common.Must1(header.Write(salt.Bytes()))
-	salt.Release()
-
-	bufferedWriter := writer.BufferedWriter(header.Len())
-	if len(payload) > 0 {
-		n, err = bufferedWriter.Write(payload)
-		if err != nil {
-			return
-		}
-	}
-
-	err = bufferedWriter.Flush()
+	writer, err := c.startWriting(c.Conn, payload)
 	if err != nil {
 		return
 	}
-
 	c.writer = writer
-	return
+	return len(payload), nil
 }
 
 func (c *serverConn) Read(b []byte) (n int, err error) {
@@ -194,10 +168,7 @@ func (s *Service) newPacket(ctx context.Context, conn N.PacketConn, buffer *buf.
 	if buffer.Len() < s.keySaltLength {
 		return io.ErrShortBuffer
 	}
-	key := buf.NewSize(s.keySaltLength)
-	Kdf(s.key, buffer.To(s.keySaltLength), key)
-	readCipher, err := s.constructor(key.Bytes())
-	key.Release()
+	readCipher, err := s.aead(buffer.To(s.keySaltLength))
 	if err != nil {
 		return err
 	}
@@ -235,11 +206,9 @@ func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 		buffer.Release()
 		return err
 	}
-	key := buf.NewSize(w.keySaltLength)
-	Kdf(w.key, buffer.To(w.keySaltLength), key)
-	writeCipher, err := w.constructor(key.Bytes())
-	key.Release()
+	writeCipher, err := w.aead(buffer.To(w.keySaltLength))
 	if err != nil {
+		buffer.Release()
 		return err
 	}
 	writeCipher.Seal(buffer.From(w.keySaltLength)[:0], rw.ZeroBytes[:writeCipher.NonceSize()], buffer.From(w.keySaltLength), nil)

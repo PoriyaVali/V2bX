@@ -274,14 +274,6 @@ func (c *clientConn) writeRequest(payload []byte) error {
 		MaxPacketSize,
 	)
 
-	header := writer.Buffer()
-	header.Write(salt)
-
-	err = c.writeExtendedIdentityHeaders(header, salt)
-	if err != nil {
-		return err
-	}
-
 	var _fixedLengthBuffer [RequestHeaderFixedChunkLength]byte
 	fixedLengthBuffer := buf.With(_fixedLengthBuffer[:])
 	common.Must(fixedLengthBuffer.WriteByte(HeaderTypeClient))
@@ -292,8 +284,19 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	}
 	variableLengthHeaderLen := M.SocksaddrSerializer.AddrPortLen(c.destination) + 2 + paddingLen
 	payloadLen := len(payload)
+	if room := MaxPacketSize - variableLengthHeaderLen; payloadLen > room {
+		payloadLen = room
+	}
 	variableLengthHeaderLen += payloadLen
 	common.Must(binary.Write(fixedLengthBuffer, binary.BigEndian, uint16(variableLengthHeaderLen)))
+
+	header := buf.NewSize(len(salt) + len(c.pskHash) + fixedLengthBuffer.Len() + shadowaead.Overhead + variableLengthHeaderLen + shadowaead.Overhead)
+	defer header.Release()
+	common.Must1(header.Write(salt))
+	err = c.writeExtendedIdentityHeaders(header, salt)
+	if err != nil {
+		return err
+	}
 	writer.WriteChunk(header, fixedLengthBuffer.Bytes())
 
 	variableLengthBuffer := buf.NewSize(variableLengthHeaderLen)
@@ -303,7 +306,7 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	}
 	common.Must(binary.Write(variableLengthBuffer, binary.BigEndian, uint16(paddingLen)))
 	if paddingLen > 0 {
-		variableLengthBuffer.Extend(paddingLen)
+		common.Must(variableLengthBuffer.WriteZeroN(paddingLen))
 	}
 	if payloadLen > 0 {
 		common.Must1(variableLengthBuffer.Write(payload[:payloadLen]))
@@ -311,14 +314,15 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	writer.WriteChunk(header, variableLengthBuffer.Bytes())
 	variableLengthBuffer.Release()
 
-	err = writer.BufferedWriter(header.Len()).Flush()
+	_, err = c.Conn.Write(header.Bytes())
 	if err != nil {
 		return E.Cause(err, "client handshake")
 	}
 
 	c.requestSalt = salt
 	c.writer = writer
-	return nil
+	_, err = writer.Write(payload[payloadLen:])
+	return err
 }
 
 func (c *clientConn) readResponse() error {
@@ -530,7 +534,7 @@ func (c *clientPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksad
 	)
 
 	if paddingLen > 0 {
-		header.Extend(paddingLen)
+		common.Must(header.WriteZeroN(paddingLen))
 	}
 
 	err := M.SocksaddrSerializer.WriteAddrPort(header, destination)
@@ -763,7 +767,7 @@ func (c *clientPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	)
 
 	if paddingLen > 0 {
-		buffer.Extend(paddingLen)
+		common.Must(buffer.WriteZeroN(paddingLen))
 	}
 
 	err = M.SocksaddrSerializer.WriteAddrPort(buffer, destination)

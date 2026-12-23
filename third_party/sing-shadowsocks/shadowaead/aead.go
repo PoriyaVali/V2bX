@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 // https://shadowsocks.org/en/wiki/AEAD-Ciphers.html
@@ -20,32 +21,60 @@ const (
 	// crypto/cipher.gcmTagSize
 	// golang.org/x/crypto/chacha20poly1305.Overhead
 	Overhead = 16
+
+	// chunkOverhead is what sending a chunk adds to it: its length, and a tag
+	// for each of the two.
+	chunkOverhead = PacketLengthBufferSize + 2*Overhead
 )
 
+var ErrBadLength = E.New("chunk is longer than allowed")
+
+// writeAtOnce is how much is sealed and sent in one piece: as much as sing
+// copies at a time, which is one chunk of Shadowsocks 2022, or five.
+const writeAtOnce = 65535
+
+// largeBuffers are for a full piece, which is over the size sing has pools for.
+var largeBuffers = sync.Pool{New: func() any { return new([largeBuffer]byte) }}
+
+const largeBuffer = writeAtOnce + (writeAtOnce/MaxPacketSize+1)*chunkOverhead
+
+func getBuffer(size int) []byte {
+	if size <= 1<<16 {
+		return buf.Get(size)
+	} else if size <= largeBuffer {
+		return largeBuffers.Get().(*[largeBuffer]byte)[:size]
+	}
+	return make([]byte, size)
+}
+
+func putBuffer(buffer []byte) {
+	if cap(buffer) == largeBuffer {
+		largeBuffers.Put((*[largeBuffer]byte)(buffer[:largeBuffer]))
+	} else if cap(buffer) <= 1<<16 {
+		_ = buf.Put(buffer)
+	}
+}
+
+// Reader reads the chunks of a connection. It has a buffer only while it is
+// left with something that was not read yet: at any moment, most connections
+// of a server are waiting for their client.
 type Reader struct {
-	upstream io.Reader
-	cipher   cipher.AEAD
-	buffer   []byte
-	nonce    []byte
-	index    int
-	cached   int
+	upstream      io.Reader
+	cipher        cipher.AEAD
+	maxPacketSize int
+	nonce         []byte
+	length        [PacketLengthBufferSize + Overhead]byte
+	buffer        []byte
+	index         int
+	cached        int
 }
 
 func NewReader(upstream io.Reader, cipher cipher.AEAD, maxPacketSize int) *Reader {
 	return &Reader{
-		upstream: upstream,
-		cipher:   cipher,
-		buffer:   make([]byte, maxPacketSize+Overhead),
-		nonce:    make([]byte, cipher.NonceSize()),
-	}
-}
-
-func NewRawReader(upstream io.Reader, cipher cipher.AEAD, buffer []byte, nonce []byte) *Reader {
-	return &Reader{
-		upstream: upstream,
-		cipher:   cipher,
-		buffer:   buffer,
-		nonce:    nonce,
+		upstream:      upstream,
+		cipher:        cipher,
+		maxPacketSize: maxPacketSize,
+		nonce:         make([]byte, cipher.NonceSize()),
 	}
 }
 
@@ -53,221 +82,170 @@ func (r *Reader) Upstream() any {
 	return r.upstream
 }
 
-func (r *Reader) WriteTo(writer io.Writer) (n int64, err error) {
-	if r.cached > 0 {
-		writeN, writeErr := writer.Write(r.buffer[r.index : r.index+r.cached])
-		if writeErr != nil {
-			return int64(writeN), writeErr
-		}
-		n += int64(writeN)
+// open opens what was sealed in one piece, to plain, which may be the same.
+func (r *Reader) open(plain, sealed []byte) ([]byte, error) {
+	plain, err := r.cipher.Open(plain[:0], r.nonce, sealed, nil)
+	if err != nil {
+		return nil, err
 	}
-	for {
-		start := PacketLengthBufferSize + Overhead
-		_, err = io.ReadFull(r.upstream, r.buffer[:start])
-		if err != nil {
-			return
-		}
-		_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:start], nil)
-		if err != nil {
-			return
-		}
-		increaseNonce(r.nonce)
-		length := int(binary.BigEndian.Uint16(r.buffer[:PacketLengthBufferSize]))
-		end := length + Overhead
-		_, err = io.ReadFull(r.upstream, r.buffer[:end])
-		if err != nil {
-			return
-		}
-		_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
-		if err != nil {
-			return
-		}
-		increaseNonce(r.nonce)
-		writeN, writeErr := writer.Write(r.buffer[:length])
-		if writeErr != nil {
-			return int64(writeN), writeErr
-		}
-		n += int64(writeN)
-	}
+	increaseNonce(r.nonce)
+	return plain, nil
 }
 
-func (r *Reader) readInternal() (err error) {
-	start := PacketLengthBufferSize + Overhead
-	_, err = io.ReadFull(r.upstream, r.buffer[:start])
+func (r *Reader) openLength(sealed []byte) (int, error) {
+	plain, err := r.open(r.length[:], sealed)
 	if err != nil {
+		return 0, err
+	}
+	length := int(binary.BigEndian.Uint16(plain))
+	if length > r.maxPacketSize {
+		return 0, ErrBadLength
+	}
+	return length, nil
+}
+
+func (r *Reader) readLength() (int, error) {
+	_, err := io.ReadFull(r.upstream, r.length[:])
+	if err != nil {
+		return 0, err
+	}
+	return r.openLength(r.length[:])
+}
+
+func (r *Reader) readPayload(length int) error {
+	buffer := getBuffer(length + Overhead)
+	_, err := io.ReadFull(r.upstream, buffer)
+	if err == nil {
+		_, err = r.open(buffer, buffer)
+	}
+	if err != nil {
+		putBuffer(buffer)
 		return err
 	}
-	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:start], nil)
-	if err != nil {
-		return err
-	}
-	increaseNonce(r.nonce)
-	length := int(binary.BigEndian.Uint16(r.buffer[:PacketLengthBufferSize]))
-	end := length + Overhead
-	_, err = io.ReadFull(r.upstream, r.buffer[:end])
-	if err != nil {
-		return err
-	}
-	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
-	if err != nil {
-		return err
-	}
-	increaseNonce(r.nonce)
-	r.cached = length
-	r.index = 0
+	r.keep(buffer, length)
 	return nil
 }
 
+// keep takes over a buffer that begins with something to read.
+func (r *Reader) keep(buffer []byte, length int) {
+	r.drop(r.cached)
+	r.buffer, r.index, r.cached = buffer, 0, length
+	r.drop(0)
+}
+
+// drop passes over n of the bytes that are left.
+func (r *Reader) drop(n int) {
+	r.index += n
+	r.cached -= n
+	if r.cached == 0 && r.buffer != nil {
+		putBuffer(r.buffer)
+		r.buffer = nil
+	}
+}
+
+func (r *Reader) readChunk() error {
+	length, err := r.readLength()
+	if err != nil {
+		return err
+	}
+	return r.readPayload(length)
+}
+
+func (r *Reader) WriteTo(writer io.Writer) (n int64, err error) {
+	for {
+		for r.cached == 0 {
+			err = r.readChunk()
+			if err == io.EOF {
+				return n, nil
+			} else if err != nil {
+				return n, err
+			}
+		}
+		written, err := writer.Write(r.buffer[r.index : r.index+r.cached])
+		n += int64(written)
+		if err != nil {
+			return n, err
+		}
+		r.drop(r.cached)
+	}
+}
+
 func (r *Reader) ReadByte() (byte, error) {
-	if r.cached == 0 {
-		err := r.readInternal()
+	for r.cached == 0 {
+		err := r.readChunk()
 		if err != nil {
 			return 0, err
 		}
 	}
-	index := r.index
-	r.index++
-	r.cached--
-	return r.buffer[index], nil
+	b := r.buffer[r.index]
+	r.drop(1)
+	return b, nil
 }
 
 func (r *Reader) Read(b []byte) (n int, err error) {
-	if r.cached > 0 {
-		n = copy(b, r.buffer[r.index:r.index+r.cached])
-		r.cached -= n
-		r.index += n
-		return
-	}
-	start := PacketLengthBufferSize + Overhead
-	_, err = io.ReadFull(r.upstream, r.buffer[:start])
-	if err != nil {
-		return 0, err
-	}
-	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:start], nil)
-	if err != nil {
-		return 0, err
-	}
-	increaseNonce(r.nonce)
-	length := int(binary.BigEndian.Uint16(r.buffer[:PacketLengthBufferSize]))
-	end := length + Overhead
-
-	if len(b) >= end {
-		data := b[:end]
-		_, err = io.ReadFull(r.upstream, data)
+	if r.cached == 0 {
+		length, err := r.readLength()
 		if err != nil {
 			return 0, err
 		}
-		_, err = r.cipher.Open(b[:0], r.nonce, data, nil)
+		if end := length + Overhead; len(b) >= end {
+			_, err = io.ReadFull(r.upstream, b[:end])
+			if err != nil {
+				return 0, err
+			}
+			_, err = r.open(b, b[:end])
+			if err != nil {
+				return 0, err
+			}
+			return length, nil
+		}
+		err = r.readPayload(length)
 		if err != nil {
 			return 0, err
 		}
-		increaseNonce(r.nonce)
-		return length, nil
-	} else {
-		_, err = io.ReadFull(r.upstream, r.buffer[:end])
-		if err != nil {
-			return 0, err
-		}
-		_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
-		if err != nil {
-			return 0, err
-		}
-		increaseNonce(r.nonce)
-		n = copy(b, r.buffer[:length])
-		r.cached = length - n
-		r.index = n
-		return
 	}
+	n = copy(b, r.buffer[r.index:r.index+r.cached])
+	r.drop(n)
+	return
 }
 
 func (r *Reader) Discard(n int) error {
-	for {
-		if r.cached >= n {
-			r.cached -= n
-			r.index += n
-			return nil
-		} else if r.cached > 0 {
-			n -= r.cached
-			r.cached = 0
-			r.index = 0
-		}
-		err := r.readInternal()
+	for r.cached < n {
+		n -= r.cached
+		r.drop(r.cached)
+		err := r.readChunk()
 		if err != nil {
 			return err
 		}
 	}
-}
-
-func (r *Reader) Buffer() *buf.Buffer {
-	buffer := buf.With(r.buffer)
-	buffer.Resize(r.index, r.cached)
-	return buffer
+	r.drop(n)
+	return nil
 }
 
 func (r *Reader) Cached() int {
 	return r.cached
 }
 
-func (r *Reader) CachedSlice() []byte {
-	return r.buffer[r.index : r.index+r.cached]
-}
-
 func (r *Reader) ReadWithLengthChunk(lengthChunk []byte) error {
-	_, err := r.cipher.Open(r.buffer[:0], r.nonce, lengthChunk, nil)
+	length, err := r.openLength(lengthChunk)
 	if err != nil {
 		return err
 	}
-	increaseNonce(r.nonce)
-	length := int(binary.BigEndian.Uint16(r.buffer[:PacketLengthBufferSize]))
-	end := length + Overhead
-	_, err = io.ReadFull(r.upstream, r.buffer[:end])
-	if err != nil {
-		return err
-	}
-	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
-	if err != nil {
-		return err
-	}
-	increaseNonce(r.nonce)
-	r.cached = length
-	r.index = 0
-	return nil
+	return r.readPayload(length)
 }
 
 func (r *Reader) ReadWithLength(length uint16) error {
-	end := int(length) + Overhead
-	_, err := io.ReadFull(r.upstream, r.buffer[:end])
-	if err != nil {
-		return err
-	}
-	_, err = r.cipher.Open(r.buffer[:0], r.nonce, r.buffer[:end], nil)
-	if err != nil {
-		return err
-	}
-	increaseNonce(r.nonce)
-	r.cached = int(length)
-	r.index = 0
-	return nil
+	return r.readPayload(int(length))
 }
 
 func (r *Reader) ReadExternalChunk(chunk []byte) error {
-	bb, err := r.cipher.Open(r.buffer[:0], r.nonce, chunk, nil)
+	buffer := getBuffer(len(chunk))
+	plain, err := r.open(buffer, chunk)
 	if err != nil {
+		putBuffer(buffer)
 		return err
 	}
-	increaseNonce(r.nonce)
-	r.cached = len(bb)
-	r.index = 0
-	return nil
-}
-
-func (r *Reader) ReadChunk(buffer *buf.Buffer, chunk []byte) error {
-	bb, err := r.cipher.Open(buffer.Index(buffer.Len()), r.nonce, chunk, nil)
-	if err != nil {
-		return err
-	}
-	increaseNonce(r.nonce)
-	buffer.Extend(len(bb))
+	r.keep(buffer, len(plain))
 	return nil
 }
 
@@ -275,28 +253,16 @@ type Writer struct {
 	upstream      io.Writer
 	cipher        cipher.AEAD
 	maxPacketSize int
-	buffer        []byte
+	access        sync.Mutex // writes leave whole, in the order of their nonces
 	nonce         []byte
-	access        sync.Mutex
 }
 
 func NewWriter(upstream io.Writer, cipher cipher.AEAD, maxPacketSize int) *Writer {
 	return &Writer{
 		upstream:      upstream,
 		cipher:        cipher,
-		buffer:        make([]byte, maxPacketSize+PacketLengthBufferSize+Overhead*2),
 		nonce:         make([]byte, cipher.NonceSize()),
 		maxPacketSize: maxPacketSize,
-	}
-}
-
-func NewRawWriter(upstream io.Writer, cipher cipher.AEAD, maxPacketSize int, buffer []byte, nonce []byte) *Writer {
-	return &Writer{
-		upstream:      upstream,
-		cipher:        cipher,
-		maxPacketSize: maxPacketSize,
-		buffer:        buffer,
-		nonce:         nonce,
 	}
 }
 
@@ -304,156 +270,88 @@ func (w *Writer) Upstream() any {
 	return w.upstream
 }
 
-func (w *Writer) ReadFrom(r io.Reader) (n int64, err error) {
-	for {
-		offset := Overhead + PacketLengthBufferSize
-		readN, readErr := r.Read(w.buffer[offset : offset+w.maxPacketSize])
-		if readErr != nil {
-			return 0, readErr
+// seal appends one sealed piece to out, which has room for it.
+func (w *Writer) seal(out, plain []byte) []byte {
+	out = w.cipher.Seal(out, w.nonce, plain, nil)
+	increaseNonce(w.nonce)
+	return out
+}
+
+// sealedLen is how long n bytes are in chunks of up to maxPacketSize.
+func sealedLen(n int, maxPacketSize int) int {
+	return n + (n+maxPacketSize-1)/maxPacketSize*chunkOverhead
+}
+
+// sealChunks appends p to out as chunks. There is room for them.
+func (w *Writer) sealChunks(out, p []byte) []byte {
+	for len(p) > 0 {
+		chunk := p
+		if len(chunk) > w.maxPacketSize {
+			chunk = chunk[:w.maxPacketSize]
 		}
-		binary.BigEndian.PutUint16(w.buffer[:PacketLengthBufferSize], uint16(readN))
-		w.cipher.Seal(w.buffer[:0], w.nonce, w.buffer[:PacketLengthBufferSize], nil)
-		increaseNonce(w.nonce)
-		packet := w.cipher.Seal(w.buffer[offset:offset], w.nonce, w.buffer[offset:offset+readN], nil)
-		increaseNonce(w.nonce)
-		_, err = w.upstream.Write(w.buffer[:offset+len(packet)])
-		if err != nil {
-			return
-		}
-		n += int64(readN)
+		p = p[len(chunk):]
+		length := out[len(out) : len(out)+PacketLengthBufferSize]
+		binary.BigEndian.PutUint16(length, uint16(len(chunk)))
+		out = w.seal(w.seal(out, length), chunk)
 	}
+	return out
 }
 
 func (w *Writer) Write(p []byte) (n int, err error) {
-	if len(p) == 0 {
-		return
-	}
-
-	for pLen := len(p); pLen > 0; {
-		var data []byte
-		if pLen > w.maxPacketSize {
-			data = p[:w.maxPacketSize]
-			p = p[w.maxPacketSize:]
-			pLen -= w.maxPacketSize
-		} else {
-			data = p
-			pLen = 0
+	w.access.Lock()
+	defer w.access.Unlock()
+	for len(p) > 0 {
+		piece := p
+		if len(piece) > writeAtOnce {
+			piece = piece[:writeAtOnce]
 		}
-		w.access.Lock()
-		binary.BigEndian.PutUint16(w.buffer[:PacketLengthBufferSize], uint16(len(data)))
-		w.cipher.Seal(w.buffer[:0], w.nonce, w.buffer[:PacketLengthBufferSize], nil)
-		increaseNonce(w.nonce)
-		offset := Overhead + PacketLengthBufferSize
-		packet := w.cipher.Seal(w.buffer[offset:offset], w.nonce, data, nil)
-		increaseNonce(w.nonce)
-		w.access.Unlock()
-		_, err = w.upstream.Write(w.buffer[:offset+len(packet)])
+		p = p[len(piece):]
+		buffer := getBuffer(sealedLen(len(piece), w.maxPacketSize))
+		_, err = w.upstream.Write(w.sealChunks(buffer[:0], piece))
+		putBuffer(buffer)
 		if err != nil {
 			return
 		}
-		n += len(data)
+		n += len(piece)
 	}
-
 	return
 }
 
 func (w *Writer) WriteVectorised(buffers []*buf.Buffer) error {
 	defer buf.ReleaseMulti(buffers)
-	var index int
-	var err error
-	for _, buffer := range buffers {
-		pLen := buffer.Len()
-		if pLen > w.maxPacketSize {
-			_, err = w.Write(buffer.Bytes())
-			if err != nil {
-				return err
+	w.access.Lock()
+	defer w.access.Unlock()
+	buffer := getBuffer(largeBuffer)
+	defer putBuffer(buffer)
+	out := buffer[:0]
+	for _, next := range buffers {
+		for p := next.Bytes(); len(p) > 0; {
+			piece := p
+			if len(piece) > writeAtOnce {
+				piece = piece[:writeAtOnce]
 			}
-		} else {
-			if cap(w.buffer) < index+PacketLengthBufferSize+pLen+2*Overhead {
-				_, err = w.upstream.Write(w.buffer[:index])
-				index = 0
+			p = p[len(piece):]
+			if len(out)+sealedLen(len(piece), w.maxPacketSize) > len(buffer) {
+				_, err := w.upstream.Write(out)
 				if err != nil {
 					return err
 				}
+				out = buffer[:0]
 			}
-			w.access.Lock()
-			binary.BigEndian.PutUint16(w.buffer[index:index+PacketLengthBufferSize], uint16(pLen))
-			w.cipher.Seal(w.buffer[index:index], w.nonce, w.buffer[index:index+PacketLengthBufferSize], nil)
-			increaseNonce(w.nonce)
-			offset := index + Overhead + PacketLengthBufferSize
-			w.cipher.Seal(w.buffer[offset:offset], w.nonce, buffer.Bytes(), nil)
-			increaseNonce(w.nonce)
-			w.access.Unlock()
-			index = offset + pLen + Overhead
+			out = w.sealChunks(out, piece)
 		}
 	}
-	if index > 0 {
-		_, err = w.upstream.Write(w.buffer[:index])
-	}
-	return err
-}
-
-func (w *Writer) Buffer() *buf.Buffer {
-	return buf.With(w.buffer)
-}
-
-func (w *Writer) WriteChunk(buffer *buf.Buffer, chunk []byte) {
-	bb := w.cipher.Seal(buffer.Index(buffer.Len()), w.nonce, chunk, nil)
-	buffer.Extend(len(bb))
-	increaseNonce(w.nonce)
-}
-
-func (w *Writer) BufferedWriter(reversed int) *BufferedWriter {
-	return &BufferedWriter{
-		upstream: w,
-		reversed: reversed,
-		data:     w.buffer[PacketLengthBufferSize+Overhead : len(w.buffer)-Overhead],
-	}
-}
-
-type BufferedWriter struct {
-	upstream *Writer
-	data     []byte
-	reversed int
-	index    int
-}
-
-func (w *BufferedWriter) Write(p []byte) (n int, err error) {
-	for {
-		cachedN := copy(w.data[w.reversed+w.index:], p[n:])
-		w.index += cachedN
-		if cachedN == len(p[n:]) {
-			n += cachedN
-			return
-		}
-		err = w.Flush()
-		if err != nil {
-			return
-		}
-		n += cachedN
-	}
-}
-
-func (w *BufferedWriter) Flush() error {
-	if w.index == 0 {
-		if w.reversed > 0 {
-			_, err := w.upstream.upstream.Write(w.upstream.buffer[:w.reversed])
-			w.reversed = 0
-			return err
-		}
+	if len(out) == 0 {
 		return nil
 	}
-	buffer := w.upstream.buffer[w.reversed:]
-	binary.BigEndian.PutUint16(buffer[:PacketLengthBufferSize], uint16(w.index))
-	w.upstream.cipher.Seal(buffer[:0], w.upstream.nonce, buffer[:PacketLengthBufferSize], nil)
-	increaseNonce(w.upstream.nonce)
-	offset := Overhead + PacketLengthBufferSize
-	packet := w.upstream.cipher.Seal(buffer[offset:offset], w.upstream.nonce, buffer[offset:offset+w.index], nil)
-	increaseNonce(w.upstream.nonce)
-	_, err := w.upstream.upstream.Write(w.upstream.buffer[:w.reversed+offset+len(packet)])
-	w.reversed = 0
-	w.index = 0
+	_, err := w.upstream.Write(out)
 	return err
+}
+
+// WriteChunk puts a chunk that needs no length into buffer, for the ones at
+// the start of Shadowsocks 2022.
+func (w *Writer) WriteChunk(buffer *buf.Buffer, chunk []byte) {
+	buffer.Extend(len(w.seal(buffer.Index(buffer.Len()), chunk)))
 }
 
 func increaseNonce(nonce []byte) {

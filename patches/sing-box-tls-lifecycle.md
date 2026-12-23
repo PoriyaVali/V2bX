@@ -99,6 +99,18 @@ client went away. A user removed and added back in that time could not
 connect. `Tun` now returns when the connection is closed
 (`server_close_test.go`).
 
+## Shadowsocks and VMess with many users
+
+`protocol/shadowsocks/inbound_multi.go` used the fork's own copy of the AEAD
+service and `protocol/vmess/inbound.go` upstream's sing-vmess. Both tried the key
+of every user for each new connection: with 20,000 users 118 ms and 1.4 ms of
+CPU, against 0.4 ms with one. They now import the repaired modules V2bX pins,
+`github.com/sagernet/sing-shadowsocks/shadowaead` and
+`github.com/wyx2685/sing-vmess` (`third_party/README.md`), which the Shadowsocks
+2022 and the VLESS inbound were using already. The fork's
+`common/shadowaead` has no other user left. It also ended the process when a
+client named a chunk longer than the protocol allows.
+
 Use `scripts/prepare_tls_dependencies.py` to verify the complete pinned source
 and apply the patch into an isolated directory. Test and release workflows
 explicitly select the resulting alternate modfile. Standard `go.mod`/`go.sum`

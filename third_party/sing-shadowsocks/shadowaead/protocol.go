@@ -3,19 +3,19 @@ package shadowaead
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/sha1"
+	"crypto/rand"
 	"io"
 	"net"
 
 	"github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/rw"
 
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/hkdf"
 )
 
 var List = []string{
@@ -36,18 +36,25 @@ func New(method string, key []byte, password string) (*Method, error) {
 	case "aes-128-gcm":
 		m.keySaltLength = 16
 		m.constructor = aeadCipher(aes.NewCipher, cipher.NewGCM)
+		m.firstBytes = firstBytesGCM
 	case "aes-192-gcm":
 		m.keySaltLength = 24
 		m.constructor = aeadCipher(aes.NewCipher, cipher.NewGCM)
+		m.firstBytes = firstBytesGCM
 	case "aes-256-gcm":
 		m.keySaltLength = 32
 		m.constructor = aeadCipher(aes.NewCipher, cipher.NewGCM)
+		m.firstBytes = firstBytesGCM
 	case "chacha20-ietf-poly1305":
 		m.keySaltLength = 32
 		m.constructor = chacha20poly1305.New
+		m.firstBytes = firstBytesChaCha20(chacha20poly1305.NonceSize)
 	case "xchacha20-ietf-poly1305":
 		m.keySaltLength = 32
 		m.constructor = chacha20poly1305.NewX
+		m.firstBytes = firstBytesChaCha20(chacha20poly1305.NonceSizeX)
+	default:
+		return nil, E.New("unsupported method: ", method)
 	}
 	if len(key) == m.keySaltLength {
 		m.key = key
@@ -62,8 +69,7 @@ func New(method string, key []byte, password string) (*Method, error) {
 }
 
 func Kdf(key, iv []byte, buffer *buf.Buffer) {
-	kdf := hkdf.New(sha1.New, key, iv, []byte("ss-subkey"))
-	common.Must1(buffer.ReadFullFrom(kdf, buffer.FreeLen()))
+	deriveKey(buffer.Extend(buffer.FreeLen()), key, iv)
 }
 
 func aeadCipher(block func(key []byte) (cipher.Block, error), aead func(block cipher.Block) (cipher.AEAD, error)) func(key []byte) (cipher.AEAD, error) {
@@ -80,11 +86,36 @@ type Method struct {
 	name          string
 	keySaltLength int
 	constructor   func(key []byte) (cipher.AEAD, error)
+	firstBytes    func(subkey, sealed []byte) [PacketLengthBufferSize]byte
 	key           []byte
 }
 
 func (m *Method) Name() string {
 	return m.name
+}
+
+// aead returns the cipher for what goes with this salt.
+func (m *Method) aead(salt []byte) (cipher.AEAD, error) {
+	var space [32]byte
+	subkey := space[:m.keySaltLength]
+	deriveKey(subkey, m.key, salt)
+	return m.constructor(subkey)
+}
+
+// startWriting sends a salt and payload, in one piece, and returns the writer
+// for what comes after it.
+func (m *Method) startWriting(conn net.Conn, payload []byte) (*Writer, error) {
+	out := getBuffer(m.keySaltLength + sealedLen(len(payload), MaxPacketSize))
+	defer putBuffer(out)
+	salt := out[:m.keySaltLength]
+	common.Must1(io.ReadFull(rand.Reader, salt))
+	writeCipher, err := m.aead(salt)
+	if err != nil {
+		return nil, err
+	}
+	writer := NewWriter(conn, writeCipher, MaxPacketSize)
+	_, err = conn.Write(writer.sealChunks(salt, payload))
+	return writer, err
 }
 
 func (m *Method) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
@@ -117,45 +148,17 @@ type clientConn struct {
 }
 
 func (c *clientConn) writeRequest(payload []byte) error {
-	salt := buf.NewSize(c.keySaltLength)
-	defer salt.Release()
-	salt.WriteRandom(c.keySaltLength)
-
-	key := buf.NewSize(c.keySaltLength)
-
-	Kdf(c.key, salt.Bytes(), key)
-	writeCipher, err := c.constructor(key.Bytes())
-	key.Release()
+	request := buf.NewSize(M.SocksaddrSerializer.AddrPortLen(c.destination) + len(payload))
+	defer request.Release()
+	err := M.SocksaddrSerializer.WriteAddrPort(request, c.destination)
 	if err != nil {
 		return err
 	}
-	writer := NewWriter(c.Conn, writeCipher, MaxPacketSize)
-	header := writer.Buffer()
-	common.Must1(header.Write(salt.Bytes()))
-	bufferedWriter := writer.BufferedWriter(header.Len())
-
-	if len(payload) > 0 {
-		err = M.SocksaddrSerializer.WriteAddrPort(bufferedWriter, c.destination)
-		if err != nil {
-			return err
-		}
-
-		_, err = bufferedWriter.Write(payload)
-		if err != nil {
-			return err
-		}
-	} else {
-		err = M.SocksaddrSerializer.WriteAddrPort(bufferedWriter, c.destination)
-		if err != nil {
-			return err
-		}
-	}
-
-	err = bufferedWriter.Flush()
+	common.Must1(request.Write(payload))
+	writer, err := c.startWriting(c.Conn, request.Bytes())
 	if err != nil {
 		return err
 	}
-
 	c.writer = writer
 	return nil
 }
@@ -167,10 +170,7 @@ func (c *clientConn) readResponse() error {
 	if err != nil {
 		return err
 	}
-	key := buf.NewSize(c.keySaltLength)
-	defer key.Release()
-	Kdf(c.key, salt.Bytes(), key)
-	readCipher, err := c.constructor(key.Bytes())
+	readCipher, err := c.aead(salt.Bytes())
 	if err != nil {
 		return err
 	}
@@ -236,10 +236,7 @@ func (c *clientPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksad
 	if err != nil {
 		return err
 	}
-	key := buf.NewSize(c.keySaltLength)
-	Kdf(c.key, buffer.To(c.keySaltLength), key)
-	writeCipher, err := c.constructor(key.Bytes())
-	key.Release()
+	writeCipher, err := c.aead(buffer.To(c.keySaltLength))
 	if err != nil {
 		return err
 	}
@@ -257,10 +254,7 @@ func (c *clientPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	if buffer.Len() < c.keySaltLength {
 		return M.Socksaddr{}, io.ErrShortBuffer
 	}
-	key := buf.NewSize(c.keySaltLength)
-	Kdf(c.key, buffer.To(c.keySaltLength), key)
-	readCipher, err := c.constructor(key.Bytes())
-	key.Release()
+	readCipher, err := c.aead(buffer.To(c.keySaltLength))
 	if err != nil {
 		return M.Socksaddr{}, err
 	}

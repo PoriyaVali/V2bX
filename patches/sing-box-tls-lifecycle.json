@@ -6,7 +6,7 @@
   "module_sum": "h1:9fqgzsOwlTtDQ83kSbtcdSNHkctXqOjBpzgWUHOxEiM=",
   "go_mod_sum": "h1:3QuzuhcfVrYNDkKPuPsMd/goaOGSTEUyDBbFlBaGx48=",
   "patch": "sing-box-tls-lifecycle.patch",
-  "patch_sha256": "26a2d41a30992f6e4df959597f52fd50f5993f71ce5863685c6668abc3567952",
+  "patch_sha256": "ee61e8d8e4184ae4f22efebd8f4cb4abffd5a084392a56fee452f38392150845",
   "files": [
     {
       "path": "common/tls/std_server.go",
@@ -62,6 +62,16 @@
       "path": "transport/v2raygrpc/server_close_test.go",
       "base_sha256": null,
       "patched_sha256": "8e50bf14c2ac004a6c623da36730e0f76ea03d325e1020a8d408bc18c62813a3"
+    },
+    {
+      "path": "protocol/shadowsocks/inbound_multi.go",
+      "base_sha256": "6c159e20e7f127c6faa6fd2f40ba8228a87000d95a5a05ac1baa2d3d2bec7fca",
+      "patched_sha256": "4efe0af4974e0a55c13aca5024727ef0d47bc44658ea9aba171df0e48e28fc24"
+    },
+    {
+      "path": "protocol/vmess/inbound.go",
+      "base_sha256": "a9e2d88550d3146b453a7b86352faf671358e42db1ef766b8f3dc91064392886",
+      "patched_sha256": "d8c353418c468b313c5d62ad5ddab20fd7865d8b24850977f69b11874691aace"
     }
   ]
 }

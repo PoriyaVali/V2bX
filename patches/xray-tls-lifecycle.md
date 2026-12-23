@@ -65,9 +65,9 @@ issuance tests and production deployment are not claimed. The normal pinned
 dependency graph remains unchanged until the reproducible patch-preparation
 workflow explicitly selects the prepared sources.
 
-## mKCP receive buffer and Vision pointers
+## Concurrency repairs
 
-Two more repairs ride on this patch.
+These ride on this patch as well.
 
 `transport/internet/kcp/receiving.go`: `ReadMultiBuffer` and `Read` took and
 kept a partly read segment (`leftOver`) outside the worker's lock, which
@@ -99,3 +99,42 @@ of them; the served-node tests met it as soon as they sent TLS through a
 Vision node while reading. The state is now behind a lock, and the writer
 takes one consistent view of it for each write
 (`vision_filter_race_test.go`).
+
+## Finding the user of a connection
+
+A Shadowsocks or VMess connection does not say whose it is. The server tries
+the keys of its users until one fits, and took them in no useful order, so a
+connection cost more the more users a node had: with 20,000 of them 35 ms of
+CPU for Shadowsocks (each key takes an HKDF) and 4.5 ms for VMess, against 0.4
+ms with one. A removed user's device, which goes on trying, cost all the keys
+every time.
+
+- `proxy/shadowsocks/validator.go` finds users with `shadowaead.Users` of the
+  pinned sing-shadowsocks (`third_party/README.md`): whoever came from the same
+  address before is tried first, then those who were active lately, then the
+  rest. `protocol.go` and `server.go` hand it the client's address. A UDP
+  association keeps the decoder of its user instead of making one per packet,
+  and adding or removing a user no longer looks at the others.
+- `proxy/vmess/aead/authid.go` tries the users of the last ten minutes first,
+  the latest in front, and decrypts without allocating. `validator.go` and
+  `inbound/inbound.go` remove a user without a search.
+- `proxy/shadowsocks_2022/inbound_multi.go` changes one user instead of
+  preparing all of them again for each that is added or removed. V2bX adds a
+  node's users one by one, so a node with 5,000 users was busy for 13 seconds
+  at every start and one with 10,000 for 42, serving nobody meanwhile; it takes
+  0.2 s with 20,000 now. A removal can no longer fail because of somebody
+  else's key, which the test of transactional removals relied on;
+  `TestMultiUserRemovalLooksAtOneUser` replaces it.
+
+With 20,000 users a connection now takes what it takes with one. The tests are
+`proxy/shadowsocks/users_test.go`, `proxy/vmess/aead/users_test.go`,
+`TestValidatorUsersComeAndGo` and `TestMultiUserManyUsers`.
+
+## Large answers over Shadowsocks UDP
+
+`proxy/shadowsocks/protocol.go`: `EncodeUDPPacket` put the salt, the address, the
+content and the tag of an answer into one 8 KB buffer, and an answer may fill 8
+KB on its own. From 8150 bytes on (8180 with AES-128), the panic "extending out
+of bound" ended the process, for every user of every node in it. Any user could
+cause that with one large datagram to a server that answers in kind. The buffer
+now has room for all four (`TestLargeUDPAnswers`).

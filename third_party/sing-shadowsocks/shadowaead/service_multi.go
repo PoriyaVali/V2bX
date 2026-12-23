@@ -2,11 +2,10 @@ package shadowaead
 
 import (
 	"context"
-	"crypto/cipher"
 	"io"
 	"net"
 	"net/netip"
-	"sync/atomic"
+	"sync"
 
 	"github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing/common/auth"
@@ -14,66 +13,89 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/rw"
 	"github.com/sagernet/sing/common/udpnat"
 )
 
 var _ shadowsocks.MultiService[int] = (*MultiService[int])(nil)
 
 type MultiService[U comparable] struct {
-	name      string
-	methodMap atomic.Pointer[map[U]*Method]
-	handler   shadowsocks.Handler
-	udpNat    *udpnat.Service[netip.AddrPort]
+	name          string
+	keySaltLength int
+	handler       shadowsocks.Handler
+	udpNat        *udpnat.Service[netip.AddrPort]
+
+	access sync.Mutex // of updates
+	logins map[U]login
+	users  Users
+}
+
+// login is what a user was added with, and what became of it.
+type login struct {
+	key, password string // one of the two
+	account       *Account
 }
 
 func NewMultiService[U comparable](method string, udpTimeout int64, handler shadowsocks.Handler) (*MultiService[U], error) {
-	s := &MultiService[U]{
-		name:    method,
-		handler: handler,
-		udpNat:  udpnat.New[netip.AddrPort](udpTimeout, handler),
+	sample, err := New(method, nil, method)
+	if err != nil {
+		return nil, err
 	}
-	empty := make(map[U]*Method)
-	s.methodMap.Store(&empty)
-	return s, nil
+	return &MultiService[U]{
+		name:          method,
+		keySaltLength: sample.keySaltLength,
+		handler:       handler,
+		udpNat:        udpnat.New[netip.AddrPort](udpTimeout, handler),
+	}, nil
 }
 
 func (s *MultiService[U]) Name() string {
 	return s.name
 }
 
-func (s *MultiService[U]) loadMethodMap() map[U]*Method {
-	if m := s.methodMap.Load(); m != nil {
-		return *m
-	}
-	return nil
-}
-
 func (s *MultiService[U]) UpdateUsers(userList []U, keyList [][]byte) error {
-	methodMap := make(map[U]*Method, len(userList))
-	for i, user := range userList {
-		key := append([]byte(nil), keyList[i]...)
-		method, err := New(s.name, key, "")
-		if err != nil {
-			return err
-		}
-		methodMap[user] = method
-	}
-	s.methodMap.Store(&methodMap)
-	return nil
+	return s.updateUsers(userList, func(i int) login {
+		return login{key: string(keyList[i])}
+	})
 }
 
 func (s *MultiService[U]) UpdateUsersWithPasswords(userList []U, passwordList []string) error {
-	methodMap := make(map[U]*Method, len(userList))
+	return s.updateUsers(userList, func(i int) login {
+		return login{password: passwordList[i]}
+	})
+}
+
+// updateUsers replaces the users. Those who stay as they are keep what is known
+// about where they come from, and an error changes nothing.
+func (s *MultiService[U]) updateUsers(userList []U, loginOf func(i int) login) error {
+	s.access.Lock()
+	defer s.access.Unlock()
+	logins := make(map[U]login, len(userList))
 	for i, user := range userList {
-		password := passwordList[i]
-		method, err := New(s.name, nil, password)
+		next, last := loginOf(i), s.logins[user]
+		if last.account != nil && last.key == next.key && last.password == next.password {
+			logins[user] = last
+			continue
+		}
+		method, err := New(s.name, []byte(next.key), next.password)
 		if err != nil {
 			return err
 		}
-		methodMap[user] = method
+		next.account = NewAccount(method, user)
+		logins[user] = next
 	}
-	s.methodMap.Store(&methodMap)
+	var remove, add []*Account
+	for user, last := range s.logins {
+		if logins[user].account != last.account {
+			remove = append(remove, last.account)
+		}
+	}
+	for user, next := range logins {
+		if s.logins[user].account != next.account {
+			add = append(add, next.account)
+		}
+	}
+	s.logins = logins
+	s.users.Update(remove, add)
 	return nil
 }
 
@@ -86,17 +108,10 @@ func (s *MultiService[U]) NewConnection(ctx context.Context, conn net.Conn, meta
 }
 
 func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
-	methodMap := s.loadMethodMap()
-	var user U
-	var method *Method
-	for u, m := range methodMap {
-		user, method = u, m
-		break
-	}
-	if method == nil {
+	if s.users.Empty() {
 		return shadowsocks.ErrNoUsers
 	}
-	header := buf.NewSize(method.keySaltLength + PacketLengthBufferSize + Overhead)
+	header := buf.NewSize(s.keySaltLength + PacketLengthBufferSize + Overhead)
 	defer header.Release()
 
 	_, err := header.ReadFullFrom(conn, header.FreeLen())
@@ -106,31 +121,11 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, meta
 		return ErrBadHeader
 	}
 
-	var reader *Reader
-	var readCipher cipher.AEAD
-	for u, m := range methodMap {
-		key := buf.NewSize(method.keySaltLength)
-		Kdf(m.key, header.To(m.keySaltLength), key)
-		readCipher, err = m.constructor(key.Bytes())
-		key.Release()
-		if err != nil {
-			return err
-		}
-		reader = NewReader(conn, readCipher, MaxPacketSize)
-
-		err = reader.ReadWithLengthChunk(header.From(method.keySaltLength))
-		if err != nil {
-			continue
-		}
-
-		user, method = u, m
-		break
-	}
+	account, err := s.users.FindConnection(metadata.Source.Addr, header.Bytes())
 	if err != nil {
 		return err
 	}
-
-	destination, err := M.SocksaddrSerializer.ReadAddrPort(reader)
+	serverConn, destination, err := account.accept(conn, header.Bytes())
 	if err != nil {
 		return err
 	}
@@ -138,11 +133,7 @@ func (s *MultiService[U]) newConnection(ctx context.Context, conn net.Conn, meta
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 
-	return s.handler.NewConnection(auth.ContextWithUser(ctx, user), &serverConn{
-		Method: method,
-		Conn:   conn,
-		reader: reader,
-	}, metadata)
+	return s.handler.NewConnection(auth.ContextWithUser(ctx, account.User.(U)), serverConn, metadata)
 }
 
 func (s *MultiService[U]) WriteIsThreadUnsafe() {
@@ -157,46 +148,20 @@ func (s *MultiService[U]) NewPacket(ctx context.Context, conn N.PacketConn, buff
 }
 
 func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buffer *buf.Buffer, metadata M.Metadata) error {
-	methodMap := s.loadMethodMap()
-	var user U
-	var method *Method
-	for u, m := range methodMap {
-		user, method = u, m
-		break
-	}
-	if method == nil {
+	if s.users.Empty() {
 		return shadowsocks.ErrNoUsers
 	}
-	if buffer.Len() < method.keySaltLength {
+	if buffer.Len() < s.keySaltLength {
 		return io.ErrShortBuffer
 	}
-	var readCipher cipher.AEAD
-	var err error
-	decrypted := make([]byte, 0, buffer.Len())
-	for u, m := range methodMap {
-		key := buf.NewSize(m.keySaltLength)
-		Kdf(m.key, buffer.To(m.keySaltLength), key)
-		readCipher, err = m.constructor(key.Bytes())
-		key.Release()
-		if err != nil {
-			return err
-		}
-		var packet []byte
-		packet, err = readCipher.Open(decrypted, rw.ZeroBytes[:readCipher.NonceSize()], buffer.From(m.keySaltLength), nil)
-		if err != nil {
-			continue
-		}
-
-		buffer.Advance(m.keySaltLength)
-		buffer.Truncate(len(packet))
-		copy(buffer.Bytes(), packet)
-
-		user, method = u, m
-		break
-	}
+	plain := getBuffer(buffer.Len())
+	defer putBuffer(plain)
+	account, packet, err := s.users.FindPacket(metadata.Source.AddrPort(), buffer.Bytes(), plain)
 	if err != nil {
 		return err
 	}
+	buffer.Advance(s.keySaltLength)
+	buffer.Truncate(copy(buffer.Bytes(), packet))
 
 	destination, err := M.SocksaddrSerializer.ReadAddrPort(buffer)
 	if err != nil {
@@ -205,8 +170,8 @@ func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buff
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	s.udpNat.NewPacket(auth.ContextWithUser(ctx, user), metadata.Source.AddrPort(), buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
-		return &serverPacketWriter{method, conn, natConn}
+	s.udpNat.NewPacket(auth.ContextWithUser(ctx, account.User.(U)), metadata.Source.AddrPort(), buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
+		return &serverPacketWriter{account.Method, conn, natConn}
 	})
 	return nil
 }

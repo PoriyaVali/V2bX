@@ -5,7 +5,9 @@
     "directory": "sing-anytls",
     "modified_files": [
       "service.go",
-      "session/session.go"
+      "session/client.go",
+      "session/session.go",
+      "session/stream.go"
     ],
     "files": [
       {
@@ -56,7 +58,7 @@
       {
         "path": "session/client.go",
         "upstream_sha256": "6ece60c575b6b654ae29dada879f4d273dc4befa7b88ae07bdf204d1e8a9d740",
-        "patched_sha256": "6ece60c575b6b654ae29dada879f4d273dc4befa7b88ae07bdf204d1e8a9d740"
+        "patched_sha256": "68341025a30ecae3039cb5e0ba4f00fda170b66be9e03226d07b32d49e6020ea"
       },
       {
         "path": "session/frame.go",
@@ -66,12 +68,12 @@
       {
         "path": "session/session.go",
         "upstream_sha256": "14e27f2cca6118a3025b1875ffe8963d2fe840f5554bd2ff4464dd0a5f162fb8",
-        "patched_sha256": "f336011f92e59d73bf4b394f7150a385e466e30066e00c060c7cdcd681ae9baa"
+        "patched_sha256": "f61bc4d4f44ac2c44971eb97fb1e1720d586b87c684e50b93ab79fed975952ad"
       },
       {
         "path": "session/stream.go",
         "upstream_sha256": "1f7ebfeb99ab5b0857d007dfedf664a667ef513aa3c95637ee58e86569a972d3",
-        "patched_sha256": "1f7ebfeb99ab5b0857d007dfedf664a667ef513aa3c95637ee58e86569a972d3"
+        "patched_sha256": "87560f0438b7f4447b74933ed9abafe008d19831bcfa19f1289b876a3fd2b5a5"
       },
       {
         "path": "skiplist/contianer.go",
@@ -117,7 +119,11 @@
     "added_files": [
       {
         "path": "session/write_test.go",
-        "patched_sha256": "0738c14171cc89c178c25a4210800b429332b047d1080ba51a4d55221c40067a"
+        "patched_sha256": "2557fad2b7d0123481fdc7d9d043511d23dc205205e2e32ccf8f9b44ba1420dc"
+      },
+      {
+        "path": "session/stream_test.go",
+        "patched_sha256": "ff63649d1afc2b62390ca3d2ce4b280b5e6a67630d6cb0da0e994ec24f6e55bf"
       }
     ]
   },
@@ -126,7 +132,12 @@
     "version": "v0.2.8",
     "directory": "sing-shadowsocks",
     "modified_files": [
+      "shadowaead/aead.go",
+      "shadowaead/protocol.go",
+      "shadowaead/service.go",
       "shadowaead/service_multi.go",
+      "shadowaead_2022/protocol.go",
+      "shadowaead_2022/service.go",
       "shadowaead_2022/service_multi.go"
     ],
     "files": [
@@ -188,27 +199,27 @@
       {
         "path": "shadowaead/aead.go",
         "upstream_sha256": "d7a37769c28cb0ef4d03ee104f8d6e834af56e5dc3ee573ce5f694b9739ae082",
-        "patched_sha256": "d7a37769c28cb0ef4d03ee104f8d6e834af56e5dc3ee573ce5f694b9739ae082"
+        "patched_sha256": "2f19629663e7d3f955f4a203bab2cfffc3ba1eff195ace6359542a35d68aa5cf"
       },
       {
         "path": "shadowaead/protocol.go",
         "upstream_sha256": "c177711b439ab33416651e8e039ff21affd6954d27d2e0a6cd3726936201cfc8",
-        "patched_sha256": "c177711b439ab33416651e8e039ff21affd6954d27d2e0a6cd3726936201cfc8"
+        "patched_sha256": "ed3fac4ed7cea9de073c8b9d3165a3afefe71c0ebd0b3f5f78a47098a189f625"
       },
       {
         "path": "shadowaead/service.go",
         "upstream_sha256": "f6f0a46f04d21c4e62b1e5289140af3766b4cf026b8e73f1f6fed20425972924",
-        "patched_sha256": "f6f0a46f04d21c4e62b1e5289140af3766b4cf026b8e73f1f6fed20425972924"
+        "patched_sha256": "5fff9b2ccbc18ae0b70ed9ded5fc55e2326442fe52584037b530227485823661"
       },
       {
         "path": "shadowaead/service_multi.go",
         "upstream_sha256": "5173c5a663d11395ce9a50c69153a53b47640bddde11bb43906e5714debbf12c",
-        "patched_sha256": "5f65bad8f6f231bcde5ac22deca1e2fc730aed245ccb63d4b33187e09df901e4"
+        "patched_sha256": "ddc2f55be092bdcd895b58ba0179e2b317984b71732ab395c02e34975da546e5"
       },
       {
         "path": "shadowaead_2022/protocol.go",
         "upstream_sha256": "d7e7f40a4485ef7fe32508ac261b382162f27cfc7c2150f776192cef53857b3f",
-        "patched_sha256": "d7e7f40a4485ef7fe32508ac261b382162f27cfc7c2150f776192cef53857b3f"
+        "patched_sha256": "111b8e2e8320c3b1d91961e2249b9d3f48d02b1a64a88eba07cdd893037473f9"
       },
       {
         "path": "shadowaead_2022/relay.go",
@@ -218,12 +229,12 @@
       {
         "path": "shadowaead_2022/service.go",
         "upstream_sha256": "1e8a23112b31e59a0af5e6e68f1c2581464dd5a8db4734dd939744b63dfc35b8",
-        "patched_sha256": "1e8a23112b31e59a0af5e6e68f1c2581464dd5a8db4734dd939744b63dfc35b8"
+        "patched_sha256": "fdaa878a7d212ca649d337537045a4ef956fd4f66e2dde84b1b314e84019a125"
       },
       {
         "path": "shadowaead_2022/service_multi.go",
         "upstream_sha256": "bcfe41fb547eb6eedc15d53e4de564bc4055c9bfe0419e3d98cbbffb26cbc0b2",
-        "patched_sha256": "78c9cffd589df3546825e02c8548383dfd0577a3d4578f930f8dc1de04154368"
+        "patched_sha256": "5ac6518b89e77c1f1f9839b3821524c8994c765f61a5aac1c7a0006230b26b5e"
       },
       {
         "path": "shadowaead_2022/service_multi_test.go",
@@ -269,7 +280,27 @@
     "added_files": [
       {
         "path": "shadowaead/service_multi_race_test.go",
-        "patched_sha256": "11ebc98ce3aeb1919866793608c084b07d782738fda1a98e48753bf17620dc3c"
+        "patched_sha256": "32d4c2ae8df8b85c2208a34687b122ac525d23b123aa8e741b0fbbaffa8bba14"
+      },
+      {
+        "path": "shadowaead/aead_test.go",
+        "patched_sha256": "00bb62b61cfb7a5c5ce3f51e2bfd3a4674342a36b28c16fec46e212e02d2bd6a"
+      },
+      {
+        "path": "shadowaead/attempt.go",
+        "patched_sha256": "79d3bc1496e38da2eae8802f8a31f75aa599bea2ceaa475f359093dbbea0b759"
+      },
+      {
+        "path": "shadowaead/users.go",
+        "patched_sha256": "779950947a62f7774c2f5b6f325b13d4fb7c399fb17a12b0c135d4327a5035bb"
+      },
+      {
+        "path": "shadowaead/users_test.go",
+        "patched_sha256": "ef694f76687f23578002c569690609146b77442ab75605c42672b5793f7aacbf"
+      },
+      {
+        "path": "shadowaead_2022/users_test.go",
+        "patched_sha256": "4a3c45e9628f0d236e41971be0528a9413d3126ecec86c2d6a0acd591f7af6b3"
       }
     ]
   },
@@ -279,6 +310,7 @@
     "directory": "sing-quic",
     "modified_files": [
       "hysteria/service.go",
+      "hysteria2/internal/protocol/proxy.go",
       "hysteria2/service.go",
       "tuic/service.go"
     ],
@@ -606,7 +638,7 @@
       {
         "path": "hysteria2/internal/protocol/proxy.go",
         "upstream_sha256": "80c5f6db6055522c1fa78baf6204aae76a0f6ff2d4bfebda205c19463438e173",
-        "patched_sha256": "80c5f6db6055522c1fa78baf6204aae76a0f6ff2d4bfebda205c19463438e173"
+        "patched_sha256": "3c5dcde2672dd960bd473d617a1dfead718f8b802a53ec004d4bd2977ca0d592"
       },
       {
         "path": "hysteria2/packet.go",
@@ -717,6 +749,10 @@
       {
         "path": "tuic/auth_snapshot_test.go",
         "patched_sha256": "1971ab162a3d3a76fd10cb593fa934cc43691dd8f1ddc90308798a662850685a"
+      },
+      {
+        "path": "hysteria2/internal/protocol/proxy_test.go",
+        "patched_sha256": "39d874d3d751b430258ebdd8f0694c4f39adc58df2a6b21ff55e8db8953f1af7"
       }
     ]
   },
@@ -743,11 +779,19 @@
       },
       {
         "path": "vless/vision_test.go",
-        "patched_sha256": "56131ba6e662e18aa3082419aa73ed29c506cc0956246d2f66e7451f6a6bcd2f"
+        "patched_sha256": "245b6c4f38aba7fdee5731cfdaf25396dde8d221ea00e18b86f6bae9e4854f66"
       },
       {
         "path": "vless/vision_utls_test.go",
         "patched_sha256": "a73a1f96b738c59999556d25998df53c433ed8871098cda0b2c0e5171b8e5c7f"
+      },
+      {
+        "path": "users.go",
+        "patched_sha256": "9968e93072f76ca518e4e062c46c183c135710dfd082b6bbff5f2b8ad219ee7b"
+      },
+      {
+        "path": "users_test.go",
+        "patched_sha256": "605ef72613aef3471a3ad8b0ce789cf471e1c150a703203926e7edeb632f9d5d"
       }
     ],
     "files": [
@@ -874,7 +918,7 @@
       {
         "path": "service.go",
         "upstream_sha256": "0ddcf3e1f4e22e4ead52a8b5f2f2723e2b0733d1dd421f950aa583f67ceee57d",
-        "patched_sha256": "c4f56e8f53cb92d3abb57ea4eb88539f0f7bf4c711683b54b50c7d171cc535dd"
+        "patched_sha256": "d2e764f6b27ed170b65ac9209eba1fe8f83d74e0f5ff20fe89a0ae40fb2e24f1"
       },
       {
         "path": "service_option.go",
@@ -904,7 +948,7 @@
       {
         "path": "vless/vision.go",
         "upstream_sha256": "86ceebe88d3928810b78b74fae531433afa7e2199594263114f8bf0303569500",
-        "patched_sha256": "80c914c310e009a8ad98eea1ad4db7dc28ac0f0febf30b5e5db2e05892baf2e2"
+        "patched_sha256": "556ece8cad2240df77062be84ebc73fc21ba6acdd11bb38859cc44a4e11cfbcf"
       },
       {
         "path": "vless/vision_utls.go",

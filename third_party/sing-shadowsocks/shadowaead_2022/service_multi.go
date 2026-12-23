@@ -1,6 +1,7 @@
 package shadowaead_2022
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -11,7 +12,7 @@ import (
 	"math"
 	"net"
 	"os"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-shadowsocks"
@@ -32,13 +33,66 @@ var _ shadowsocks.MultiService[int] = (*MultiService[int])(nil)
 type MultiService[U comparable] struct {
 	*Service
 
-	users atomic.Value // *multiUserTable[U], immutable after publication
+	updates sync.Mutex // one update at a time
+	access  sync.RWMutex
+	users   userTable[U]
 }
 
-type multiUserTable[U comparable] struct {
-	uPSK     map[U][]byte
-	uPSKHash map[[aes.BlockSize]byte]U
-	uCipher  map[U]cipher.Block
+// multiUser does not change. A handshake or packet takes everything it needs
+// of a user from one of them, so an update cannot give it one user's name and
+// another one's key. Existing UDP sessions keep what they have.
+type multiUser[U comparable] struct {
+	user   U
+	key    []byte
+	hash   [aes.BlockSize]byte
+	cipher cipher.Block
+}
+
+type userTable[U comparable] struct {
+	byUser map[U]*multiUser[U]
+	byHash map[[aes.BlockSize]byte][]*multiUser[U] // several if they have the same key
+}
+
+func newUserTable[U comparable](size int) userTable[U] {
+	return userTable[U]{
+		byUser: make(map[U]*multiUser[U], size),
+		byHash: make(map[[aes.BlockSize]byte][]*multiUser[U], size),
+	}
+}
+
+// find returns whom a client says it is, by the hash of the key. Of users with
+// the same key it is the one that was added last.
+func (t *userTable[U]) find(hash [aes.BlockSize]byte) *multiUser[U] {
+	same := t.byHash[hash]
+	if len(same) == 0 {
+		return nil
+	}
+	return same[len(same)-1]
+}
+
+func (t *userTable[U]) add(entry *multiUser[U]) {
+	t.remove(entry.user)
+	t.byUser[entry.user] = entry
+	t.byHash[entry.hash] = append(t.byHash[entry.hash], entry)
+}
+
+func (t *userTable[U]) remove(user U) {
+	entry := t.byUser[user]
+	if entry == nil {
+		return
+	}
+	delete(t.byUser, user)
+	var others []*multiUser[U]
+	for _, other := range t.byHash[entry.hash] {
+		if other != entry {
+			others = append(others, other)
+		}
+	}
+	if others == nil {
+		delete(t.byHash, entry.hash)
+	} else {
+		t.byHash[entry.hash] = others
+	}
 }
 
 func NewMultiServiceWithPassword[U comparable](method string, password string, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (*MultiService[U], error) {
@@ -65,63 +119,103 @@ func NewMultiService[U comparable](method string, iPSK []byte, udpTimeout int64,
 		return nil, err
 	}
 
-	s := &MultiService[U]{Service: ss.(*Service)}
-	s.users.Store(&multiUserTable[U]{
-		uPSK:     make(map[U][]byte),
-		uPSKHash: make(map[[aes.BlockSize]byte]U),
-		uCipher:  make(map[U]cipher.Block),
-	})
-	return s, nil
+	return &MultiService[U]{Service: ss.(*Service), users: newUserTable[U](0)}, nil
 }
 
+// entry returns the entry for a user with this key: the one there is, or a new
+// one. The caller holds updates.
+func (s *MultiService[U]) entry(user U, key []byte) (*multiUser[U], error) {
+	if len(key) < s.keySaltLength {
+		return nil, shadowsocks.ErrBadKey
+	} else if len(key) > s.keySaltLength {
+		key = Key(key, s.keySaltLength)
+	}
+	if entry := s.users.byUser[user]; entry != nil && bytes.Equal(entry.key, key) {
+		return entry, nil
+	}
+	// The caller may reuse its input after this returns.
+	key = append([]byte(nil), key...)
+	entry := &multiUser[U]{user: user, key: key}
+	hash512 := blake3.Sum512(key)
+	copy(entry.hash[:], hash512[:])
+	var err error
+	entry.cipher, err = s.blockConstructor(key)
+	return entry, err
+}
+
+func decodeKey(password string) ([]byte, error) {
+	if password == "" {
+		return nil, shadowsocks.ErrMissingPassword
+	}
+	key, err := base64.StdEncoding.DecodeString(password)
+	if err != nil {
+		return nil, E.Cause(err, "decode psk")
+	}
+	return key, nil
+}
+
+// UpdateUsers replaces all users. Those who stay keep their entries, which take
+// some hashing to make. An error changes nothing.
 func (s *MultiService[U]) UpdateUsers(userList []U, keyList [][]byte) error {
-	uPSK := make(map[U][]byte)
-	uPSKHash := make(map[[aes.BlockSize]byte]U)
-	uCipher := make(map[U]cipher.Block)
+	s.updates.Lock()
+	defer s.updates.Unlock()
+	users := newUserTable[U](len(userList))
 	for i, user := range userList {
-		key := keyList[i]
-		if len(key) < s.keySaltLength {
-			return shadowsocks.ErrBadKey
-		} else if len(key) > s.keySaltLength {
-			key = Key(key, s.keySaltLength)
-		} else {
-			// The caller may reuse its input after UpdateUsers returns.
-			key = append([]byte(nil), key...)
-		}
-
-		var hash [aes.BlockSize]byte
-		hash512 := blake3.Sum512(key)
-		copy(hash[:], hash512[:])
-
-		uPSKHash[hash] = user
-		uPSK[user] = key
-		var err error
-		uCipher[user], err = s.blockConstructor(key)
+		entry, err := s.entry(user, keyList[i])
 		if err != nil {
 			return err
 		}
+		users.add(entry)
 	}
-
-	// Readers take one complete generation for the entire handshake/packet,
-	// so a reload cannot mix a user's identity with another generation's key.
-	// Existing UDP sessions and their writers retain their original state.
-	s.users.Store(&multiUserTable[U]{uPSK: uPSK, uPSKHash: uPSKHash, uCipher: uCipher})
+	s.access.Lock()
+	s.users = users
+	s.access.Unlock()
 	return nil
 }
 
 func (s *MultiService[U]) UpdateUsersWithPasswords(userList []U, passwordList []string) error {
 	keyList := make([][]byte, 0, len(passwordList))
 	for _, password := range passwordList {
-		if password == "" {
-			return shadowsocks.ErrMissingPassword
-		}
-		uPSK, err := base64.StdEncoding.DecodeString(password)
+		key, err := decodeKey(password)
 		if err != nil {
-			return E.Cause(err, "decode psk")
+			return err
 		}
-		keyList = append(keyList, uPSK)
+		keyList = append(keyList, key)
 	}
 	return s.UpdateUsers(userList, keyList)
+}
+
+// AddUserWithPassword adds one user, or changes the key of one. Whoever adds
+// many one by one does not prepare all the others again for each.
+func (s *MultiService[U]) AddUserWithPassword(user U, password string) error {
+	key, err := decodeKey(password)
+	if err != nil {
+		return err
+	}
+	s.updates.Lock()
+	defer s.updates.Unlock()
+	entry, err := s.entry(user, key)
+	if err != nil {
+		return err
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.users.add(entry)
+	return nil
+}
+
+func (s *MultiService[U]) RemoveUser(user U) {
+	s.updates.Lock()
+	defer s.updates.Unlock()
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.users.remove(user)
+}
+
+func (s *MultiService[U]) findUser(hash [aes.BlockSize]byte) *multiUser[U] {
+	s.access.RLock()
+	defer s.access.RUnlock()
+	return s.users.find(hash)
 }
 
 func (s *MultiService[U]) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
@@ -170,13 +264,8 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 	}
 	b.Decrypt(eiHeader, eiHeader)
 
-	var user U
-	var uPSK []byte
-	users := s.users.Load().(*multiUserTable[U])
-	if u, loaded := users.uPSKHash[_eiHeader]; loaded {
-		user = u
-		uPSK = users.uPSK[u]
-	} else {
+	user := s.findUser(_eiHeader)
+	if user == nil {
 		return ErrInvalidRequest
 	}
 
@@ -184,7 +273,7 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 		handshakeSuccess()
 	}
 
-	requestKey := SessionKey(uPSK, requestSalt, s.keySaltLength)
+	requestKey := SessionKey(user.key, requestSalt, s.keySaltLength)
 	readCipher, err := s.constructor(requestKey)
 	if err != nil {
 		return err
@@ -254,7 +343,7 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 	protocolConn := &serverConn{
 		Service:     s.Service,
 		Conn:        conn,
-		uPSK:        uPSK,
+		uPSK:        user.key,
 		headerType:  headerType,
 		requestSalt: requestSalt,
 	}
@@ -262,7 +351,7 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 	protocolConn.reader = reader
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	return s.handler.NewConnection(auth.ContextWithUser(ctx, user), protocolConn, metadata)
+	return s.handler.NewConnection(auth.ContextWithUser(ctx, user.user), protocolConn, metadata)
 }
 
 func (s *MultiService[U]) WriteIsThreadUnsafe() {
@@ -289,13 +378,8 @@ func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buff
 	s.udpBlockCipher.Decrypt(eiHeader, buffer.Range(aes.BlockSize, 2*aes.BlockSize))
 	xorWords(eiHeader, eiHeader, packetHeader)
 
-	var user U
-	var uPSK []byte
-	users := s.users.Load().(*multiUserTable[U])
-	if u, loaded := users.uPSKHash[_eiHeader]; loaded {
-		user = u
-		uPSK = users.uPSK[u]
-	} else {
+	user := s.findUser(_eiHeader)
+	if user == nil {
 		return E.New("invalid request")
 	}
 
@@ -312,11 +396,11 @@ func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buff
 	buffer.Advance(aes.BlockSize)
 
 	session, loaded := s.udpSessions.LoadOrStore(sessionId, func() *serverUDPSession {
-		return s.newUDPSession(uPSK)
+		return s.newUDPSession(user.key)
 	})
 	if !loaded {
 		session.remoteSessionId = sessionId
-		key := SessionKey(uPSK, packetHeader[:8], s.keySaltLength)
+		key := SessionKey(user.key, packetHeader[:8], s.keySaltLength)
 		session.remoteCipher, err = s.constructor(key)
 		if err != nil {
 			return err
@@ -386,7 +470,7 @@ process:
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 	s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) (context.Context, N.PacketWriter) {
-		return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, conn, natConn, session, users.uCipher[user]}
+		return auth.ContextWithUser(ctx, user.user), &serverPacketWriter{s.Service, conn, natConn, session, user.cipher}
 	})
 	return nil
 }

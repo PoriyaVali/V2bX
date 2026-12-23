@@ -6,7 +6,7 @@
   "module_sum": "h1:Nf3LbPxI8F7SXIR93DuZfvn5pUz1fjF8R31bEN4t3xU=",
   "go_mod_sum": "h1:obbr2WDmr/cpQ/YLe1k0HTULnFXCO0rTWIeSrHoFk3o=",
   "patch": "xray-tls-lifecycle.patch",
-  "patch_sha256": "ac47b7e8f8ca7276242241ad84d86472074395d1f1cfbc7dcaad18b6959c9f64",
+  "patch_sha256": "7f3bbbeb6b27dfe441ed95e37f1d3e75ea28ed1d344071540390d2c3b2eea494",
   "files": [
     {
       "path": "transport/internet/tls/config.go",
@@ -72,6 +72,66 @@
       "path": "proxy/vision_filter_race_test.go",
       "base_sha256": null,
       "patched_sha256": "a3e5788218701b89a1dcc570d46ab3090f0b8f7b3330155ff2a10c310749d8a4"
+    },
+    {
+      "path": "proxy/shadowsocks/config.go",
+      "base_sha256": "9d3f23137507315ac301a8b89b82d1a3308b1a7898627e2afaf54643442f05b9",
+      "patched_sha256": "0e4f1023132a005d60e428683b77838cfc0d7547ac2eb6c03c6033d4b8f702bd"
+    },
+    {
+      "path": "proxy/shadowsocks/protocol.go",
+      "base_sha256": "0617e14a43ed88f23664ee29507bf16ff754a46e01a3756e3bc280b08f86dcb2",
+      "patched_sha256": "0db04eeb9e706fd01d2229ec6fe25681ee7e4cceb89c3a3864abc164be1fa16d"
+    },
+    {
+      "path": "proxy/shadowsocks/server.go",
+      "base_sha256": "fbb8c18e9723a414bdabfe10d3428c5858368abceccf30788791fa7d0f526247",
+      "patched_sha256": "b40f040ed7a79f6b53ef70e3c0fcd0ddec41cc16aaf1b7707179a5b5b549c48a"
+    },
+    {
+      "path": "proxy/shadowsocks/users_test.go",
+      "base_sha256": null,
+      "patched_sha256": "02efc5565197e559bb6458f0158256ad5a5da98bccd97fca37cc218235cf2aee"
+    },
+    {
+      "path": "proxy/shadowsocks/validator.go",
+      "base_sha256": "1b9d311dd4b2a1f494c03dfa95fc8d55e2d5e3805af12d223c066de1556fe368",
+      "patched_sha256": "c4356ba0454ac093e0bc40d518077d82aebec82e01ead61f3a66e4831b5e5dd3"
+    },
+    {
+      "path": "proxy/shadowsocks_2022/inbound_multi.go",
+      "base_sha256": "8ebc1ae155c63c24b5b9668b4064271591f390561dbb5e22da42d768cf692f01",
+      "patched_sha256": "f4c2cf2a83f2d49a54d615056f9a98b5b25c004eb439dbf48968d18bef60964c"
+    },
+    {
+      "path": "proxy/shadowsocks_2022/inbound_multi_test.go",
+      "base_sha256": "25e0672c7935fe700eddd8166374a7dce0874b4d33c2774198908e939a02ffee",
+      "patched_sha256": "aceb970f3095dcb496d8d9408ba8cc1323f961a94226a7683f53f2def5e23c41"
+    },
+    {
+      "path": "proxy/vmess/aead/authid.go",
+      "base_sha256": "9fafcdaa0f87b975f727af67ea043a4eea6884456f3faf6c4f6ac3467bbd2039",
+      "patched_sha256": "4057dd8fdfb188597c2a5bc980073add46cd0edce63d357ac603ff3ab362647c"
+    },
+    {
+      "path": "proxy/vmess/aead/users_test.go",
+      "base_sha256": null,
+      "patched_sha256": "578a7834f11a94cbae18a71fbe10befdd6df083eb0cd546d8c696549a2d61359"
+    },
+    {
+      "path": "proxy/vmess/inbound/inbound.go",
+      "base_sha256": "b73830f3eb23735ba2592f40cf192f582f387627cd57ab63ad1c71c3bf98f79e",
+      "patched_sha256": "b9f3ed0cd39626a1904cd65190bd8071b885c927551818fbcf1a59896eabc9a4"
+    },
+    {
+      "path": "proxy/vmess/validator.go",
+      "base_sha256": "e92161045fc24ef21b67ffed11bc69fa3a829b6ca4e16e9718320a00391da644",
+      "patched_sha256": "fa7eeff487c41a5f6516a9027efd4a5ef7ba418848dd3d60e70056c986828bc1"
+    },
+    {
+      "path": "proxy/vmess/validator_test.go",
+      "base_sha256": "5f9c730628146a8bbac207f7494f2cb8dd5a94615678219b8aca0538c24bd9be",
+      "patched_sha256": "6202e10965636face48fae503411de17a43506dab87efea4e74cd585b260d2ff"
     }
   ]
 }

@@ -258,6 +258,8 @@ type serverConn struct {
 	requestSalt []byte
 }
 
+// writeResponse writes the header of the response and payload, which is not
+// empty: the header has the length of a first chunk, and it has to follow.
 func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
 	salt := buf.NewSize(c.keySaltLength)
 	salt.WriteRandom(salt.FreeLen())
@@ -273,29 +275,36 @@ func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
 		writeCipher,
 		MaxPacketSize,
 	)
-	header := writer.Buffer()
-	header.Write(salt.Bytes())
-
-	salt.Release()
 
 	headerType := byte(HeaderTypeServer)
-	payloadLen := len(payload)
+	first := payload
+	if len(first) > MaxPacketSize {
+		first = first[:MaxPacketSize]
+	}
 
 	headerFixedChunk := buf.NewSize(1 + 8 + c.keySaltLength + 2)
 	common.Must(headerFixedChunk.WriteByte(headerType))
 	common.Must(binary.Write(headerFixedChunk, binary.BigEndian, uint64(c.time().Unix())))
 	common.Must1(headerFixedChunk.Write(c.requestSalt))
-	common.Must(binary.Write(headerFixedChunk, binary.BigEndian, uint16(payloadLen)))
+	common.Must(binary.Write(headerFixedChunk, binary.BigEndian, uint16(len(first))))
 
-	writer.WriteChunk(header, headerFixedChunk.Bytes())
+	response := buf.NewSize(salt.Len() + headerFixedChunk.Len() + shadowaead.Overhead + len(first) + shadowaead.Overhead)
+	defer response.Release()
+	common.Must1(response.Write(salt.Bytes()))
+	salt.Release()
+	writer.WriteChunk(response, headerFixedChunk.Bytes())
 	headerFixedChunk.Release()
 	c.requestSalt = nil
 
-	if payloadLen > 0 {
-		writer.WriteChunk(header, payload[:payloadLen])
-	}
+	writer.WriteChunk(response, first)
 
-	err = writer.BufferedWriter(header.Len()).Flush()
+	_, err = c.Conn.Write(response.Bytes())
+	if err != nil {
+		return
+	}
+	n = len(first)
+	written, err := writer.Write(payload[n:])
+	n += written
 	if err != nil {
 		return
 	}
@@ -313,8 +322,6 @@ func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
 		//	}
 		//	c.writer = encryptedWriter
 	}
-
-	n = len(payload)
 	return
 }
 
@@ -323,6 +330,9 @@ func (c *serverConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *serverConn) Write(p []byte) (n int, err error) {
+	if len(p) == 0 {
+		return
+	}
 	if c.writer != nil {
 		return c.writer.Write(p)
 	}
@@ -345,6 +355,13 @@ func (c *serverConn) WriteVectorised(buffers []*buf.Buffer) error {
 		return c.writer.WriteVectorised(buffers)
 	}
 	defer c.access.Unlock()
+	for len(buffers) > 0 && buffers[0].IsEmpty() {
+		buffers[0].Release()
+		buffers = buffers[1:]
+	}
+	if len(buffers) == 0 {
+		return nil
+	}
 	_, err := c.writeResponse(buffers[0].Bytes())
 	if err != nil {
 		buf.ReleaseMulti(buffers)
@@ -539,7 +556,8 @@ func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 	)
 
 	if paddingLen > 0 {
-		header.Extend(paddingLen)
+		// What was in this memory before is not for this client.
+		common.Must(header.WriteZeroN(paddingLen))
 	}
 
 	err := M.SocksaddrSerializer.WriteAddrPort(header, destination)

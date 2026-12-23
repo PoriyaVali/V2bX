@@ -1,22 +1,23 @@
 # Pinned protocol sources
 
 These local modules preserve the exact dependency versions selected by V2bX.
-They carry small concurrency repairs without requiring a dependency upgrade.
+They carry repairs, and faster code where a node spends its time, without
+requiring a dependency upgrade.
 
 | Local module | Upstream version | Changed source |
 | --- | --- | --- |
-| `sing-anytls` | [`github.com/anytls/sing-anytls@v0.0.11`](https://github.com/anytls/sing-anytls/tree/v0.0.11) | `service.go`: publish an immutable authentication table atomically; acknowledge a new stream (SYNACK) when it opens rather than after the dial; close a stream whose destination cannot be read. `session/session.go`: a control frame's write deadline covers only its own write, and one stuck behind a write that has stopped moving closes the session; data larger than one frame is split |
-| `sing-shadowsocks` | [`github.com/sagernet/sing-shadowsocks@v0.2.8`](https://github.com/SagerNet/sing-shadowsocks/tree/v0.2.8) | `shadowaead_2022/service_multi.go`: publish PSK, identity and cipher tables as one immutable generation. `shadowaead/service_multi.go`: build and publish the user method map atomically without clobbering existing users on error |
-| `sing-quic` | [`github.com/sagernet/sing-quic@v0.6.5`](https://github.com/SagerNet/sing-quic/tree/v0.6.5) | `tuic/service.go`: publish paired user/password tables atomically and admit one authentication stream per session; close the connection of a user who is removed. `hysteria/service.go`: replace the user table atomically; close the connection of a user who is removed. `hysteria2/service.go`: publish the user/password table atomically, track sessions and close connections on user removal or password rotation, and mark sessions authenticated atomically only after BBR admission checks |
-| `sing-vmess` | [`github.com/wyx2685/sing-vmess@v0.0.0-20250723121437-95d5ab59ff92`](https://github.com/wyx2685/sing-vmess/tree/95d5ab59ff92) | `vless/vision_utls.go`: Vision takes the metacubex/utls connections sing-box 1.13's REALITY server makes. `vless/vision.go`: the TLS connection's address is carried as a pointer, not a uintptr; a connection type without input buffers is refused. `vless/service.go` and `service.go`: publish paired user/flow/key tables atomically so concurrent updates cannot race or tear handshakes. `go.mod`, `go.sum`: require metacubex/utls |
+| `sing-anytls` | [`github.com/anytls/sing-anytls@v0.0.11`](https://github.com/anytls/sing-anytls/tree/v0.0.11) | `service.go`: publish an immutable authentication table atomically; acknowledge a new stream (SYNACK) when it opens rather than after the dial; close a stream whose destination cannot be read. `session/session.go`: a control frame's write deadline covers only its own write, and one stuck behind a write that has stopped moving closes the session; data larger than one frame is split, and only its first piece is copied. `session/stream.go`, `session/client.go`: why a stream closed is published atomically, and its hook is there before it can close |
+| `sing-shadowsocks` | [`github.com/sagernet/sing-shadowsocks@v0.2.8`](https://github.com/SagerNet/sing-shadowsocks/tree/v0.2.8) | `shadowaead_2022/service_multi.go`: publish PSK, identity and cipher tables as one immutable generation; change one user without preparing the others again. `shadowaead/users.go`, `attempt.go` (new) and `service_multi.go`: find the user of a connection or packet among thousands. `shadowaead/aead.go`, `protocol.go`, `service.go` and `shadowaead_2022/protocol.go`, `service.go`: readers and writers hold a buffer only while there is data in it, refuse a chunk longer than the protocol allows, and pad with zeros |
+| `sing-quic` | [`github.com/sagernet/sing-quic@v0.6.5`](https://github.com/SagerNet/sing-quic/tree/v0.6.5) | `tuic/service.go`: publish paired user/password tables atomically and admit one authentication stream per session; close the connection of a user who is removed. `hysteria/service.go`: replace the user table atomically; close the connection of a user who is removed. `hysteria2/service.go`: publish the user/password table atomically, track sessions and close connections on user removal or password rotation, and mark sessions authenticated atomically only after BBR admission checks. `hysteria2/internal/protocol/proxy.go`: send the padding that was made for a response |
+| `sing-vmess` | [`github.com/wyx2685/sing-vmess@v0.0.0-20250723121437-95d5ab59ff92`](https://github.com/wyx2685/sing-vmess/tree/95d5ab59ff92) | `vless/vision_utls.go`: Vision takes the metacubex/utls connections sing-box 1.13's REALITY server makes. `vless/vision.go`: the TLS connection's address is carried as a pointer, not a uintptr; a connection type without input buffers is refused. `vless/service.go` and `service.go`: publish paired user/flow/key tables atomically so concurrent updates cannot race or tear handshakes. `users.go` (new) and `service.go`: find the user of a VMess connection among thousands, and keep the derived keys of users who stay. `vless/vision.go`: a block header cut in two is put together; padding is zeros. `go.mod`, `go.sum`: require metacubex/utls |
 | `metacubex-sing` | [`github.com/metacubex/sing@v0.5.8`](https://github.com/MetaCubeX/sing/tree/v0.5.8) | `common/canceler/packet_timeout.go`, `common/canceler/packet_wait.go`: a UDP session's activity time and timeout behind a lock, as upstream sing has them |
 
 Original licenses, module manifests and all other upstream files are retained.
 `upstream-manifest.json` records every original file and both its upstream and
 patched SHA256 for all 457 original files. The declared source files, and
 sing-vmess's `go.mod` and `go.sum`, are the only changes to upstream files; the
-added TUIC, AnyTLS, Vision and canceler regression tests are recorded
-separately with their hashes.
+added files, most of them regression tests, are recorded separately with their
+hashes.
 `go.mod` in the repository root selects these modules with relative replacements;
 the upstream version requirements remain unchanged.
 
@@ -71,3 +72,39 @@ manifest when changing these pinned sources. The separate stable-identity fix
 in Xray's Shadowsocks 2022 inbound is pinned by the root replacement to
 `github.com/PoriyaVali/Xray-core@v1.260909.1`; the physical AnyTLS/TUIC retirement
 fixes are pinned to `github.com/PoriyaVali/sing-box@v1.13.21-v2bx.2`.
+
+## Users of a Shadowsocks or VMess connection
+
+Neither protocol says whose a connection is; the server has to try its users'
+keys until one fits. Upstream tries them in the random order of a Go map, and
+for Shadowsocks each try is an HKDF and a decryption. With 20,000 users on a
+node, a new Shadowsocks connection took 118 ms of CPU and every UDP packet from
+a new port as much, so that a few dozen clients kept a core busy; VMess took 1.4
+ms. Anyone could cause the same with random bytes.
+
+`shadowaead/users.go` tries whoever came from the same address before, then
+those who were active in the last two minutes, then in the last hour, and then
+everyone. Removed users stay in the list for a day, unless there are many of
+them: their devices go on trying, and have to be told from strangers at the
+cost of one key instead of all. `attempt.go` derives the subkey and checks the
+first bytes without allocating, about four times as fast as before, which is
+what a stranger costs. `sing-vmess/users.go` does the same for VMess with the
+users of the last ten minutes. With 20,000 users a connection now takes the CPU
+it takes with one, 0.3 to 0.45 ms with everything a connection needs.
+
+Changing users got cheaper with it. A VMess node derived all keys again for each
+change of its user list (56 ms and 470,000 allocations with 20,000 users, 1.8 ms
+now), and Shadowsocks 2022 prepared all users again for each one that Xray added.
+
+`shadowaead/aead.go` also had a way to end the whole process: a client with a
+valid key that announced a chunk of 65535 bytes made the server slice past its
+buffer. Such a length is refused now, before anything is read. And its readers
+and writers kept 32 KB and more for each connection, for as long as it was open.
+
+## Padding
+
+Shadowsocks 2022, Vision and the Hysteria2 TCP response extended a pooled buffer
+by the length of the padding and sent what happened to be in that memory: pieces
+of other users' traffic, already decrypted. The content went to an authenticated
+peer inside of the encryption, not to someone on the wire, but it was not theirs.
+Padding is zeros now, or what the protocol made for it.

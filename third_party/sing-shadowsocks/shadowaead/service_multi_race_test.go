@@ -92,8 +92,7 @@ func TestMultiServiceUpdateUsersErrorPreservesExistingUsers(t *testing.T) {
 	if err := svc.UpdateUsers([]int{1, 2}, [][]byte{goodKey, []byte("short")}); err == nil {
 		t.Fatal("expected error for invalid key length")
 	}
-	m := svc.loadMethodMap()
-	if _, ok := m[1]; !ok {
+	if svc.logins[1].account == nil || svc.users.Empty() {
 		t.Fatal("existing user 1 was wiped after failed UpdateUsers")
 	}
 }

@@ -1041,3 +1041,1500 @@ new file mode 100644
 +		t.Fatalf("%d packets left to filter after far more than eight passed", left)
 +	}
 +}
+diff --git a/proxy/shadowsocks/config.go b/proxy/shadowsocks/config.go
+--- a/proxy/shadowsocks/config.go
++++ b/proxy/shadowsocks/config.go
+@@ -133,10 +133,14 @@
+ 	return c.IVBytes
+ }
+ 
+-func (c *AEADCipher) createAuthenticator(key []byte, iv []byte) *crypto.AEADAuthenticator {
++func (c *AEADCipher) createAEAD(key []byte, iv []byte) cipher.AEAD {
+ 	subkey := make([]byte, c.KeyBytes)
+ 	hkdfSHA1(key, iv, subkey)
+-	aead := c.AEADAuthCreator(subkey)
++	return c.AEADAuthCreator(subkey)
++}
++
++func (c *AEADCipher) createAuthenticator(key []byte, iv []byte) *crypto.AEADAuthenticator {
++	aead := c.createAEAD(key, iv)
+ 	nonce := crypto.GenerateAEADNonceWithSize(aead.NonceSize())
+ 	return &crypto.AEADAuthenticator{
+ 		AEAD:           aead,
+diff --git a/proxy/shadowsocks/protocol.go b/proxy/shadowsocks/protocol.go
+--- a/proxy/shadowsocks/protocol.go
++++ b/proxy/shadowsocks/protocol.go
+@@ -4,13 +4,12 @@
+ 	"crypto/hmac"
+ 	"crypto/rand"
+ 	"crypto/sha256"
+-	goerrors "errors"
+ 	"hash/crc32"
+ 	"io"
++	"net/netip"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+-	"github.com/xtls/xray-core/common/crypto"
+ 	"github.com/xtls/xray-core/common/drain"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -55,6 +54,10 @@
+ 
+ // ReadTCPSession reads a Shadowsocks TCP session from the given reader, returns its header and remaining parts.
+ func ReadTCPSession(validator *Validator, reader io.Reader) (*protocol.RequestHeader, buf.Reader, error) {
++	return readTCPSession(validator, netip.Addr{}, reader)
++}
++
++func readTCPSession(validator *Validator, source netip.Addr, reader io.Reader) (*protocol.RequestHeader, buf.Reader, error) {
+ 	behaviorSeed := validator.GetBehaviorSeed()
+ 	drainer, errDrain := drain.NewBehaviorSeedLimitedDrainer(int64(behaviorSeed), 16+38, 3266, 64)
+ 
+@@ -72,35 +75,19 @@
+ 	}
+ 
+ 	bs := buffer.Bytes()
+-	user, aead, _, ivLen, err := validator.Get(bs, protocol.RequestCommandTCP)
+-
+-	switch err {
+-	case ErrNotFound:
++	user, err := validator.connectionUser(source, bs)
++	if err != nil {
+ 		drainer.AcknowledgeReceive(int(buffer.Len()))
+ 		return nil, nil, drain.WithError(drainer, reader, errors.New("failed to match an user").Base(err))
+-	case ErrIVNotUnique:
+-		drainer.AcknowledgeReceive(int(buffer.Len()))
+-		return nil, nil, drain.WithError(drainer, reader, errors.New("failed iv check").Base(err))
+-	default:
+-		reader = &FullReader{reader, bs[ivLen:]}
+-		drainer.AcknowledgeReceive(int(ivLen))
+-
+-		if aead != nil {
+-			auth := &crypto.AEADAuthenticator{
+-				AEAD:           aead,
+-				NonceGenerator: crypto.GenerateAEADNonceWithSize(aead.NonceSize()),
+-			}
+-			r = crypto.NewAuthenticationReader(auth, &crypto.AEADChunkSizeParser{
+-				Auth: auth,
+-			}, reader, protocol.TransferTypeStream, nil)
+-		} else {
+-			account := user.Account.(*MemoryAccount)
+-			iv := append([]byte(nil), buffer.BytesTo(ivLen)...)
+-			r, err = account.Cipher.NewDecryptionReader(account.Key, iv, reader)
+-			if err != nil {
+-				return nil, nil, drain.WithError(drainer, reader, errors.New("failed to initialize decoding stream").Base(err).AtError())
+-			}
+-		}
++	}
++
++	account := user.Account.(*MemoryAccount)
++	ivLen := account.Cipher.IVSize()
++	reader = &FullReader{reader, bs[ivLen:]}
++	drainer.AcknowledgeReceive(int(ivLen))
++	r, err = account.Cipher.NewDecryptionReader(account.Key, bs[:ivLen], reader)
++	if err != nil {
++		return nil, nil, drain.WithError(drainer, reader, errors.New("failed to initialize decoding stream").Base(err).AtError())
+ 	}
+ 
+ 	br := &buf.BufferedReader{Reader: r}
+@@ -208,8 +195,10 @@
+ 	user := request.User
+ 	account := user.Account.(*MemoryAccount)
+ 
+-	buffer := buf.New()
+ 	ivLen := account.Cipher.IVSize()
++	// A payload may fill an ordinary buffer to the end, and there is more to
++	// come: up to 259 bytes of address before it, a tag of 16 behind it.
++	buffer := buf.NewWithSize(ivLen + 259 + int32(len(payload)) + 16)
+ 	if ivLen > 0 {
+ 		common.Must2(buffer.ReadFullFrom(rand.Reader, ivLen))
+ 	}
+@@ -228,38 +217,18 @@
+ }
+ 
+ func DecodeUDPPacket(validator *Validator, payload *buf.Buffer) (*protocol.RequestHeader, *buf.Buffer, error) {
+-	rawPayload := payload.Bytes()
+-	user, _, d, _, err := validator.Get(rawPayload, protocol.RequestCommandUDP)
+-
+-	if goerrors.Is(err, ErrIVNotUnique) {
+-		return nil, nil, errors.New("failed iv check").Base(err)
+-	}
+-
+-	if goerrors.Is(err, ErrNotFound) {
+-		return nil, nil, errors.New("failed to match an user").Base(err)
+-	}
++	return decodeUDPPacket(validator, netip.AddrPort{}, payload)
++}
+ 
++func decodeUDPPacket(validator *Validator, source netip.AddrPort, payload *buf.Buffer) (*protocol.RequestHeader, *buf.Buffer, error) {
++	plain := buf.NewWithSize(payload.Len())
++	defer plain.Release()
++	user, content, err := validator.packetUser(source, payload.Bytes(), plain.Extend(payload.Len()))
+ 	if err != nil {
+-		return nil, nil, errors.New("unexpected error").Base(err)
+-	}
+-
+-	account, ok := user.Account.(*MemoryAccount)
+-	if !ok {
+-		return nil, nil, errors.New("expected MemoryAccount returned from validator")
+-	}
+-
+-	if account.Cipher.IsAEAD() {
+-		payload.Clear()
+-		payload.Write(d)
+-	} else {
+-		if account.Cipher.IVSize() > 0 {
+-			iv := make([]byte, account.Cipher.IVSize())
+-			copy(iv, payload.BytesTo(account.Cipher.IVSize()))
+-		}
+-		if err = account.Cipher.DecodePacket(account.Key, payload); err != nil {
+-			return nil, nil, errors.New("failed to decrypt UDP payload").Base(err)
+-		}
++		return nil, nil, errors.New("failed to match an user").Base(err)
+ 	}
++	payload.Clear()
++	payload.Write(content)
+ 
+ 	payload.SetByte(0, payload.Byte(0)&0x0F)
+ 
+@@ -282,6 +251,8 @@
+ type UDPReader struct {
+ 	Reader io.Reader
+ 	User   *protocol.MemoryUser
++
++	validator *Validator
+ }
+ 
+ func (v *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+@@ -291,10 +262,12 @@
+ 		buffer.Release()
+ 		return nil, err
+ 	}
+-	validator := new(Validator)
+-	validator.Add(v.User)
++	if v.validator == nil {
++		v.validator = new(Validator)
++		v.validator.Add(v.User)
++	}
+ 
+-	u, payload, err := DecodeUDPPacket(validator, buffer)
++	u, payload, err := DecodeUDPPacket(v.validator, buffer)
+ 	if err != nil {
+ 		buffer.Release()
+ 		return nil, err
+diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
+--- a/proxy/shadowsocks/server.go
++++ b/proxy/shadowsocks/server.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	"net/netip"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -131,6 +132,8 @@
+ 	defer udpServer.RemoveRay()
+ 
+ 	inbound := session.InboundFromContext(ctx)
++	source := sourceOf(inbound)
++	var ofUser *Validator // for the user of the first packet alone
+ 	var dest *net.Destination
+ 	reader := buf.NewPacketReader(conn)
+ 	for {
+@@ -145,11 +148,13 @@
+ 			var err error
+ 
+ 			if inbound.User != nil {
+-				validator := new(Validator)
+-				validator.Add(inbound.User)
+-				request, data, err = DecodeUDPPacket(validator, payload)
++				if ofUser == nil {
++					ofUser = new(Validator)
++					ofUser.Add(inbound.User)
++				}
++				request, data, err = DecodeUDPPacket(ofUser, payload)
+ 			} else {
+-				request, data, err = DecodeUDPPacket(s.validator, payload)
++				request, data, err = decodeUDPPacket(s.validator, source, payload)
+ 				if err == nil {
+ 					inbound.User = request.User
+ 				}
+@@ -197,14 +202,25 @@
+ 	return nil
+ }
+ 
++// sourceOf is where a client comes from. It is invalid if that is not known, or
++// not an IP address.
++func sourceOf(inbound *session.Inbound) netip.AddrPort {
++	if inbound == nil || !inbound.Source.IsValid() || !inbound.Source.Address.Family().IsIP() {
++		return netip.AddrPort{}
++	}
++	addr, _ := netip.AddrFromSlice(inbound.Source.Address.IP())
++	return netip.AddrPortFrom(addr, uint16(inbound.Source.Port))
++}
++
+ func (s *Server) handleConnection(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
+ 	sessionPolicy := s.policyManager.ForLevel(0)
+ 	if err := conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+ 		return errors.New("unable to set read deadline").Base(err).AtWarning()
+ 	}
+ 
++	source := sourceOf(session.InboundFromContext(ctx)).Addr()
+ 	bufferedReader := buf.BufferedReader{Reader: buf.NewReader(conn)}
+-	request, bodyReader, err := ReadTCPSession(s.validator, &bufferedReader)
++	request, bodyReader, err := readTCPSession(s.validator, source, &bufferedReader)
+ 	if err != nil {
+ 		log.Record(&log.AccessMessage{
+ 			From:   conn.RemoteAddr(),
+diff --git a/proxy/shadowsocks/users_test.go b/proxy/shadowsocks/users_test.go
+new file mode 100644
+--- /dev/null
++++ b/proxy/shadowsocks/users_test.go
+@@ -0,0 +1,156 @@
++package shadowsocks_test
++
++import (
++	"bytes"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	. "github.com/xtls/xray-core/proxy/shadowsocks"
++)
++
++var allCiphers = []CipherType{
++	CipherType_AES_128_GCM,
++	CipherType_AES_256_GCM,
++	CipherType_CHACHA20_POLY1305,
++	CipherType_XCHACHA20_POLY1305,
++}
++
++func TestManyUsersOnOnePort(t *testing.T) {
++	validator := new(Validator)
++	user := func(i int) *protocol.MemoryUser {
++		return &protocol.MemoryUser{
++			Email:   fmt.Sprint("User", i, "@example"),
++			Account: toAccount(&Account{Password: fmt.Sprint("password", i), CipherType: allCiphers[i%4]}),
++		}
++	}
++	// find is whom the validator takes the user for, by connection and packet.
++	find := func(u *protocol.MemoryUser) *protocol.MemoryUser {
++		t.Helper()
++		request := &protocol.RequestHeader{
++			Version: Version, User: u, Command: protocol.RequestCommandTCP,
++			Address: net.DomainAddress("example.com"), Port: 443,
++		}
++		var stream bytes.Buffer
++		body, err := WriteTCPRequest(request, &stream)
++		if err != nil {
++			t.Fatal(err)
++		}
++		content := buf.New()
++		content.WriteString("content of the connection")
++		if err := body.WriteMultiBuffer(buf.MultiBuffer{content}); err != nil {
++			t.Fatal(err)
++		}
++		decoded, reader, connectionErr := ReadTCPSession(validator, &stream)
++		if connectionErr == nil {
++			mb, err := reader.ReadMultiBuffer()
++			if err != nil || mb.String() != "content of the connection" || decoded.Destination() != request.Destination() {
++				t.Fatalf("%q to %v, %v", mb.String(), decoded.Destination(), err)
++			}
++		}
++
++		packet, err := EncodeUDPPacket(request, []byte("content of the packet"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		decodedPacket, payload, packetErr := DecodeUDPPacket(validator, packet)
++		if (packetErr == nil) != (connectionErr == nil) {
++			t.Fatalf("a connection has %v, a packet %v", connectionErr, packetErr)
++		}
++		if packetErr != nil {
++			return nil
++		}
++		if payload.String() != "content of the packet" || decodedPacket.Address != request.Address || decodedPacket.Port != 443 {
++			t.Fatalf("%q to %v", payload.String(), decodedPacket.Destination())
++		}
++		if decodedPacket.User != decoded.User {
++			t.Fatal("a packet and a connection have different users")
++		}
++		return decoded.User
++	}
++
++	var users []*protocol.MemoryUser
++	for i := 0; i < 100; i++ {
++		users = append(users, user(i))
++		if err := validator.Add(users[i]); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for i, u := range users {
++		if found := find(u); found != u {
++			t.Fatalf("%d is taken for %v", i, found)
++		}
++	}
++	if find(user(100)) != nil {
++		t.Fatal("a stranger was found")
++	}
++	for i := 0; i < 100; i += 3 {
++		if err := validator.Del(strings.ToUpper(users[i].Email)); err != nil {
++			t.Fatal(err)
++		}
++		if err := validator.Del(users[i].Email); err == nil {
++			t.Fatal("removed twice")
++		}
++	}
++	for i, u := range users {
++		if want := i%3 != 0; (find(u) == u) != want || (validator.GetByEmail(u.Email) == u) != want {
++			t.Fatalf("%d is there: %v", i, !want)
++		}
++	}
++	if validator.GetCount() != 66 || len(validator.GetAll()) != 66 {
++		t.Fatal(validator.GetCount(), "users are left")
++	}
++	again := user(3)
++	if err := validator.Add(again); err != nil {
++		t.Fatal(err)
++	}
++	if find(users[3]) != again {
++		t.Fatal("a user who came back was not found")
++	}
++	// Two users may have one name. The first is meant by it, until it is gone.
++	other := &protocol.MemoryUser{Email: "user3@EXAMPLE", Account: users[1].Account}
++	if err := validator.Add(other); err != nil {
++		t.Fatal(err)
++	}
++	for _, u := range []*protocol.MemoryUser{again, other} {
++		if validator.GetByEmail(u.Email) != u || validator.Del(u.Email) != nil {
++			t.Fatal("not the first of two users with one name")
++		}
++	}
++	if validator.GetByEmail(again.Email) != nil || validator.GetCount() != 66 || find(users[1]) != users[1] {
++		t.Fatal("more than the two are gone")
++	}
++	if err := validator.Add(&protocol.MemoryUser{Account: &MemoryAccount{}}); err == nil {
++		t.Fatal("an account without a cipher was added")
++	}
++}
++
++// The answer to a client may fill the buffer it was read into. The address and
++// the tag did not fit in then, and that ended the process.
++func TestLargeUDPAnswers(t *testing.T) {
++	for _, cipher := range allCiphers {
++		user := &protocol.MemoryUser{Account: toAccount(&Account{Password: "password", CipherType: cipher})}
++		validator := new(Validator)
++		validator.Add(user)
++		for _, address := range []net.Address{net.LocalHostIP, net.LocalHostIPv6, net.DomainAddress(strings.Repeat("a", 255))} {
++			for size := buf.Size - 330; size <= buf.Size; size++ {
++				content := bytes.Repeat([]byte{byte(size)}, size)
++				packet, err := EncodeUDPPacket(&protocol.RequestHeader{User: user, Address: address, Port: 53}, content)
++				if err != nil {
++					t.Fatal(err)
++				}
++				request, payload, err := DecodeUDPPacket(validator, packet)
++				if err != nil {
++					t.Fatal(size, err)
++				}
++				if request.Address != address || !bytes.Equal(payload.Bytes(), content) {
++					t.Fatalf("%d bytes from %v arrived as %d from %v", size, address, payload.Len(), request.Address)
++				}
++				payload.Release()
++			}
++		}
++	}
++}
+diff --git a/proxy/shadowsocks/validator.go b/proxy/shadowsocks/validator.go
+--- a/proxy/shadowsocks/validator.go
++++ b/proxy/shadowsocks/validator.go
+@@ -5,9 +5,11 @@
+ 	"crypto/hmac"
+ 	"crypto/sha256"
+ 	"hash/crc64"
++	"net/netip"
+ 	"strings"
+ 	"sync"
+ 
++	"github.com/sagernet/sing-shadowsocks/shadowaead"
+ 	"github.com/xtls/xray-core/common/dice"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/protocol"
+@@ -16,24 +18,49 @@
+ // Validator stores valid Shadowsocks users.
+ type Validator struct {
+ 	sync.RWMutex
+-	users []*protocol.MemoryUser
++	users   []*validUser
++	byEmail map[string][]*validUser // in lower case, those without one left out
++	finder  shadowaead.Users        // the users again, by whose key a connection or packet has
+ 
+ 	behaviorSeed  uint64
+ 	behaviorFused bool
+ }
+ 
++type validUser struct {
++	*protocol.MemoryUser
++	account *shadowaead.Account
++	index   int // in users
++}
++
+ var ErrNotFound = errors.New("Not Found")
+ 
++var aeadNames = map[CipherType]string{
++	CipherType_AES_128_GCM:        "aes-128-gcm",
++	CipherType_AES_256_GCM:        "aes-256-gcm",
++	CipherType_CHACHA20_POLY1305:  "chacha20-ietf-poly1305",
++	CipherType_XCHACHA20_POLY1305: "xchacha20-ietf-poly1305",
++}
++
+ // Add a Shadowsocks user.
+ func (v *Validator) Add(u *protocol.MemoryUser) error {
+ 	v.Lock()
+ 	defer v.Unlock()
+ 
+ 	account := u.Account.(*MemoryAccount)
+-	if !account.Cipher.IsAEAD() && len(v.users) > 0 {
+-		return errors.New("The cipher is not support Single-port Multi-user")
++	method, err := shadowaead.New(aeadNames[account.CipherType], account.Key, "")
++	if err != nil {
++		return errors.New("invalid shadowsocks account").Base(err)
++	}
++	user := &validUser{MemoryUser: u, account: shadowaead.NewAccount(method, u), index: len(v.users)}
++	v.finder.Update(nil, []*shadowaead.Account{user.account})
++	v.users = append(v.users, user)
++	if u.Email != "" {
++		if v.byEmail == nil {
++			v.byEmail = make(map[string][]*validUser)
++		}
++		email := strings.ToLower(u.Email)
++		v.byEmail[email] = append(v.byEmail[email], user)
+ 	}
+-	v.users = append(v.users, u)
+ 
+ 	if !v.behaviorFused {
+ 		hashkdf := hmac.New(sha256.New, []byte("SSBSKDF"))
+@@ -54,22 +81,23 @@
+ 	defer v.Unlock()
+ 
+ 	email = strings.ToLower(email)
+-	idx := -1
+-	for i, u := range v.users {
+-		if strings.EqualFold(u.Email, email) {
+-			idx = i
+-			break
+-		}
+-	}
+-
+-	if idx == -1 {
++	users := v.byEmail[email]
++	if len(users) == 0 {
+ 		return errors.New("User ", email, " not found.")
+ 	}
+-	ulen := len(v.users)
++	user := users[0]
++	if len(users) > 1 {
++		v.byEmail[email] = users[1:]
++	} else {
++		delete(v.byEmail, email)
++	}
+ 
+-	v.users[idx] = v.users[ulen-1]
+-	v.users[ulen-1] = nil
+-	v.users = v.users[:ulen-1]
++	v.finder.Update([]*shadowaead.Account{user.account}, nil)
++	last := len(v.users) - 1
++	v.users[user.index] = v.users[last]
++	v.users[user.index].index = user.index
++	v.users[last] = nil
++	v.users = v.users[:last]
+ 
+ 	return nil
+ }
+@@ -83,11 +111,8 @@
+ 	v.Lock()
+ 	defer v.Unlock()
+ 
+-	email = strings.ToLower(email)
+-	for _, u := range v.users {
+-		if strings.EqualFold(u.Email, email) {
+-			return u
+-		}
++	if users := v.byEmail[strings.ToLower(email)]; len(users) > 0 {
++		return users[0].MemoryUser
+ 	}
+ 	return nil
+ }
+@@ -96,8 +121,10 @@
+ func (v *Validator) GetAll() []*protocol.MemoryUser {
+ 	v.Lock()
+ 	defer v.Unlock()
+-	dst := make([]*protocol.MemoryUser, len(v.users))
+-	copy(dst, v.users)
++	dst := make([]*protocol.MemoryUser, 0, len(v.users))
++	for _, u := range v.users {
++		dst = append(dst, u.MemoryUser)
++	}
+ 	return dst
+ }
+ 
+@@ -110,46 +137,39 @@
+ 
+ // Get a Shadowsocks user.
+ func (v *Validator) Get(bs []byte, command protocol.RequestCommand) (u *protocol.MemoryUser, aead cipher.AEAD, ret []byte, ivLen int32, err error) {
+-	v.RLock()
+-	defer v.RUnlock()
+-
+-	for _, user := range v.users {
+-		if account := user.Account.(*MemoryAccount); account.Cipher.IsAEAD() {
+-			// AEAD payload decoding requires the payload to be over 32 bytes
+-			if len(bs) < 32 {
+-				continue
+-			}
+-
+-			aeadCipher := account.Cipher.(*AEADCipher)
+-			ivLen = aeadCipher.IVSize()
+-			iv := bs[:ivLen]
+-			subkey := make([]byte, 32)
+-			subkey = subkey[:aeadCipher.KeyBytes]
+-			hkdfSHA1(account.Key, iv, subkey)
+-			aead = aeadCipher.AEADAuthCreator(subkey)
+-
+-			var matchErr error
+-			switch command {
+-			case protocol.RequestCommandTCP:
+-				data := make([]byte, 4+aead.NonceSize())
+-				ret, matchErr = aead.Open(data[:0], data[4:], bs[ivLen:ivLen+18], nil)
+-			case protocol.RequestCommandUDP:
+-				data := make([]byte, 8192)
+-				ret, matchErr = aead.Open(data[:0], data[8192-aead.NonceSize():8192], bs[ivLen:], nil)
+-			}
+-
+-			if matchErr == nil {
+-				u = user
+-				return
+-			}
+-		} else {
+-			u = user
+-			ivLen = user.Account.(*MemoryAccount).Cipher.IVSize()
+-			return
+-		}
++	switch command {
++	case protocol.RequestCommandTCP:
++		u, err = v.connectionUser(netip.Addr{}, bs)
++	case protocol.RequestCommandUDP:
++		u, ret, err = v.packetUser(netip.AddrPort{}, bs, make([]byte, len(bs)))
++	default:
++		err = ErrNotFound
++	}
++	if err != nil {
++		return nil, nil, nil, 0, err
+ 	}
++	account := u.Account.(*MemoryAccount)
++	ivLen = account.Cipher.IVSize()
++	return u, account.Cipher.(*AEADCipher).createAEAD(account.Key, bs[:ivLen]), ret, ivLen, nil
++}
++
++// connectionUser finds the user of a connection from its first 50 bytes.
++func (v *Validator) connectionUser(source netip.Addr, start []byte) (*protocol.MemoryUser, error) {
++	return foundUser(v.finder.FindConnection(source, start))
++}
+ 
+-	return nil, nil, nil, 0, ErrNotFound
++// packetUser finds the user of a packet, and writes what is in it to plain.
++func (v *Validator) packetUser(source netip.AddrPort, packet, plain []byte) (*protocol.MemoryUser, []byte, error) {
++	account, content, err := v.finder.FindPacket(source, packet, plain)
++	user, err := foundUser(account, err)
++	return user, content, err
++}
++
++func foundUser(account *shadowaead.Account, err error) (*protocol.MemoryUser, error) {
++	if err != nil {
++		return nil, ErrNotFound
++	}
++	return account.User.(*protocol.MemoryUser), nil
+ }
+ 
+ func (v *Validator) GetBehaviorSeed() uint64 {
+diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/inbound_multi.go
+--- a/proxy/shadowsocks_2022/inbound_multi.go
++++ b/proxy/shadowsocks_2022/inbound_multi.go
+@@ -39,7 +39,8 @@
+ 	sync.RWMutex
+ 	networks []net.Network
+ 	users    []*protocol.MemoryUser
+-	active   map[*protocol.MemoryUser]struct{}
++	active   map[*protocol.MemoryUser]int    // where in users each of them is
++	byEmail  map[string]*protocol.MemoryUser // in lower case
+ 	service  *shadowaead_2022.MultiService[*protocol.MemoryUser]
+ }
+ 
+@@ -69,6 +70,8 @@
+ 
+ 	inbound := &MultiUserInbound{
+ 		networks: networks,
++		active:   make(map[*protocol.MemoryUser]int),
++		byEmail:  make(map[string]*protocol.MemoryUser),
+ 	}
+ 	if config.Key == "" {
+ 		return nil, errors.New("missing key")
+@@ -82,36 +85,12 @@
+ 		return nil, errors.New("create service").Base(err)
+ 	}
+ 	inbound.service = service
+-	if err := inbound.updateUsersLocked(memUsers); err != nil {
+-		return nil, errors.New("create service").Base(err)
+-	}
+-	return inbound, nil
+-}
+-
+-// Publish credentials and membership as one transaction. Authentication uses
+-// the MemoryUser itself rather than an index that removal can assign to someone
+-// else. Callback admission takes the same lock and cannot observe a half update.
+-// The existing service and its UDP sessions remain intact across updates.
+-func (i *MultiUserInbound) updateUsersLocked(users []*protocol.MemoryUser) error {
+-	passwords := make([]string, len(users))
+-	active := make(map[*protocol.MemoryUser]struct{}, len(users))
+-	for index, user := range users {
+-		if user == nil {
+-			return errors.New("missing shadowsocks user")
++	for _, user := range memUsers {
++		if err := inbound.AddUser(ctx, user); err != nil {
++			return nil, errors.New("create service").Base(err)
+ 		}
+-		account, ok := user.Account.(*MemoryAccount)
+-		if !ok || account == nil {
+-			return errors.New("invalid shadowsocks account")
+-		}
+-		passwords[index] = account.Key
+-		active[user] = struct{}{}
+ 	}
+-	if err := i.service.UpdateUsersWithPasswords(users, passwords); err != nil {
+-		return errors.New("update shadowsocks users").Base(err)
+-	}
+-	i.users = users
+-	i.active = active
+-	return nil
++	return inbound, nil
+ }
+ 
+ func (i *MultiUserInbound) authenticatedUser(ctx context.Context) (*protocol.MemoryUser, error) {
+@@ -129,6 +108,12 @@
+ }
+ 
+ // AddUser implements proxy.UserManager.AddUser().
++//
++// Credentials and membership change as one transaction, and only those of this
++// user: nothing is done again for all the others. Authentication uses the
++// MemoryUser itself rather than an index that removal can assign to someone
++// else. Callback admission takes the same lock and cannot observe a half update.
++// The service and its UDP sessions remain intact across updates.
+ func (i *MultiUserInbound) AddUser(ctx context.Context, u *protocol.MemoryUser) error {
+ 	i.Lock()
+ 	defer i.Unlock()
+@@ -136,17 +121,24 @@
+ 	if u == nil {
+ 		return errors.New("missing shadowsocks user")
+ 	}
+-	if u.Email != "" {
+-		for idx := range i.users {
+-			if strings.EqualFold(i.users[idx].Email, u.Email) {
+-				return errors.New("User ", u.Email, " already exists.")
+-			}
+-		}
++	account, ok := u.Account.(*MemoryAccount)
++	if !ok || account == nil {
++		return errors.New("invalid shadowsocks account")
+ 	}
+-	users := make([]*protocol.MemoryUser, len(i.users)+1)
+-	copy(users, i.users)
+-	users[len(i.users)] = u
+-	return i.updateUsersLocked(users)
++	email := strings.ToLower(u.Email)
++	_, exists := i.active[u]
++	if exists || email != "" && i.byEmail[email] != nil {
++		return errors.New("User ", u.Email, " already exists.")
++	}
++	if err := i.service.AddUserWithPassword(u, account.Key); err != nil {
++		return errors.New("update shadowsocks users").Base(err)
++	}
++	if email != "" {
++		i.byEmail[email] = u
++	}
++	i.active[u] = len(i.users)
++	i.users = append(i.users, u)
++	return nil
+ }
+ 
+ // RemoveUser implements proxy.UserManager.RemoveUser().
+@@ -158,43 +150,28 @@
+ 	i.Lock()
+ 	defer i.Unlock()
+ 
+-	idx := -1
+-	for ii, u := range i.users {
+-		if strings.EqualFold(u.Email, email) {
+-			idx = ii
+-			break
+-		}
+-	}
+-
+-	if idx == -1 {
++	u := i.byEmail[strings.ToLower(email)]
++	if u == nil {
+ 		return errors.New("User ", email, " not found.")
+ 	}
+ 
+-	ulen := len(i.users)
+-
+-	users := make([]*protocol.MemoryUser, ulen-1)
+-	copy(users, i.users[:ulen-1])
+-	if idx < ulen-1 {
+-		users[idx] = i.users[ulen-1]
+-	}
+-	return i.updateUsersLocked(users)
++	i.service.RemoveUser(u)
++	last := len(i.users) - 1
++	moved, idx := i.users[last], i.active[u]
++	i.users[idx], i.active[moved] = moved, idx
++	i.users[last] = nil
++	i.users = i.users[:last]
++	delete(i.active, u)
++	delete(i.byEmail, strings.ToLower(email))
++	return nil
+ }
+ 
+ // GetUser implements proxy.UserManager.GetUser().
+ func (i *MultiUserInbound) GetUser(ctx context.Context, email string) *protocol.MemoryUser {
+-	if email == "" {
+-		return nil
+-	}
+-
+ 	i.RLock()
+ 	defer i.RUnlock()
+ 
+-	for _, u := range i.users {
+-		if strings.EqualFold(u.Email, email) {
+-			return u
+-		}
+-	}
+-	return nil
++	return i.byEmail[strings.ToLower(email)]
+ }
+ 
+ // GetUsers implements proxy.UserManager.GetUsers().
+diff --git a/proxy/shadowsocks_2022/inbound_multi_test.go b/proxy/shadowsocks_2022/inbound_multi_test.go
+--- a/proxy/shadowsocks_2022/inbound_multi_test.go
++++ b/proxy/shadowsocks_2022/inbound_multi_test.go
+@@ -199,15 +199,59 @@
+ 	}
+ }
+ 
+-func TestMultiUserInvalidRemoveIsTransactional(t *testing.T) {
++// Removing someone does not depend on anyone else, not even on credentials that
++// could not be added again.
++func TestMultiUserRemovalLooksAtOneUser(t *testing.T) {
+ 	inbound := newMultiTestInbound(t, multiTestUser("first@example", "first-user-key16"), multiTestUser("remaining@example", "other-user-key16"))
+ 	remaining := inbound.GetUser(context.Background(), "remaining@example")
+ 	remaining.Account.(*MemoryAccount).Key = "not-base64"
++	if err := inbound.RemoveUser(context.Background(), "First@Example"); err != nil {
++		t.Fatal(err)
++	}
+ 	if err := inbound.RemoveUser(context.Background(), "first@example"); err == nil {
+-		t.Fatal("invalid credential update succeeded")
++		t.Fatal("removed twice")
++	}
++	if inbound.GetUsersCount(context.Background()) != 1 || inbound.GetUser(context.Background(), "first@example") != nil {
++		t.Fatal("removed user is still there")
++	}
++	if got := inbound.GetUsers(context.Background()); len(got) != 1 || got[0] != remaining || inbound.GetUser(context.Background(), "remaining@example") != remaining {
++		t.Fatalf("remaining users are %v", got)
++	}
++}
++
++// A node starts with all its users added one by one. Each used to prepare all
++// those before it again: 42 s of that with 10,000 users.
++func TestMultiUserManyUsers(t *testing.T) {
++	inbound := newMultiTestInbound(t)
++	const count = 5000
++	name := func(i int) string { return fmt.Sprintf("user-%d@example", i) }
++	started := time.Now()
++	for i := 0; i < count; i++ {
++		if err := inbound.AddUser(context.Background(), multiTestUser(name(i), fmt.Sprintf("%016d", i))); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for i := 0; i < count; i += 2 {
++		if err := inbound.RemoveUser(context.Background(), name(i)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if took := time.Since(started); took > 5*time.Second {
++		t.Errorf("took %v", took)
+ 	}
+-	if inbound.GetUsersCount(context.Background()) != 2 || inbound.GetUser(context.Background(), "first@example") == nil {
+-		t.Fatal("failed removal mutated membership")
++	users := inbound.GetUsers(context.Background())
++	if len(users) != count/2 || inbound.GetUsersCount(context.Background()) != count/2 || len(inbound.active) != count/2 {
++		t.Fatal(len(users), "users,", len(inbound.active), "active")
++	}
++	for i, user := range users {
++		if inbound.active[user] != i || inbound.GetUser(context.Background(), user.Email) != user {
++			t.Fatalf("%s is at %d, not at %d", user.Email, inbound.active[user], i)
++		}
++	}
++	for i := 0; i < count; i++ {
++		if there := inbound.GetUser(context.Background(), name(i)) != nil; there != (i%2 == 1) {
++			t.Fatalf("%s is there: %v", name(i), there)
++		}
+ 	}
+ }
+ 
+diff --git a/proxy/vmess/aead/authid.go b/proxy/vmess/aead/authid.go
+--- a/proxy/vmess/aead/authid.go
++++ b/proxy/vmess/aead/authid.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"cmp"
+ 	"crypto/aes"
+ 	"crypto/cipher"
+ 	rand3 "crypto/rand"
+@@ -9,7 +10,10 @@
+ 	"errors"
+ 	"hash/crc32"
+ 	"io"
++	"maps"
+ 	"math"
++	"slices"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -17,10 +21,9 @@
+ )
+ 
+ var (
+-	ErrNotFound     = errors.New("user do not exist")
+-	ErrNeagtiveTime = errors.New("timestamp is negative")
+-	ErrInvalidTime  = errors.New("invalid timestamp, perhaps unsynchronized time")
+-	ErrReplay       = errors.New("replayed request")
++	ErrNotFound    = errors.New("user do not exist")
++	ErrInvalidTime = errors.New("invalid timestamp, perhaps unsynchronized time")
++	ErrReplay      = errors.New("replayed request")
+ )
+ 
+ func CreateAuthID(cmdKey []byte, time int64) [16]byte {
+@@ -57,28 +60,58 @@
+ 
+ func (aidd *AuthIDDecoder) Decode(data [16]byte) (int64, uint32, int32, []byte) {
+ 	aidd.s.Decrypt(data[:], data[:])
+-	var t int64
+-	var zero uint32
+-	var rand int32
+-	reader := bytes.NewReader(data[:])
+-	common.Must(binary.Read(reader, binary.BigEndian, &t))
+-	common.Must(binary.Read(reader, binary.BigEndian, &rand))
+-	common.Must(binary.Read(reader, binary.BigEndian, &zero))
++	t := int64(binary.BigEndian.Uint64(data[:]))
++	rand := int32(binary.BigEndian.Uint32(data[8:]))
++	zero := binary.BigEndian.Uint32(data[12:])
+ 	return t, zero, rand, data[:]
+ }
+ 
+ func NewAuthIDDecoderHolder() *AuthIDDecoderHolder {
+-	return &AuthIDDecoderHolder{make(map[string]*AuthIDDecoderItem), antireplay.NewMapFilter[[16]byte](120)}
++	return &AuthIDDecoderHolder{
++		decoders: make(map[[16]byte]*AuthIDDecoderItem),
++		filter:   antireplay.NewMapFilter[[16]byte](120),
++	}
+ }
+ 
++// AuthIDDecoderHolder finds the user who made an AuthID. A key can only tell
++// whether it was its own, so there is nothing but to try one after another.
++// Those of users who were here in the last minutes are first, the latest in
++// front, and that is nearly always all there is to do.
++//
++// Removed users are remembered for as long as there are not too many of them:
++// their devices go on trying, and every time it would take all the keys to find
++// that it is nobody's.
++//
++// Match can be called by many at once, but not during AddUser and RemoveUser.
+ type AuthIDDecoderHolder struct {
+-	decoders map[string]*AuthIDDecoderItem
+-	filter   *antireplay.ReplayFilter[[16]byte]
++	decoders map[[16]byte]*AuthIDDecoderItem
++	items    []*AuthIDDecoderItem // the same ones
++	removed  int                  // how many of them are of removed users
++
++	recent    atomic.Pointer[[]*AuthIDDecoderItem]
++	recentDue atomic.Int64 // when to look again who that is
++
++	filter *antireplay.ReplayFilter[[16]byte]
+ }
+ 
+ type AuthIDDecoderItem struct {
+-	dec    *AuthIDDecoder
+-	ticket interface{}
++	dec     *AuthIDDecoder
++	ticket  interface{}
++	removed bool
++	seen    atomic.Int64 // when the key last fitted, 0 for never
++}
++
++const (
++	recentFor   = 10 * 60 // seconds, as of clock
++	recentEvery = 10
++)
++
++var started = time.Now()
++
++// clock counts seconds and never goes back. It starts late enough for a user
++// who was never seen, at 0, not to be a recent one.
++func clock() int64 {
++	return 2*recentFor + int64(time.Since(started)/time.Second)
+ }
+ 
+ func NewAuthIDDecoderItem(key [16]byte, ticket interface{}) *AuthIDDecoderItem {
+@@ -89,33 +122,133 @@
+ }
+ 
+ func (a *AuthIDDecoderHolder) AddUser(key [16]byte, ticket interface{}) {
+-	a.decoders[string(key[:])] = NewAuthIDDecoderItem(key, ticket)
++	if item := a.decoders[key]; item != nil {
++		if item.removed {
++			item.removed = false
++			a.removed--
++		}
++		item.ticket = ticket
++		return
++	}
++	item := NewAuthIDDecoderItem(key, ticket)
++	a.decoders[key] = item
++	a.items = append(a.items, item)
+ }
+ 
+ func (a *AuthIDDecoderHolder) RemoveUser(key [16]byte) {
+-	delete(a.decoders, string(key[:]))
++	item := a.decoders[key]
++	if item == nil || item.removed {
++		return
++	}
++	item.removed, item.ticket = true, nil
++	a.removed++
++	if limit := 256 + len(a.items)/8; a.removed > limit {
++		// Forget those who have stopped trying, or everyone if that is not enough.
++		a.forget(clock() - recentFor)
++		if a.removed > limit/2 {
++			a.forget(math.MaxInt64)
++		}
++	}
+ }
+ 
+-func (a *AuthIDDecoderHolder) Match(authID [16]byte) (interface{}, error) {
+-	for _, v := range a.decoders {
+-		t, z, _, d := v.dec.Decode(authID)
+-		if z != crc32.ChecksumIEEE(d[:12]) {
+-			continue
++// forget drops the removed users who were not seen since then.
++func (a *AuthIDDecoderHolder) forget(since int64) {
++	kept := make([]*AuthIDDecoderItem, 0, len(a.items))
++	for _, item := range a.items {
++		if !item.removed || item.seen.Load() >= since {
++			kept = append(kept, item)
+ 		}
++	}
++	a.removed -= len(a.items) - len(kept)
++	a.items = kept
++	maps.DeleteFunc(a.decoders, func(_ [16]byte, item *AuthIDDecoderItem) bool {
++		return item.removed && item.seen.Load() < since
++	})
++	a.recent.Store(nil)
++	a.recentDue.Store(0)
++}
+ 
+-		if t < 0 {
+-			return nil, ErrNeagtiveTime
++func (a *AuthIDDecoderHolder) Match(authID [16]byte) (interface{}, error) {
++	now := clock()
++	due := a.recentDue.Load()
++	if now >= due && a.recentDue.CompareAndSwap(due, now+recentEvery) {
++		a.recent.Store(recentItems(a.items, now-recentFor))
++	}
++	var item *AuthIDDecoderItem
++	var data [16]byte
++	if recent := a.recent.Load(); recent != nil {
++		item = match(*recent, authID[:], data[:])
++	}
++	if item == nil {
++		item = match(a.items, authID[:], data[:])
++		if item == nil {
++			return nil, ErrNotFound
+ 		}
++		a.addRecent(item)
++	}
++	if item.seen.Load() != now {
++		item.seen.Store(now)
++	}
++	if item.removed {
++		return nil, ErrNotFound
++	}
++	t := int64(binary.BigEndian.Uint64(data[:]))
++	if math.Abs(float64(t)-float64(time.Now().Unix())) > 120 {
++		return nil, ErrInvalidTime
++	}
++	if !a.filter.Check(authID) {
++		return nil, ErrReplay
++	}
++	return item.ticket, nil
++}
+ 
+-		if math.Abs(math.Abs(float64(t))-float64(time.Now().Unix())) > 120 {
+-			return nil, ErrInvalidTime
++// addRecent puts someone in front who was not here lately. A device that comes
++// back opens many connections at once.
++func (a *AuthIDDecoderHolder) addRecent(newest *AuthIDDecoderItem) {
++	for {
++		old := a.recent.Load()
++		var others []*AuthIDDecoderItem
++		if old != nil {
++			others = *old
++		}
++		if slices.Contains(others, newest) {
++			return
+ 		}
++		recent := append(append(make([]*AuthIDDecoderItem, 0, len(others)+1), newest), others...)
++		if a.recent.CompareAndSwap(old, &recent) {
++			return
++		}
++	}
++}
+ 
+-		if !a.filter.Check(authID) {
+-			return nil, ErrReplay
++// match returns the item whose key authID was made with, and decrypts it to data.
++func match(items []*AuthIDDecoderItem, authID, data []byte) *AuthIDDecoderItem {
++	for _, item := range items {
++		item.dec.s.Decrypt(data, authID)
++		// It begins with the time in 64 bits, and half of them are 0 until 2106.
++		// The checksum is for one in four billion of the others.
++		if binary.BigEndian.Uint32(data) == 0 && binary.BigEndian.Uint32(data[12:]) == crc32.ChecksumIEEE(data[:12]) {
++			return item
+ 		}
++	}
++	return nil
++}
+ 
+-		return v.ticket, nil
++func recentItems(items []*AuthIDDecoderItem, since int64) *[]*AuthIDDecoderItem {
++	type seenItem struct {
++		at   int64
++		item *AuthIDDecoderItem
++	}
++	var found []seenItem
++	for _, item := range items {
++		if at := item.seen.Load(); at >= since {
++			found = append(found, seenItem{at, item})
++		}
++	}
++	slices.SortFunc(found, func(a, b seenItem) int { return cmp.Compare(b.at, a.at) })
++	recent := make([]*AuthIDDecoderItem, len(found))
++	for i, f := range found {
++		recent[i] = f.item
+ 	}
+-	return nil, ErrNotFound
++	return &recent
+ }
+diff --git a/proxy/vmess/aead/users_test.go b/proxy/vmess/aead/users_test.go
+new file mode 100644
+--- /dev/null
++++ b/proxy/vmess/aead/users_test.go
+@@ -0,0 +1,190 @@
++package aead
++
++import (
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"sync"
++	"testing"
++	"time"
++)
++
++func keyOf(name any) (key [16]byte) {
++	copy(key[:], KDF16([]byte(fmt.Sprint(name)), "test"))
++	return key
++}
++
++func TestUsersComeAndGo(t *testing.T) {
++	holder := NewAuthIDDecoderHolder()
++	const count = 3000
++	check := func(i int, want any) {
++		t.Helper()
++		key := keyOf(i)
++		found, err := holder.Match(CreateAuthID(key[:], time.Now().Unix()))
++		if want == nil {
++			if err != ErrNotFound {
++				t.Fatalf("%d: %v, %v", i, found, err)
++			}
++		} else if err != nil || found != want {
++			t.Fatalf("%d: %v, %v", i, found, err)
++		}
++	}
++	for i := 0; i < count; i++ {
++		holder.AddUser(keyOf(i), i)
++	}
++	for i := 0; i < count; i += 7 {
++		check(i, i)
++	}
++	check(count, nil)
++	for i := 0; i < count; i += 2 {
++		holder.RemoveUser(keyOf(i))
++		holder.RemoveUser(keyOf(i)) // nobody is removed twice
++	}
++	for i := 0; i < count; i++ {
++		if i%2 == 0 {
++			check(i, nil)
++		} else {
++			check(i, i)
++		}
++	}
++	if limit := 256 + len(holder.items)/8; holder.removed > limit {
++		t.Fatalf("%d removed users are remembered", holder.removed)
++	}
++	for i := 0; i < count; i += 4 {
++		holder.AddUser(keyOf(i), -i-1)
++	}
++	for i := 0; i < count; i++ {
++		switch i % 4 {
++		case 0:
++			check(i, -i-1)
++		case 2:
++			check(i, nil)
++		default:
++			check(i, i)
++		}
++	}
++	removed := 0
++	for _, item := range holder.items {
++		if item.removed {
++			removed++
++		}
++	}
++	if removed != holder.removed || len(holder.items) != len(holder.decoders) || len(holder.items)-removed != count*3/4 {
++		t.Fatalf("%d items, %d by key, %d removed, not %d", len(holder.items), len(holder.decoders), removed, holder.removed)
++	}
++}
++
++// Someone who is removed or refused goes on trying. That must not take a look
++// at all the keys every time.
++func TestWhoWasHereIsTriedFirst(t *testing.T) {
++	holder := NewAuthIDDecoderHolder()
++	for i := 0; i < 1000; i++ {
++		holder.AddUser(keyOf(i), i)
++	}
++	seen := func(i int) {
++		key := keyOf(i)
++		holder.Match(CreateAuthID(key[:], time.Now().Unix()))
++	}
++	seen(700)
++	seen(300)
++	holder.RemoveUser(keyOf(700))
++	holder.recentDue.Store(0)
++	seen(500)
++	seen(500)
++	recent := *holder.recent.Load()
++	if len(recent) != 3 || recent[0] != holder.decoders[keyOf(500)] {
++		t.Fatalf("%d recent users", len(recent))
++	}
++	for _, item := range recent[1:] {
++		if item != holder.decoders[keyOf(700)] && item != holder.decoders[keyOf(300)] {
++			t.Fatal("someone else is a recent user")
++		}
++	}
++	// Users of the last ten minutes, the latest first.
++	holder.decoders[keyOf(500)].seen.Store(clock() - 5)
++	holder.decoders[keyOf(700)].seen.Store(clock() - recentFor + 5)
++	holder.decoders[keyOf(300)].seen.Store(clock() - recentFor - 5)
++	recent = *recentItems(holder.items, clock()-recentFor)
++	if len(recent) != 2 || recent[0] != holder.decoders[keyOf(500)] || recent[1] != holder.decoders[keyOf(700)] {
++		t.Fatalf("%d recent users", len(recent))
++	}
++}
++
++func TestRefusedAuthIDs(t *testing.T) {
++	holder := NewAuthIDDecoderHolder()
++	key := keyOf("user")
++	holder.AddUser(key, "user")
++	now := time.Now().Unix()
++	for _, c := range []struct {
++		time int64
++		err  error
++	}{
++		{now, nil}, {now - 115, nil}, {now + 115, nil},
++		{now - 130, ErrInvalidTime}, {now + 130, ErrInvalidTime}, {0, ErrInvalidTime},
++		{-now, ErrNotFound}, {1 << 40, ErrNotFound},
++	} {
++		authID := CreateAuthID(key[:], c.time)
++		if found, err := holder.Match(authID); !errors.Is(err, c.err) || (found == "user") != (c.err == nil) {
++			t.Errorf("time %d: %v, %v", c.time, found, err)
++		}
++		if c.err == nil {
++			if _, err := holder.Match(authID); err != ErrReplay {
++				t.Errorf("time %d again: %v", c.time, err)
++			}
++		}
++	}
++	// A right time alone is not enough.
++	var plain, authID [16]byte
++	binary.BigEndian.PutUint64(plain[:], uint64(now))
++	rand.Read(plain[8:])
++	NewCipherFromKey(key[:]).Encrypt(authID[:], plain[:])
++	if _, err := holder.Match(authID); err != ErrNotFound {
++		t.Errorf("a wrong checksum: %v", err)
++	}
++}
++
++// The validator lets many look for a user at once.
++func TestMatchAtOnce(t *testing.T) {
++	holder := NewAuthIDDecoderHolder()
++	for i := 0; i < 500; i++ {
++		holder.AddUser(keyOf(i), i)
++	}
++	var wait sync.WaitGroup
++	for g := 0; g < 8; g++ {
++		wait.Add(1)
++		go func() {
++			defer wait.Done()
++			for i := g; i < 500; i += 5 {
++				key := keyOf(i)
++				if i%50 == 0 {
++					holder.recentDue.Store(0)
++				}
++				if found, err := holder.Match(CreateAuthID(key[:], time.Now().Unix())); err != nil || found != i {
++					t.Errorf("%d: %v, %v", i, found, err)
++				}
++			}
++		}()
++	}
++	wait.Wait()
++}
++
++func BenchmarkMatch(b *testing.B) {
++	for _, users := range []int{1, 2000, 20000} {
++		holder := NewAuthIDDecoderHolder()
++		for i := 0; i < users; i++ {
++			holder.AddUser(keyOf(i), i)
++		}
++		for name, key := range map[string][16]byte{"known": keyOf(users / 2), "unknown": keyOf("nobody")} {
++			b.Run(fmt.Sprint(name, "-of-", users), func(b *testing.B) {
++				b.ReportAllocs()
++				authID := CreateAuthID(key[:], time.Now().Unix())
++				holder.Match(authID)
++				holder.recentDue.Store(0)
++				for i := 0; i < b.N; i++ {
++					holder.Match(authID)
++				}
++			})
++		}
++	}
++}
+diff --git a/proxy/vmess/inbound/inbound.go b/proxy/vmess/inbound/inbound.go
+--- a/proxy/vmess/inbound/inbound.go
++++ b/proxy/vmess/inbound/inbound.go
+@@ -87,17 +87,16 @@
+ 	return v.cache[email]
+ }
+ 
+-func (v *userByEmail) Remove(email string) bool {
++// Remove returns the user who had the email, or nil.
++func (v *userByEmail) Remove(email string) *protocol.MemoryUser {
+ 	email = strings.ToLower(email)
+ 
+ 	v.Lock()
+ 	defer v.Unlock()
+ 
+-	if _, found := v.cache[email]; !found {
+-		return false
+-	}
++	user := v.cache[email]
+ 	delete(v.cache, email)
+-	return true
++	return user
+ }
+ 
+ // Handler is an inbound connection handler that handles messages in VMess protocol.
+@@ -178,10 +177,11 @@
+ 	if email == "" {
+ 		return errors.New("Email must not be empty.")
+ 	}
+-	if !h.usersByEmail.Remove(email) {
++	user := h.usersByEmail.Remove(email)
++	if user == nil {
+ 		return errors.New("User ", email, " not found.")
+ 	}
+-	h.clients.Remove(email)
++	h.clients.RemoveUser(user)
+ 	return nil
+ }
+ 
+diff --git a/proxy/vmess/validator.go b/proxy/vmess/validator.go
+--- a/proxy/vmess/validator.go
++++ b/proxy/vmess/validator.go
+@@ -16,7 +16,8 @@
+ // TimedUserValidator is a user Validator based on time.
+ type TimedUserValidator struct {
+ 	sync.RWMutex
+-	users []*protocol.MemoryUser
++	users     []*protocol.MemoryUser
++	positions map[*protocol.MemoryUser]int // where in users each of them is
+ 
+ 	behaviorSeed  uint64
+ 	behaviorFused bool
+@@ -28,6 +29,7 @@
+ func NewTimedUserValidator() *TimedUserValidator {
+ 	tuv := &TimedUserValidator{
+ 		users:             make([]*protocol.MemoryUser, 0, 16),
++		positions:         make(map[*protocol.MemoryUser]int),
+ 		aeadDecoderHolder: aead.NewAuthIDDecoderHolder(),
+ 	}
+ 	return tuv
+@@ -37,12 +39,15 @@
+ 	v.Lock()
+ 	defer v.Unlock()
+ 
+-	v.users = append(v.users, u)
+-
+ 	account, ok := u.Account.(*MemoryAccount)
+ 	if !ok {
+ 		return errors.New("account type is incorrect")
+ 	}
++	if _, exists := v.positions[u]; exists {
++		return errors.New("User ", u.Email, " already exists.")
++	}
++	v.positions[u] = len(v.users)
++	v.users = append(v.users, u)
+ 	if !v.behaviorFused {
+ 		hashkdf := hmac.New(sha256.New, []byte("VMESSBSKDF"))
+ 		hashkdf.Write(account.ID.Bytes())
+@@ -89,25 +94,37 @@
+ 	defer v.Unlock()
+ 
+ 	email = strings.ToLower(email)
+-	idx := -1
+-	for i, u := range v.users {
++	for _, u := range v.users {
+ 		if strings.EqualFold(u.Email, email) {
+-			idx = i
+-			var cmdkeyfl [16]byte
+-			copy(cmdkeyfl[:], u.Account.(*MemoryAccount).ID.CmdKey())
+-			v.aeadDecoderHolder.RemoveUser(cmdkeyfl)
+-			break
++			return v.removeLocked(u)
+ 		}
+ 	}
+-	if idx == -1 {
+-		return false
+-	}
+-	ulen := len(v.users)
++	return false
++}
+ 
+-	v.users[idx] = v.users[ulen-1]
+-	v.users[ulen-1] = nil
+-	v.users = v.users[:ulen-1]
++// RemoveUser is Remove for a caller who has the user, and need not look at all
++// the others to find who has the email.
++func (v *TimedUserValidator) RemoveUser(u *protocol.MemoryUser) bool {
++	v.Lock()
++	defer v.Unlock()
++	return v.removeLocked(u)
++}
+ 
++func (v *TimedUserValidator) removeLocked(u *protocol.MemoryUser) bool {
++	idx, exists := v.positions[u]
++	if !exists {
++		return false
++	}
++	var cmdkeyfl [16]byte
++	copy(cmdkeyfl[:], u.Account.(*MemoryAccount).ID.CmdKey())
++	v.aeadDecoderHolder.RemoveUser(cmdkeyfl)
++
++	last := len(v.users) - 1
++	moved := v.users[last]
++	v.users[idx], v.positions[moved] = moved, idx
++	v.users[last] = nil
++	v.users = v.users[:last]
++	delete(v.positions, u)
+ 	return true
+ }
+ 
+diff --git a/proxy/vmess/validator_test.go b/proxy/vmess/validator_test.go
+--- a/proxy/vmess/validator_test.go
++++ b/proxy/vmess/validator_test.go
+@@ -1,12 +1,17 @@
+ package vmess_test
+ 
+ import (
++	"fmt"
++	"slices"
++	"strings"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/uuid"
+ 	. "github.com/xtls/xray-core/proxy/vmess"
++	"github.com/xtls/xray-core/proxy/vmess/aead"
+ )
+ 
+ func toAccount(a *Account) protocol.Account {
+@@ -32,3 +37,42 @@
+ 		common.Close(v)
+ 	}
+ }
++
++func TestValidatorUsersComeAndGo(t *testing.T) {
++	v := NewTimedUserValidator()
++	var users []*protocol.MemoryUser
++	for i := 0; i < 200; i++ {
++		id := uuid.New()
++		users = append(users, &protocol.MemoryUser{
++			Email:   fmt.Sprintf("User%d@example", i),
++			Account: toAccount(&Account{Id: id.String()}),
++		})
++		if err := v.Add(users[i]); err != nil {
++			t.Fatal(err)
++		}
++		if err := v.Add(users[i]); err == nil {
++			t.Fatal("added twice")
++		}
++	}
++	for i := 0; i < 200; i += 5 {
++		if !v.Remove(strings.ToUpper(users[i].Email)) || v.Remove(users[i].Email) {
++			t.Fatal("not removed exactly once by email")
++		}
++		if !v.RemoveUser(users[i+1]) || v.RemoveUser(users[i+1]) {
++			t.Fatal("not removed exactly once")
++		}
++	}
++	if v.GetCount() != 120 || len(v.GetUsers()) != 120 {
++		t.Fatal(v.GetCount(), "users are left")
++	}
++	for i, u := range users {
++		authID := aead.CreateAuthID(u.Account.(*MemoryAccount).ID.CmdKey(), time.Now().Unix())
++		found, _, err := v.GetAEAD(authID[:])
++		if there := i%5 > 1; there != (found == u) || there != (err == nil) || there != slices.Contains(v.GetUsers(), u) {
++			t.Fatalf("%d: %v, %v", i, found, err)
++		}
++	}
++	if err := v.Add(&protocol.MemoryUser{}); err == nil || v.GetCount() != 120 {
++		t.Fatal("added a user without an account")
++	}
++}

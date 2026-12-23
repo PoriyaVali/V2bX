@@ -3,13 +3,10 @@ package vmess
 import (
 	"bytes"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/binary"
-	"hash/crc32"
 	"io"
 	"math"
 	"net"
@@ -27,8 +24,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/replay"
 	"github.com/sagernet/sing/common/rw"
-
-	"github.com/gofrs/uuid/v5"
 )
 
 type Handler interface {
@@ -45,10 +40,9 @@ var (
 )
 
 type userState[U comparable] struct {
-	userKey      map[U][16]byte
-	userIdCipher map[U]cipher.Block
-	alterIds     map[U][][16]byte
-	alterIdMap   map[[16]byte]legacyUserEntry[U]
+	list       *accountList[U]
+	alterIds   map[U]legacyUser
+	alterIdMap map[[16]byte]legacyUserEntry[U]
 }
 
 type Service[U comparable] struct {
@@ -61,15 +55,22 @@ type Service[U comparable] struct {
 
 	users             atomic.Pointer[userState[U]]
 	updateAccess      sync.Mutex
+	updates           uint64
+	keys              map[string]*userKey // of the list in users
 	alterIdUpdateTime map[U]int64
 	alterIdUpdateTask *time.Ticker
 	alterIdUpdateDone chan struct{}
 }
 
+type legacyUser struct {
+	key      [16]byte
+	alterIds [][16]byte
+}
+
 type legacyUserEntry[U comparable] struct {
-	User  U
-	Time  int64
-	Index int
+	User U
+	Key  [16]byte
+	Time int64
 }
 
 func NewService[U comparable](handler Handler, options ...ServiceOption) *Service[U] {
@@ -77,8 +78,9 @@ func NewService[U comparable](handler Handler, options ...ServiceOption) *Servic
 		replayFilter: replay.NewSimple(time.Second * 120),
 		handler:      handler,
 		time:         time.Now,
+		keys:         make(map[string]*userKey),
 	}
-	service.users.Store(&userState[U]{})
+	service.users.Store(&userState[U]{list: &accountList[U]{}})
 	anyService := (*Service[string])(unsafe.Pointer(service))
 	for _, option := range options {
 		option(anyService)
@@ -87,43 +89,33 @@ func NewService[U comparable](handler Handler, options ...ServiceOption) *Servic
 }
 
 func (s *Service[U]) UpdateUsers(userList []U, userIdList []string, alterIdList []int) error {
-	userKeyMap := make(map[U][16]byte, len(userList))
-	userIdCipherMap := make(map[U]cipher.Block, len(userList))
-	userAlterIds := make(map[U][][16]byte)
+	userAlterIds := make(map[U]legacyUser)
 	for i, user := range userList {
-		userId := userIdList[i]
-		userUUID, err := uuid.FromString(userId)
-		if err != nil {
-			userUUID = uuid.NewV5(uuid.Nil, userId)
-		}
-		userCmdKey := Key(userUUID)
-		userKeyMap[user] = userCmdKey
-		userIdCipher, err := aes.NewCipher(KDF(userCmdKey[:], KDFSaltConstAuthIDEncryptionKey)[:16])
-		if err != nil {
-			return err
-		}
-		userIdCipherMap[user] = userIdCipher
 		alterId := alterIdList[i]
 		if alterId > 0 {
 			alterIds := make([][16]byte, 0, alterId)
-			currentId := userUUID
+			currentId := userUUID(userIdList[i])
 			for j := 0; j < alterId; j++ {
 				currentId = AlterId(currentId)
 				alterIds = append(alterIds, currentId)
 			}
-			userAlterIds[user] = alterIds
+			userAlterIds[user] = legacyUser{Key(userUUID(userIdList[i])), alterIds}
 		}
 	}
 	s.updateAccess.Lock()
+	defer s.updateAccess.Unlock()
+	s.updates++
+	list, err := newAccountList(s.keys, s.updates, userList, userIdList)
+	if err != nil {
+		return err
+	}
 	alterIdMap, alterIdUpdateTime := s.buildLegacyKeys(userAlterIds, nil)
 	s.alterIdUpdateTime = alterIdUpdateTime
 	s.users.Store(&userState[U]{
-		userKey:      userKeyMap,
-		userIdCipher: userIdCipherMap,
-		alterIds:     userAlterIds,
-		alterIdMap:   alterIdMap,
+		list:       list,
+		alterIds:   userAlterIds,
+		alterIdMap: alterIdMap,
 	})
-	s.updateAccess.Unlock()
 	return nil
 }
 
@@ -173,14 +165,13 @@ func (s *Service[U]) generateLegacyKeys() {
 	alterIdMap, alterIdUpdateTime := s.buildLegacyKeys(state.alterIds, s.alterIdUpdateTime)
 	s.alterIdUpdateTime = alterIdUpdateTime
 	s.users.Store(&userState[U]{
-		userKey:      state.userKey,
-		userIdCipher: state.userIdCipher,
-		alterIds:     state.alterIds,
-		alterIdMap:   alterIdMap,
+		list:       state.list,
+		alterIds:   state.alterIds,
+		alterIdMap: alterIdMap,
 	})
 }
 
-func (s *Service[U]) buildLegacyKeys(alterIdsMap map[U][][16]byte, prevUpdateTime map[U]int64) (map[[16]byte]legacyUserEntry[U], map[U]int64) {
+func (s *Service[U]) buildLegacyKeys(alterIdsMap map[U]legacyUser, prevUpdateTime map[U]int64) (map[[16]byte]legacyUserEntry[U], map[U]int64) {
 	nowSec := s.time().Unix()
 	endSec := nowSec + CacheDurationSeconds
 	var hashValue [16]byte
@@ -188,18 +179,18 @@ func (s *Service[U]) buildLegacyKeys(alterIdsMap map[U][][16]byte, prevUpdateTim
 	userAlterIdMap := make(map[[16]byte]legacyUserEntry[U])
 	userAlterIdUpdateTime := make(map[U]int64, len(alterIdsMap))
 
-	for user, alterIds := range alterIdsMap {
+	for user, legacy := range alterIdsMap {
 		beginSec := prevUpdateTime[user]
 		if beginSec < nowSec-CacheDurationSeconds {
 			beginSec = nowSec - CacheDurationSeconds
 		}
-		for i, alterId := range alterIds {
+		for _, alterId := range legacy.alterIds {
 			idHash := hmac.New(md5.New, alterId[:])
 			for ts := beginSec; ts <= endSec; ts++ {
 				common.Must(binary.Write(idHash, binary.BigEndian, uint64(ts)))
 				idHash.Sum(hashValue[:0])
 				idHash.Reset()
-				userAlterIdMap[hashValue] = legacyUserEntry[U]{user, ts, i}
+				userAlterIdMap[hashValue] = legacyUserEntry[U]{user, legacy.key, ts}
 			}
 		}
 		userAlterIdUpdateTime[user] = nowSec
@@ -238,44 +229,32 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 		return ErrBadRequest
 	}
 	authId := requestBuffer.To(16)
-	var decodedId [16]byte
+	decodedId := make([]byte, 16)
 	var user U
-	var found bool
-	for currUser, userIdBlock := range state.userIdCipher {
-		userIdBlock.Decrypt(decodedId[:], authId)
-		timestamp := int64(binary.BigEndian.Uint64(decodedId[:]))
-		checksum := binary.BigEndian.Uint32(decodedId[12:])
-		if crc32.ChecksumIEEE(decodedId[:12]) != checksum {
-			continue
-		}
-		if math.Abs(math.Abs(float64(timestamp))-float64(time.Now().Unix())) > 120 {
-			return ErrBadTimestamp
-		}
-		if !s.replayFilter.Check(decodedId[:]) {
-			return ErrReplay
-		}
-		user = currUser
-		found = true
-		break
-	}
-
+	var cmdKey [16]byte
 	var legacyProtocol bool
 	var legacyTimestamp uint64
-	if !found {
-		copy(decodedId[:], authId)
-		if currUser, loaded := state.alterIdMap[decodedId]; loaded {
-			found = true
-			legacyProtocol = true
-			user = currUser.User
-			legacyTimestamp = uint64(currUser.Time)
+	if account := state.list.find(authId, decodedId); account != nil {
+		if account.removed {
+			return ErrBadRequest
 		}
-	}
-	if !found {
+		timestamp := int64(binary.BigEndian.Uint64(decodedId))
+		if math.Abs(float64(timestamp)-float64(s.time().Unix())) > 120 {
+			return ErrBadTimestamp
+		}
+		if !s.replayFilter.Check(decodedId) {
+			return ErrReplay
+		}
+		user, cmdKey = account.user, account.command
+	} else if legacy, loaded := state.alterIdMap[[16]byte(authId)]; loaded {
+		user, cmdKey = legacy.User, legacy.Key
+		legacyProtocol = true
+		legacyTimestamp = uint64(legacy.Time)
+	} else {
 		return ErrBadRequest
 	}
 
 	ctx = auth.ContextWithUser(ctx, user)
-	cmdKey := state.userKey[user]
 	var headerReader io.Reader
 	var headerBuffer []byte
 
@@ -290,8 +269,7 @@ func (s *Service[U]) NewConnection(ctx context.Context, conn net.Conn, source M.
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
 		common.Must(binary.Write(timeHash, binary.BigEndian, legacyTimestamp))
-		userKey := state.userKey[user]
-		headerReader = NewStreamReader(reader, userKey[:], timeHash.Sum(nil))
+		headerReader = NewStreamReader(reader, cmdKey[:], timeHash.Sum(nil))
 		headerBuffer = make([]byte, 38)
 		_, err = io.ReadFull(headerReader, headerBuffer)
 		if err != nil {
