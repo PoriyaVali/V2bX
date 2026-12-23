@@ -71,9 +71,9 @@
             "etag": "\"a13ad0f9686219977f937fbf5b177e7d257735fa\""
         },
         "shadowquic": {
-            "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiaG9zdCI6Im5vZGUuZXhhbXBsZS50ZXN0IiwidXNlcm5hbWUiOiJ7e3V1aWR9fSIsInBhc3N3b3JkIjoie3t1dWlkfX0iLCJiYXNlX2NvbmZpZyI6eyJwdXNoX2ludGVydmFsIjo0MSwicHVsbF9pbnRlcnZhbCI6MzEsIm5vZGVfcmVwb3J0X21pbl90cmFmZmljIjo3LCJkZXZpY2Vfb25saW5lX21pbl90cmFmZmljIjozfX0=",
+            "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiaG9zdCI6Im5vZGUuZXhhbXBsZS50ZXN0IiwidXNlcm5hbWUiOiJ7e3V1aWR9fSIsInBhc3N3b3JkIjoie3t1dWlkfX0iLCJzZXJ2ZXJfbmFtZSI6Im5vZGUuZXhhbXBsZS50ZXN0IiwiYmFzZV9jb25maWciOnsicHVzaF9pbnRlcnZhbCI6NDEsInB1bGxfaW50ZXJ2YWwiOjMxLCJub2RlX3JlcG9ydF9taW5fdHJhZmZpYyI6NywiZGV2aWNlX29ubGluZV9taW5fdHJhZmZpYyI6M319",
             "content_type": "application/json",
-            "etag": "\"230620f057990b2e316d49bdf22c7ae38f947a7e\""
+            "etag": "\"689a7454b2c922ba4835661196d614fcc16c05e8\""
         },
         "sudoku": {
             "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiaG9zdCI6Im5vZGUuZXhhbXBsZS50ZXN0IiwidXNlcm5hbWUiOiJ7e3V1aWR9fSIsInBhc3N3b3JkIjoie3t1dWlkfX0iLCJrZXkiOiIxYTE3ODZjMjUzM2U3ZDViNWIxMDE1ZDcxN2VhOGNlMDkxNjU4NThkZWM5MTMyN2M2NmJiOTU4ZGNiZDAwNTBhIiwiYWVhZF9tZXRob2QiOiJjaGFjaGEyMC1wb2x5MTMwNSIsInBhZGRpbmdfbWluIjoxMCwicGFkZGluZ19tYXgiOjMwLCJ0YWJsZV90eXBlIjoicHJlZmVyX2FzY2lpIiwiaHR0cF9tYXNrIjp0cnVlLCJodHRwX21hc2tfbW9kZSI6IndzIiwicGF0aF9yb290IjoiY29udHJhY3QiLCJiYXNlX2NvbmZpZyI6eyJwdXNoX2ludGVydmFsIjo0MSwicHVsbF9pbnRlcnZhbCI6MzEsIm5vZGVfcmVwb3J0X21pbl90cmFmZmljIjo3LCJkZXZpY2Vfb25saW5lX21pbl90cmFmZmljIjozfX0=",
@@ -90,12 +90,12 @@
         "users_json": {
             "body": "eyJ1c2VycyI6W3siaWQiOjEsInV1aWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJzcGVlZF9saW1pdCI6MjMsImRldmljZV9saW1pdCI6Mn1dfQ==",
             "content_type": "application/json",
-            "etag": "\"d1cbbe699514f27c14076690a60f1041730bb1eb\""
+            "etag": "\"f1fc2f64878d51a5e3ea06b5edbce88558570d47\""
         },
         "users_msgpack": {
             "body": "gaV1c2Vyc5GEomlkAaR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTWrc3BlZWRfbGltaXQXrGRldmljZV9saW1pdAI=",
             "content_type": "application/x-msgpack",
-            "etag": "\"b22a835e4558b3b7b949674c839dcd9ec1d01067\""
+            "etag": "\"f1fc2f64878d51a5e3ea06b5edbce88558570d47\""
         },
         "alive_empty": {
             "body": "eyJhbGl2ZSI6e319",
@@ -110,12 +110,12 @@
         "users_empty_json": {
             "body": "eyJ1c2VycyI6W119",
             "content_type": "application/json",
-            "etag": "\"d5b97fc9bb3ca5868bc163d509dd2605101d05a6\""
+            "etag": "\"da39a3ee5e6b4b0d3255bfef95601890afd80709\""
         },
         "users_empty_msgpack": {
             "body": "gaV1c2Vyc5A=",
             "content_type": "application/x-msgpack",
-            "etag": "\"02ad16f682db9d3208e91d70ac0ec4fce6cd4021\""
+            "etag": "\"da39a3ee5e6b4b0d3255bfef95601890afd80709\""
         }
     }
 }

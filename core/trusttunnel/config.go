@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"maps"
 	"net"
 	"net/mail"
 	"net/netip"
@@ -84,7 +85,7 @@ func (t *TrustTunnel) generateConfig(dir string, p *panel.TrustTunnelNode, metri
 		}
 		return fmt.Errorf("wizard failed: %w", err)
 	}
-	if err := setHostCertificate(filepath.Join(dir, "hosts.toml"), p.Hostname, snapshot.certPath, snapshot.keyPath); err != nil {
+	if err := setHostCertificate(filepath.Join(dir, "hosts.toml"), p.Hostname, p.AllowedSNI, snapshot.certPath, snapshot.keyPath); err != nil {
 		return err
 	}
 	// The wizard's own self-signed pair (its DEFAULT_CERTIFICATE_FOLDER, relative
@@ -211,7 +212,12 @@ const wizardCertificateDir = "certs"
 // setting it generated. The host's name must be the panel's: the native
 // demultiplexer selects a host by that name or its allowed_sni, and the wizard
 // derives it from a certificate subject rather than the requested hostname.
-func setHostCertificate(path, hostname, certPath, keyPath string) error {
+//
+// It refuses a TLS name that belongs to no host, so each of the others that
+// subscribers present gets a copy of the host. In allowed_sni, a name right
+// below the hostname would not work: the endpoint takes its first label for
+// credentials.
+func setHostCertificate(path, hostname string, others []string, certPath, keyPath string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read generated hosts.toml: %w", err)
@@ -229,6 +235,19 @@ func setHostCertificate(path, hostname, certPath, keyPath string) error {
 		return fmt.Errorf("wizard generated an invalid main TLS host")
 	}
 	host["hostname"], host["cert_chain_path"], host["private_key_path"] = hostname, certPath, keyPath
+	known := map[string]bool{"": true, hostname: true}
+	for _, name := range others {
+		if known[name] || hasControl(name) {
+			continue
+		}
+		known[name] = true
+		other := maps.Clone(host)
+		other["hostname"] = name
+		// One name, one host.
+		delete(other, "allowed_sni")
+		hosts = append(hosts, other)
+	}
+	settings["main_hosts"] = hosts
 	raw, err = toml.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("encode generated hosts.toml")

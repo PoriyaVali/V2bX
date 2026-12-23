@@ -145,10 +145,11 @@ func TestCertificateSnapshotsKeepValidTLSAcrossPartialProvidedRotation(t *testin
 	if err := c.refresh(time.Now(), publish); err != nil || publishes != 1 {
 		t.Fatalf("valid provided renewal was not published: %v, publishes=%d", err, publishes)
 	}
-	settings, host, err := certificateHostSettings(filepath.Join(dir, "hosts.toml"))
+	settings, hosts, err := certificateHostSettings(filepath.Join(dir, "hosts.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	host := hosts[0]
 	if host["cert_chain_path"] == initial.certPath || host["private_key_path"] == initial.keyPath || host["hostname"] != p.Hostname {
 		t.Fatal("provided renewal did not install the new hostname-matched snapshot")
 	}
@@ -338,10 +339,11 @@ func TestSharedSelfCertificateRenewsAndReusesLocalPair(t *testing.T) {
 	if err := c.refresh(time.Now(), func(commit func() error) error { return commit() }); err != nil {
 		t.Fatal(err)
 	}
-	_, host, err := certificateHostSettings(filepath.Join(c.dir, "hosts.toml"))
+	_, hosts, err := certificateHostSettings(filepath.Join(c.dir, "hosts.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	host := hosts[0]
 	if host["cert_chain_path"] == initial.certPath {
 		t.Fatal("shared self-certificate manager did not rotate a near-expiry pair")
 	}

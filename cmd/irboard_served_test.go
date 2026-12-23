@@ -96,10 +96,11 @@ var servedWithout = map[string][]string{
 	"singbox": {"vless/kcp", "vless/xhttp-reality", "vless/xhttp-tls-padding", "vless/tcp-reality-encryption", "vmess/kcp", "vmess/xhttp"},
 }
 
-// mihomoOnly are the node types only the Mihomo core serves and only Clash
-// Meta clients reach: sing-box has none of them as Irboard runs them, and
-// they have no share link Xray imports.
-var mihomoOnly = map[string]bool{"http": true, "socks5": true, "mieru": true, "shadowquic": true, "sudoku": true, "snell": true}
+// mihomoOnly are the node types only the Mihomo core serves (TrustTunnel's own
+// core runs a program this test does not have) and only Clash Meta clients
+// reach: sing-box has none of them as Irboard runs them, and they have no
+// share link Xray imports.
+var mihomoOnly = map[string]bool{"http": true, "socks5": true, "mieru": true, "shadowquic": true, "sudoku": true, "snell": true, "trusttunnel": true}
 
 // servedDatagramBound are the nodes whose UDP rides QUIC datagrams unsplit,
 // as ShadowQUIC's does unless the node sets UDP over streams: a QUIC-sized
@@ -251,12 +252,14 @@ func TestIrboardServedNodesOnEveryCore(t *testing.T) {
 
 // servedUDPKinds are a node of each way the node types carry UDP: XUDP for
 // VLESS (with and without Vision) and VMess, Trojan's, Shadowsocks' and
-// Shadowsocks 2022's, Hysteria's, Hysteria2's, TUIC's and AnyTLS's UDP over
-// TCP. The transport under them does not change how a core relays UDP.
+// Shadowsocks 2022's, Hysteria's, Hysteria2's, TUIC's, AnyTLS's UDP over TCP
+// and TrustTunnel's one stream for every flow. The transport under them does
+// not change how a core relays UDP.
 var servedUDPKinds = []string{
 	"vless/tcp-tls", "vless/tcp-reality-vision", "vmess/tcp", "trojan/tcp",
 	"shadowsocks/aes-128-gcm", "shadowsocks/2022-blake3-aes-128-gcm",
 	"hysteria/v1", "hysteria2/plain", "tuic/bbr", "anytls/tls",
+	"trusttunnel/http2", "trusttunnel/http3-custom-sni",
 	// The Mihomo core's own: SOCKS5's UDP association, Mieru's, ShadowQUIC's
 	// over datagrams and over streams, Sudoku's and Snell's UDP over TCP.
 	"socks5/plain", "mieru/tcp", "shadowquic/default", "shadowquic/udp-over-stream",
@@ -529,7 +532,8 @@ func servedPort(t *testing.T) int {
 
 type servedCert struct{ file, key, sha256 string }
 
-// servedCertificate is a self-signed certificate for the node's host.
+// servedCertificate is a certificate for the node's host, which programs the
+// test starts trust.
 func servedCertificate(t *testing.T) servedCert {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -557,6 +561,7 @@ func servedCertificate(t *testing.T) servedCert {
 	if err := os.WriteFile(c.key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("SSL_CERT_FILE", c.file)
 	sum := sha256.Sum256(der)
 	c.sha256 = hex.EncodeToString(sum[:])
 	return c
@@ -699,13 +704,16 @@ func buildMihomoClient(t *testing.T) string {
 	return path
 }
 
-// clashProfile is the Clash Meta proxy, pointed at the test node and trusting
-// its certificate, in a file for the mihomo client.
+// clashProfile is the Clash Meta proxy, pointed at the test node, in a file for
+// the mihomo client. The client checks the node's certificate as the proxy
+// tells it to, and trusts servedCertificate as it would a public one.
 func clashProfile(t *testing.T, proxy map[string]any, port int) string {
 	t.Helper()
 	p := clone(proxy)
 	p["server"], p["port"] = "127.0.0.1", port
-	if _, ok := p["skip-cert-verify"]; ok || p["tls"] == true {
+	// Without a name of its own, a proxy checks the certificate for its server,
+	// which is an address here.
+	if p["tls"] == true && p["sni"] == nil && p["servername"] == nil {
 		p["skip-cert-verify"] = true
 	}
 	// ShadowTLS verifies the certificate of the site it borrows.

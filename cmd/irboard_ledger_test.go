@@ -795,6 +795,10 @@ var ledgerCases = []struct{ node, core string }{
 	{"mieru/tcp", "mihomo"},
 	{"shadowquic/default", "mihomo"},
 	{"sudoku/default", "mihomo"},
+	// TrustTunnel's tunnels are requests on one connection, and its UDP is a
+	// single stream.
+	{"trusttunnel/http2", "mihomo"},
+	{"trusttunnel/http3-custom-sni", "mihomo"},
 }
 
 // TestIrboardServedNodesBillCutOffAndLimit holds each of ledgerCases to what

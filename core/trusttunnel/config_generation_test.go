@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -514,6 +515,65 @@ func TestGenerateConfig_ProvidedRejectsWrongCertificateBeforeWizard(t *testing.T
 	}
 }
 
+// The endpoint closes a connection that names a host it does not know, so what
+// the panel has subscribers present has to be there, below the node's own
+// hostname as well, and to follow it when the certificate is renewed.
+func TestGenerateConfig_EveryNameSubscribersPresentIsAHost(t *testing.T) {
+	tt := configWizardFixture(t)
+	p := validConfigParams()
+	p.AllowedSNI = []string{"www.endpoint.example.test", "front.example.test", "", p.Hostname, "front.example.test", "bad\nname"}
+	want := []string{p.Hostname, "www.endpoint.example.test", "front.example.test"}
+	dir := t.TempDir()
+	if err := tt.generateConfig(dir, p, 9191, nil); err != nil {
+		t.Fatal(err)
+	}
+	check := func(certPath string) (string, []byte) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "hosts.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, hosts, err := certificateHostSettings(filepath.Join(dir, "hosts.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for i, host := range hosts {
+			names = append(names, host["hostname"].(string))
+			if host["cert_chain_path"] != hosts[0]["cert_chain_path"] || host["private_key_path"] != hosts[0]["private_key_path"] || host["cert_chain_path"] == certPath || host["future_setting"] != "retain main setting" {
+				t.Fatalf("host %d: %v", i, host)
+			}
+			if _, has := host["allowed_sni"]; has != (i == 0) {
+				t.Fatalf("one name belongs to two hosts: %v", hosts)
+			}
+		}
+		if !slices.Equal(names, want) {
+			t.Fatalf("hosts %q, want %q", names, want)
+		}
+		return hosts[0]["cert_chain_path"].(string), raw
+	}
+	first, before := check("")
+	c, err := tt.newCertificateLifecycle(dir, p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(commit func() error) error { return commit() }
+	if err := c.refresh(time.Now(), publish); err != nil {
+		t.Fatal(err)
+	}
+	if _, after := check(""); string(after) != string(before) {
+		t.Fatal("an unchanged certificate was published again")
+	}
+	cert, key := endpointCertificatePEM(t, p.Hostname, time.Now().Add(-time.Hour), time.Now().Add(90*24*time.Hour))
+	if err := writeEndpointSource(c.config, cert, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.refresh(time.Now(), publish); err != nil {
+		t.Fatal(err)
+	}
+	check(first)
+}
+
 func TestSetHostCertificate_RejectsUnexpectedNativeShape(t *testing.T) {
 	for _, raw := range []string{
 		"secret-value = [invalid-private-marker",
@@ -524,7 +584,7 @@ func TestSetHostCertificate_RejectsUnexpectedNativeShape(t *testing.T) {
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := setHostCertificate(path, "endpoint.example.test", "/snapshot/cert.pem", "/snapshot/key.pem"); err == nil || strings.Contains(err.Error(), "private-marker") {
+		if err := setHostCertificate(path, "endpoint.example.test", nil, "/snapshot/cert.pem", "/snapshot/key.pem"); err == nil || strings.Contains(err.Error(), "private-marker") {
 			t.Fatalf("unexpected unsafe-hosts validation result: %v", err)
 		}
 		got, err := os.ReadFile(path)

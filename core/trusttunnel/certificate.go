@@ -250,14 +250,19 @@ func (c *certificateLifecycle) refresh(now time.Time, publish func(func() error)
 		return err
 	}
 	path := filepath.Join(c.dir, "hosts.toml")
-	settings, host, err := certificateHostSettings(path)
+	settings, hosts, err := certificateHostSettings(path)
 	if err != nil {
 		return err
 	}
-	if host["cert_chain_path"] == snapshot.certPath && host["private_key_path"] == snapshot.keyPath && host["hostname"] == c.hostname && !c.pendingPublish {
+	current := hosts[0]["hostname"] == c.hostname && !c.pendingPublish
+	hosts[0]["hostname"] = c.hostname
+	for _, host := range hosts {
+		current = current && host["cert_chain_path"] == snapshot.certPath && host["private_key_path"] == snapshot.keyPath
+		host["cert_chain_path"], host["private_key_path"] = snapshot.certPath, snapshot.keyPath
+	}
+	if current {
 		return nil
 	}
-	host["cert_chain_path"], host["private_key_path"], host["hostname"] = snapshot.certPath, snapshot.keyPath, c.hostname
 	raw, err := toml.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("encode renewed endpoint TLS settings")
@@ -267,7 +272,9 @@ func (c *certificateLifecycle) refresh(now time.Time, publish func(func() error)
 	return err
 }
 
-func certificateHostSettings(path string) (map[string]any, map[string]any, error) {
+// certificateHostSettings reads the hosts that setHostCertificate wrote, which
+// share one certificate: the first is the node's hostname.
+func certificateHostSettings(path string) (map[string]any, []map[string]any, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read endpoint TLS settings")
@@ -276,13 +283,17 @@ func certificateHostSettings(path string) (map[string]any, map[string]any, error
 	if err := toml.Unmarshal(raw, &settings); err != nil {
 		return nil, nil, fmt.Errorf("endpoint TLS settings must be valid TOML")
 	}
-	hosts, ok := settings["main_hosts"].([]any)
-	if !ok || len(hosts) != 1 {
-		return nil, nil, fmt.Errorf("endpoint TLS settings require exactly one main host")
+	list, ok := settings["main_hosts"].([]any)
+	if !ok || len(list) == 0 {
+		return nil, nil, fmt.Errorf("endpoint TLS settings require a main host")
 	}
-	host, ok := hosts[0].(map[string]any)
-	if !ok {
-		return nil, nil, fmt.Errorf("invalid endpoint TLS host")
+	hosts := make([]map[string]any, 0, len(list))
+	for _, entry := range list {
+		host, ok := entry.(map[string]any)
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid endpoint TLS host")
+		}
+		hosts = append(hosts, host)
 	}
-	return settings, host, nil
+	return settings, hosts, nil
 }

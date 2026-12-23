@@ -5,9 +5,9 @@
             "node_type": "vless",
             "node_id": 1,
             "config": {
-                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6InRjcCIsIm5ldHdvcmtTZXR0aW5ncyI6bnVsbCwidGxzIjoyLCJmbG93IjoieHRscy1ycHJ4LXZpc2lvbiIsInRsc19zZXR0aW5ncyI6eyJzZXJ2ZXJfbmFtZSI6ImNvdmVyLmV4YW1wbGUudGVzdCIsInNlcnZlcl9wb3J0IjoiNDQzIiwicHVibGljX2tleSI6IkdSTjVLNlBpa2pYRUV2V1hNSkJyV2pxZThPZUNiR1gzUXFBZFplbzNjV0EiLCJwcml2YXRlX2tleSI6IkhXN0JjUHc3Q09CMVhGOGE4dUQ4Zm1DdGJFb3NFVFBkZzBSSFNZNkpObmMiLCJzaG9ydF9pZCI6IjQ1YTI1N2IyIn0sImVuY3J5cHRpb24iOm51bGwsImVuY3J5cHRpb25fc2V0dGluZ3MiOm51bGwsImhvc3QiOiJub2RlLmV4YW1wbGUudGVzdCIsImJhc2VfY29uZmlnIjp7InB1c2hfaW50ZXJ2YWwiOjYwLCJwdWxsX2ludGVydmFsIjo2MCwibm9kZV9yZXBvcnRfbWluX3RyYWZmaWMiOjAsImRldmljZV9vbmxpbmVfbWluX3RyYWZmaWMiOjB9fQ==",
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6InRjcCIsIm5ldHdvcmtTZXR0aW5ncyI6bnVsbCwidGxzIjoyLCJmbG93IjoieHRscy1ycHJ4LXZpc2lvbiIsInRsc19zZXR0aW5ncyI6eyJzZXJ2ZXJfbmFtZSI6ImNvdmVyLmV4YW1wbGUudGVzdCIsInNlcnZlcl9wb3J0IjoiNDQzIiwicHVibGljX2tleSI6IkZNZ09GU292ZWFDSkQwblhqWm1VNlJza0Nkay1oLUozSFdJamJ4alBEbVUiLCJwcml2YXRlX2tleSI6IjF4b3NJb2MtWnJfOVlwMl9HTEgtWlZJY1pFSEYycWhWSHZDWnZuN0p4cnMiLCJzaG9ydF9pZCI6Ijk2MDdlYjRjIn0sImVuY3J5cHRpb24iOm51bGwsImVuY3J5cHRpb25fc2V0dGluZ3MiOm51bGwsImhvc3QiOiJub2RlLmV4YW1wbGUudGVzdCIsImJhc2VfY29uZmlnIjp7InB1c2hfaW50ZXJ2YWwiOjYwLCJwdWxsX2ludGVydmFsIjo2MCwibm9kZV9yZXBvcnRfbWluX3RyYWZmaWMiOjAsImRldmljZV9vbmxpbmVfbWluX3RyYWZmaWMiOjB9fQ==",
                 "content_type": "application/json",
-                "etag": "\"8a68d370e6cbc706c5f5cd2b59158729c8febb49\""
+                "etag": "\"9230b9271bab388f288f5cefc79345b6624eadce\""
             },
             "clash": {
                 "name": "vless/tcp-reality-vision",
@@ -22,8 +22,8 @@
                 "client-fingerprint": "chrome",
                 "servername": "cover.example.test",
                 "reality-opts": {
-                    "public-key": "GRN5K6PikjXEEvWXMJBrWjqe8OeCbGX3QqAdZeo3cWA",
-                    "short-id": "45a257b2"
+                    "public-key": "FMgOFSoveaCJD0nXjZmU6RskCdk-h-J3HWIjbxjPDmU",
+                    "short-id": "9607eb4c"
                 }
             },
             "singbox": {
@@ -41,8 +41,8 @@
                     "server_name": "cover.example.test",
                     "reality": {
                         "enabled": true,
-                        "public_key": "GRN5K6PikjXEEvWXMJBrWjqe8OeCbGX3QqAdZeo3cWA",
-                        "short_id": "45a257b2"
+                        "public_key": "FMgOFSoveaCJD0nXjZmU6RskCdk-h-J3HWIjbxjPDmU",
+                        "short_id": "9607eb4c"
                     },
                     "utls": {
                         "enabled": true,
@@ -50,11 +50,11 @@
                     }
                 }
             },
-            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20001?type=tcp&encryption=none&host=&path=&headerType=none&quicSecurity=none&serviceName=&security=reality&flow=xtls-rprx-vision&fp=chrome&insecure=0&sni=cover.example.test&pbk=GRN5K6PikjXEEvWXMJBrWjqe8OeCbGX3QqAdZeo3cWA&sid=45a257b2#vless%2Ftcp-reality-vision",
+            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20001?type=tcp&encryption=none&host=&path=&headerType=none&quicSecurity=none&serviceName=&security=reality&flow=xtls-rprx-vision&fp=chrome&insecure=0&sni=cover.example.test&pbk=FMgOFSoveaCJD0nXjZmU6RskCdk-h-J3HWIjbxjPDmU&sid=9607eb4c#vless%2Ftcp-reality-vision",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/tcp-tls": {
@@ -100,7 +100,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/tcp-tls-vision": {
@@ -147,7 +147,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/ws-tls": {
@@ -211,7 +211,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/ws-none": {
@@ -261,16 +261,16 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/grpc-reality": {
             "node_type": "vless",
             "node_id": 6,
             "config": {
-                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6ImdycGMiLCJuZXR3b3JrU2V0dGluZ3MiOnsic2VydmljZU5hbWUiOiJHdW5TZXJ2aWNlIn0sInRscyI6MiwiZmxvdyI6bnVsbCwidGxzX3NldHRpbmdzIjp7InNlcnZlcl9uYW1lIjoiY292ZXIuZXhhbXBsZS50ZXN0Iiwic2VydmVyX3BvcnQiOiI0NDMiLCJwdWJsaWNfa2V5IjoiUWZaWF8zbmZLTjVEYU5KX29KMTF6ZkVPNnV4YUhGZ0RVcjRreUJ2YTdROCIsInByaXZhdGVfa2V5IjoiYld2WHl5eGxBU05CZXptSEhHdlpZMlNJYmtGSGY3TTVFZjFxMWwzS0xVZyIsInNob3J0X2lkIjoiYTcwOGEwM2YifSwiZW5jcnlwdGlvbiI6bnVsbCwiZW5jcnlwdGlvbl9zZXR0aW5ncyI6bnVsbCwiaG9zdCI6Im5vZGUuZXhhbXBsZS50ZXN0IiwiYmFzZV9jb25maWciOnsicHVzaF9pbnRlcnZhbCI6NjAsInB1bGxfaW50ZXJ2YWwiOjYwLCJub2RlX3JlcG9ydF9taW5fdHJhZmZpYyI6MCwiZGV2aWNlX29ubGluZV9taW5fdHJhZmZpYyI6MH19",
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6ImdycGMiLCJuZXR3b3JrU2V0dGluZ3MiOnsic2VydmljZU5hbWUiOiJHdW5TZXJ2aWNlIn0sInRscyI6MiwiZmxvdyI6bnVsbCwidGxzX3NldHRpbmdzIjp7InNlcnZlcl9uYW1lIjoiY292ZXIuZXhhbXBsZS50ZXN0Iiwic2VydmVyX3BvcnQiOiI0NDMiLCJwdWJsaWNfa2V5IjoiNzZCUDRCQ1lQZDlhSl9ydmlNMzZ0M3Q1ZUVqU2ZkWmdLemlNbzBWVDUzNCIsInByaXZhdGVfa2V5IjoiT2R2d2tIY0FmLTF2bmRnZERuVTh3aGNTbXhIZkJYWVVxOVBiUVByenVkZyIsInNob3J0X2lkIjoiYjI5MzM2ZTgifSwiZW5jcnlwdGlvbiI6bnVsbCwiZW5jcnlwdGlvbl9zZXR0aW5ncyI6bnVsbCwiaG9zdCI6Im5vZGUuZXhhbXBsZS50ZXN0IiwiYmFzZV9jb25maWciOnsicHVzaF9pbnRlcnZhbCI6NjAsInB1bGxfaW50ZXJ2YWwiOjYwLCJub2RlX3JlcG9ydF9taW5fdHJhZmZpYyI6MCwiZGV2aWNlX29ubGluZV9taW5fdHJhZmZpYyI6MH19",
                 "content_type": "application/json",
-                "etag": "\"a5d12eb980ec6cedea3dceba404bd598cd3a917b\""
+                "etag": "\"cc423109d84c0fabceef32c6a292846ba3e25561\""
             },
             "clash": {
                 "name": "vless/grpc-reality",
@@ -284,8 +284,8 @@
                 "client-fingerprint": "chrome",
                 "servername": "cover.example.test",
                 "reality-opts": {
-                    "public-key": "QfZX_3nfKN5DaNJ_oJ11zfEO6uxaHFgDUr4kyBva7Q8",
-                    "short-id": "a708a03f"
+                    "public-key": "76BP4BCYPd9aJ_rviM36t3t5eEjSfdZgKziMo0VT534",
+                    "short-id": "b29336e8"
                 },
                 "network": "grpc",
                 "grpc-opts": {
@@ -307,8 +307,8 @@
                     "server_name": "cover.example.test",
                     "reality": {
                         "enabled": true,
-                        "public_key": "QfZX_3nfKN5DaNJ_oJ11zfEO6uxaHFgDUr4kyBva7Q8",
-                        "short_id": "a708a03f"
+                        "public_key": "76BP4BCYPd9aJ_rviM36t3t5eEjSfdZgKziMo0VT534",
+                        "short_id": "b29336e8"
                     },
                     "utls": {
                         "enabled": true,
@@ -320,11 +320,11 @@
                     "service_name": "GunService"
                 }
             },
-            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20006?type=grpc&encryption=none&host=&path=&headerType=none&quicSecurity=none&serviceName=GunService&security=reality&fp=chrome&insecure=0&sni=cover.example.test&pbk=QfZX_3nfKN5DaNJ_oJ11zfEO6uxaHFgDUr4kyBva7Q8&sid=a708a03f#vless%2Fgrpc-reality",
+            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20006?type=grpc&encryption=none&host=&path=&headerType=none&quicSecurity=none&serviceName=GunService&security=reality&fp=chrome&insecure=0&sni=cover.example.test&pbk=76BP4BCYPd9aJ_rviM36t3t5eEjSfdZgKziMo0VT534&sid=b29336e8#vless%2Fgrpc-reality",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/grpc-tls": {
@@ -378,7 +378,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/httpupgrade-tls": {
@@ -437,16 +437,16 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/xhttp-reality": {
             "node_type": "vless",
             "node_id": 9,
             "config": {
-                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6InhodHRwIiwibmV0d29ya1NldHRpbmdzIjp7InBhdGgiOiJcL3hoIiwiaG9zdCI6bnVsbCwibW9kZSI6ImF1dG8ifSwidGxzIjoyLCJmbG93IjpudWxsLCJ0bHNfc2V0dGluZ3MiOnsic2VydmVyX25hbWUiOiJjb3Zlci5leGFtcGxlLnRlc3QiLCJzZXJ2ZXJfcG9ydCI6IjQ0MyIsInB1YmxpY19rZXkiOiJhNUFic3FvSjE3NlZGRjVoX1lqTFFJOEIta3kxb25IdDUxTUZ2RzktdW5jIiwicHJpdmF0ZV9rZXkiOiJuOFFPM3ZIallnVjBTMDk2Tzc2cVY0WkJsVWstMER2WDRmOTF6R2NlUVE0Iiwic2hvcnRfaWQiOiJhNzg4MzdhYiJ9LCJlbmNyeXB0aW9uIjpudWxsLCJlbmNyeXB0aW9uX3NldHRpbmdzIjpudWxsLCJob3N0Ijoibm9kZS5leGFtcGxlLnRlc3QiLCJiYXNlX2NvbmZpZyI6eyJwdXNoX2ludGVydmFsIjo2MCwicHVsbF9pbnRlcnZhbCI6NjAsIm5vZGVfcmVwb3J0X21pbl90cmFmZmljIjowLCJkZXZpY2Vfb25saW5lX21pbl90cmFmZmljIjowfX0=",
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6InhodHRwIiwibmV0d29ya1NldHRpbmdzIjp7InBhdGgiOiJcL3hoIiwiaG9zdCI6bnVsbCwibW9kZSI6ImF1dG8ifSwidGxzIjoyLCJmbG93IjpudWxsLCJ0bHNfc2V0dGluZ3MiOnsic2VydmVyX25hbWUiOiJjb3Zlci5leGFtcGxlLnRlc3QiLCJzZXJ2ZXJfcG9ydCI6IjQ0MyIsInB1YmxpY19rZXkiOiJGRHJaTzV2VFo1VUxqakpfNVo2OTI1bVdPN2NTa2pBVExDVzN3b0JkNEhrIiwicHJpdmF0ZV9rZXkiOiJWNWgtbTFDc2dKZDdJU29HSFM2d05tSFc0dVctLWJSRHBlVEw0TTZ5SGE0Iiwic2hvcnRfaWQiOiIwN2VmODk5NSJ9LCJlbmNyeXB0aW9uIjpudWxsLCJlbmNyeXB0aW9uX3NldHRpbmdzIjpudWxsLCJob3N0Ijoibm9kZS5leGFtcGxlLnRlc3QiLCJiYXNlX2NvbmZpZyI6eyJwdXNoX2ludGVydmFsIjo2MCwicHVsbF9pbnRlcnZhbCI6NjAsIm5vZGVfcmVwb3J0X21pbl90cmFmZmljIjowLCJkZXZpY2Vfb25saW5lX21pbl90cmFmZmljIjowfX0=",
                 "content_type": "application/json",
-                "etag": "\"915d490c47d59210c9e38fd5cb717c7ccdf1975a\""
+                "etag": "\"db96139da3639c34747a63f95e33d986811caa00\""
             },
             "clash": {
                 "name": "vless/xhttp-reality",
@@ -460,8 +460,8 @@
                 "client-fingerprint": "chrome",
                 "servername": "cover.example.test",
                 "reality-opts": {
-                    "public-key": "a5AbsqoJ176VFF5h_YjLQI8B-ky1onHt51MFvG9-unc",
-                    "short-id": "a78837ab"
+                    "public-key": "FDrZO5vTZ5ULjjJ_5Z6925mWO7cSkjATLCW3woBd4Hk",
+                    "short-id": "07ef8995"
                 },
                 "network": "xhttp",
                 "xhttp-opts": {
@@ -470,11 +470,11 @@
                 }
             },
             "singbox": null,
-            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20009?type=xhttp&encryption=none&host=&path=%2Fxh&headerType=none&quicSecurity=none&serviceName=&security=reality&fp=chrome&insecure=0&sni=cover.example.test&pbk=a5AbsqoJ176VFF5h_YjLQI8B-ky1onHt51MFvG9-unc&sid=a78837ab&mode=auto#vless%2Fxhttp-reality",
+            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20009?type=xhttp&encryption=none&host=&path=%2Fxh&headerType=none&quicSecurity=none&serviceName=&security=reality&fp=chrome&insecure=0&sni=cover.example.test&pbk=FDrZO5vTZ5ULjjJ_5Z6925mWO7cSkjATLCW3woBd4Hk&sid=07ef8995&mode=auto#vless%2Fxhttp-reality",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/xhttp-tls-padding": {
@@ -514,16 +514,16 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/tcp-reality-encryption": {
             "node_type": "vless",
             "node_id": 11,
             "config": {
-                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6InRjcCIsIm5ldHdvcmtTZXR0aW5ncyI6bnVsbCwidGxzIjoyLCJmbG93IjpudWxsLCJ0bHNfc2V0dGluZ3MiOnsic2VydmVyX25hbWUiOiJjb3Zlci5leGFtcGxlLnRlc3QiLCJzZXJ2ZXJfcG9ydCI6IjQ0MyIsInB1YmxpY19rZXkiOiJBMm92eVpMbkJvb3RQZ29GaE5IRFdrYjhkcE1HeHdjMTZZZG83bHFzVVhrIiwicHJpdmF0ZV9rZXkiOiIwMTNuLUZzVjkwOTNyN09PMkdzSG1IYUJDNUZOYV9jSmlabnhqaG5ieGM4Iiwic2hvcnRfaWQiOiI5YjdjMGYzOCJ9LCJlbmNyeXB0aW9uIjoibWxrZW03Njh4MjU1MTlwbHVzIiwiZW5jcnlwdGlvbl9zZXR0aW5ncyI6eyJtb2RlIjoibmF0aXZlIiwicnR0IjoiMXJ0dCIsInRpY2tldCI6IjBzIiwicHJpdmF0ZV9rZXkiOiJzYzBjR3Y3UFBETDVBVmMyVFdKNE4zS003WlVZRGs2bEI2Wll0dE1rSTBrIiwicGFzc3dvcmQiOiIxMzhYUkVkY2tWa0JuWmRlbllGV2pQVVlleHFYd19lSHBZaHVZNGRqVG4wIn0sImhvc3QiOiJub2RlLmV4YW1wbGUudGVzdCIsImJhc2VfY29uZmlnIjp7InB1c2hfaW50ZXJ2YWwiOjYwLCJwdWxsX2ludGVydmFsIjo2MCwibm9kZV9yZXBvcnRfbWluX3RyYWZmaWMiOjAsImRldmljZV9vbmxpbmVfbWluX3RyYWZmaWMiOjB9fQ==",
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywibmV0d29yayI6InRjcCIsIm5ldHdvcmtTZXR0aW5ncyI6bnVsbCwidGxzIjoyLCJmbG93IjpudWxsLCJ0bHNfc2V0dGluZ3MiOnsic2VydmVyX25hbWUiOiJjb3Zlci5leGFtcGxlLnRlc3QiLCJzZXJ2ZXJfcG9ydCI6IjQ0MyIsInB1YmxpY19rZXkiOiIxQTF4VXBzQlVNelVZb21tY2o5Y0VMVnV3Wk5oT0ptaUszZUhRM3BJcXpFIiwicHJpdmF0ZV9rZXkiOiJRU19SanlKNWd1LUc0OHc1Z28zaUg2dGFlX3ZNTHRZMk92Y1l3N0ZlQjhnIiwic2hvcnRfaWQiOiIyMTk1MmM1NCJ9LCJlbmNyeXB0aW9uIjoibWxrZW03Njh4MjU1MTlwbHVzIiwiZW5jcnlwdGlvbl9zZXR0aW5ncyI6eyJtb2RlIjoibmF0aXZlIiwicnR0IjoiMXJ0dCIsInRpY2tldCI6IjBzIiwicHJpdmF0ZV9rZXkiOiJvanhDM0hNTjlGOVI4Vl9UUlhsRFQyYXpYVkdBd0ZMa2VfbEJON2tsMEVrIiwicGFzc3dvcmQiOiJaeXVPZUJSVmpzRVAzYldaN25HM05UdXNmdkpoVVdCQmtWSGZURWZSTGxrIn0sImhvc3QiOiJub2RlLmV4YW1wbGUudGVzdCIsImJhc2VfY29uZmlnIjp7InB1c2hfaW50ZXJ2YWwiOjYwLCJwdWxsX2ludGVydmFsIjo2MCwibm9kZV9yZXBvcnRfbWluX3RyYWZmaWMiOjAsImRldmljZV9vbmxpbmVfbWluX3RyYWZmaWMiOjB9fQ==",
                 "content_type": "application/json",
-                "etag": "\"f8071a1ec5f987b4b9f5a0dcd60ecdc40136e478\""
+                "etag": "\"35a07ccd8c5b520f8e4718865bb42e03dcf04771\""
             },
             "clash": {
                 "name": "vless/tcp-reality-encryption",
@@ -537,17 +537,17 @@
                 "client-fingerprint": "chrome",
                 "servername": "cover.example.test",
                 "reality-opts": {
-                    "public-key": "A2ovyZLnBootPgoFhNHDWkb8dpMGxwc16Ydo7lqsUXk",
-                    "short-id": "9b7c0f38"
+                    "public-key": "1A1xUpsBUMzUYommcj9cELVuwZNhOJmiK3eHQ3pIqzE",
+                    "short-id": "21952c54"
                 },
-                "encryption": "mlkem768x25519plus.native.1rtt.138XREdckVkBnZdenYFWjPUYexqXw_eHpYhuY4djTn0"
+                "encryption": "mlkem768x25519plus.native.1rtt.ZyuOeBRVjsEP3bWZ7nG3NTusfvJhUWBBkVHfTEfRLlk"
             },
             "singbox": null,
-            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20011?type=tcp&encryption=mlkem768x25519plus.native.1rtt.138XREdckVkBnZdenYFWjPUYexqXw_eHpYhuY4djTn0&host=&path=&headerType=none&quicSecurity=none&serviceName=&security=reality&fp=chrome&insecure=0&sni=cover.example.test&pbk=A2ovyZLnBootPgoFhNHDWkb8dpMGxwc16Ydo7lqsUXk&sid=9b7c0f38#vless%2Ftcp-reality-encryption",
+            "link": "vless://11111111-2222-3333-4444-555555555555@node.example.test:20011?type=tcp&encryption=mlkem768x25519plus.native.1rtt.ZyuOeBRVjsEP3bWZ7nG3NTusfvJhUWBBkVHfTEfRLlk&host=&path=&headerType=none&quicSecurity=none&serviceName=&security=reality&fp=chrome&insecure=0&sni=cover.example.test&pbk=1A1xUpsBUMzUYommcj9cELVuwZNhOJmiK3eHQ3pIqzE&sid=21952c54#vless%2Ftcp-reality-encryption",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vless/kcp": {
@@ -564,7 +564,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/tcp": {
@@ -601,7 +601,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/tcp-http": {
@@ -658,7 +658,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/ws": {
@@ -713,7 +713,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/ws-tls": {
@@ -775,7 +775,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/grpc": {
@@ -820,7 +820,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/kcp": {
@@ -837,7 +837,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/httpupgrade": {
@@ -887,7 +887,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "vmess/xhttp": {
@@ -904,7 +904,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "trojan/tcp": {
@@ -942,7 +942,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "trojan/ws": {
@@ -998,7 +998,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "trojan/grpc": {
@@ -1044,7 +1044,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "shadowsocks/aes-128-gcm": {
@@ -1077,7 +1077,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "shadowsocks/chacha20-ietf-poly1305": {
@@ -1110,16 +1110,16 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "shadowsocks/2022-blake3-aes-128-gcm": {
             "node_type": "shadowsocks",
             "node_id": 3,
             "config": {
-                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiY2lwaGVyIjoiMjAyMi1ibGFrZTMtYWVzLTEyOC1nY20iLCJvYmZzIjpudWxsLCJvYmZzX3NldHRpbmdzIjpudWxsLCJzZXJ2ZXJfa2V5IjoiTlRaak9ESXpaRE0zWVdaaU1XSTFNZz09IiwiYmFzZV9jb25maWciOnsicHVzaF9pbnRlcnZhbCI6NjAsInB1bGxfaW50ZXJ2YWwiOjYwLCJub2RlX3JlcG9ydF9taW5fdHJhZmZpYyI6MCwiZGV2aWNlX29ubGluZV9taW5fdHJhZmZpYyI6MH19",
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiY2lwaGVyIjoiMjAyMi1ibGFrZTMtYWVzLTEyOC1nY20iLCJvYmZzIjpudWxsLCJvYmZzX3NldHRpbmdzIjpudWxsLCJzZXJ2ZXJfa2V5IjoiWVdOa1pHVTVZVFU1TlRGbU1tTXlPQT09IiwiYmFzZV9jb25maWciOnsicHVzaF9pbnRlcnZhbCI6NjAsInB1bGxfaW50ZXJ2YWwiOjYwLCJub2RlX3JlcG9ydF9taW5fdHJhZmZpYyI6MCwiZGV2aWNlX29ubGluZV9taW5fdHJhZmZpYyI6MH19",
                 "content_type": "application/json",
-                "etag": "\"2d055193e823cd9bf54ef8b8ce8bf75a5dc69908\""
+                "etag": "\"1ad43a5fd8284c0b17c4cb89ec1a22fcc3b3c16e\""
             },
             "clash": {
                 "name": "shadowsocks/2022-blake3-aes-128-gcm",
@@ -1127,7 +1127,7 @@
                 "server": "node.example.test",
                 "port": 20026,
                 "cipher": "2022-blake3-aes-128-gcm",
-                "password": "NTZjODIzZDM3YWZiMWI1Mg==:MTExMTExMTEtMjIyMi0zMw==",
+                "password": "YWNkZGU5YTU5NTFmMmMyOA==:MTExMTExMTEtMjIyMi0zMw==",
                 "udp": true
             },
             "singbox": {
@@ -1136,23 +1136,23 @@
                 "server": "node.example.test",
                 "server_port": 20026,
                 "method": "2022-blake3-aes-128-gcm",
-                "password": "NTZjODIzZDM3YWZiMWI1Mg==:MTExMTExMTEtMjIyMi0zMw==",
+                "password": "YWNkZGU5YTU5NTFmMmMyOA==:MTExMTExMTEtMjIyMi0zMw==",
                 "domain_resolver": "local"
             },
-            "link": "ss://MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206TlRaak9ESXpaRE0zWVdaaU1XSTFNZz09Ok1URXhNVEV4TVRFdE1qSXlNaTB6TXc9PQ@node.example.test:20026#shadowsocks%2F2022-blake3-aes-128-gcm",
+            "link": "ss://MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206WVdOa1pHVTVZVFU1TlRGbU1tTXlPQT09Ok1URXhNVEV4TVRFdE1qSXlNaTB6TXc9PQ@node.example.test:20026#shadowsocks%2F2022-blake3-aes-128-gcm",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "shadowsocks/2022-blake3-aes-256-gcm": {
             "node_type": "shadowsocks",
             "node_id": 4,
             "config": {
-                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiY2lwaGVyIjoiMjAyMi1ibGFrZTMtYWVzLTI1Ni1nY20iLCJvYmZzIjpudWxsLCJvYmZzX3NldHRpbmdzIjpudWxsLCJzZXJ2ZXJfa2V5IjoiTlRaak9ESXpaRE0zWVdaaU1XSTFNak16Wmpaak1EVTBOek5rWVdFMk0yRT0iLCJiYXNlX2NvbmZpZyI6eyJwdXNoX2ludGVydmFsIjo2MCwicHVsbF9pbnRlcnZhbCI6NjAsIm5vZGVfcmVwb3J0X21pbl90cmFmZmljIjowLCJkZXZpY2Vfb25saW5lX21pbl90cmFmZmljIjowfX0=",
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiY2lwaGVyIjoiMjAyMi1ibGFrZTMtYWVzLTI1Ni1nY20iLCJvYmZzIjpudWxsLCJvYmZzX3NldHRpbmdzIjpudWxsLCJzZXJ2ZXJfa2V5IjoiWVdOa1pHVTVZVFU1TlRGbU1tTXlPRGN5TWpBek9XTXdaV0ZpWlRjNFpXRT0iLCJiYXNlX2NvbmZpZyI6eyJwdXNoX2ludGVydmFsIjo2MCwicHVsbF9pbnRlcnZhbCI6NjAsIm5vZGVfcmVwb3J0X21pbl90cmFmZmljIjowLCJkZXZpY2Vfb25saW5lX21pbl90cmFmZmljIjowfX0=",
                 "content_type": "application/json",
-                "etag": "\"4bd39e0d46201d00aadf889f4a9f5f0065400b7d\""
+                "etag": "\"8c5406551cd98d1313d9ee28310377a174100d98\""
             },
             "clash": {
                 "name": "shadowsocks/2022-blake3-aes-256-gcm",
@@ -1160,7 +1160,7 @@
                 "server": "node.example.test",
                 "port": 20027,
                 "cipher": "2022-blake3-aes-256-gcm",
-                "password": "NTZjODIzZDM3YWZiMWI1MjMzZjZjMDU0NzNkYWE2M2E=:MTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU=",
+                "password": "YWNkZGU5YTU5NTFmMmMyODcyMjAzOWMwZWFiZTc4ZWE=:MTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU=",
                 "udp": true
             },
             "singbox": {
@@ -1169,14 +1169,14 @@
                 "server": "node.example.test",
                 "server_port": 20027,
                 "method": "2022-blake3-aes-256-gcm",
-                "password": "NTZjODIzZDM3YWZiMWI1MjMzZjZjMDU0NzNkYWE2M2E=:MTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU=",
+                "password": "YWNkZGU5YTU5NTFmMmMyODcyMjAzOWMwZWFiZTc4ZWE=:MTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU=",
                 "domain_resolver": "local"
             },
-            "link": "ss://MjAyMi1ibGFrZTMtYWVzLTI1Ni1nY206TlRaak9ESXpaRE0zWVdaaU1XSTFNak16Wmpaak1EVTBOek5rWVdFMk0yRT06TVRFeE1URXhNVEV0TWpJeU1pMHpNek16TFRRME5EUXROVFUxTlRVMU5UVT0@node.example.test:20027#shadowsocks%2F2022-blake3-aes-256-gcm",
+            "link": "ss://MjAyMi1ibGFrZTMtYWVzLTI1Ni1nY206WVdOa1pHVTVZVFU1TlRGbU1tTXlPRGN5TWpBek9XTXdaV0ZpWlRjNFpXRT06TVRFeE1URXhNVEV0TWpJeU1pMHpNek16TFRRME5EUXROVFUxTlRVMU5UVT0@node.example.test:20027#shadowsocks%2F2022-blake3-aes-256-gcm",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "hysteria/v1": {
@@ -1220,7 +1220,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "hysteria2/plain": {
@@ -1258,7 +1258,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "hysteria2/salamander": {
@@ -1302,7 +1302,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "hysteria2/bandwidth": {
@@ -1340,7 +1340,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "tuic/bbr": {
@@ -1393,7 +1393,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "tuic/cubic-0rtt": {
@@ -1446,7 +1446,7 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "anytls/tls": {
@@ -1494,16 +1494,16 @@
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "anytls/reality": {
             "node_type": "anytls",
             "node_id": 2,
             "config": {
-                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0Mywic2VydmVyX25hbWUiOm51bGwsInBhZGRpbmdfc2NoZW1lIjpudWxsLCJ0bHMiOjIsInRsc19zZXR0aW5ncyI6eyJzZXJ2ZXJfbmFtZSI6ImNvdmVyLmV4YW1wbGUudGVzdCIsInNlcnZlcl9wb3J0IjoiNDQzIiwicHVibGljX2tleSI6ImljbUdnN3JFZDlCejJPb2xkVGxsZFNydnhhbHQ1WkNQdG9ZbTctTklVMG8iLCJwcml2YXRlX2tleSI6ImstNnJtOVZDdFpUR09zZ3g3SzlOaVQxRjU1NDJBY0I0aG5xdjFyeGt5emMiLCJzaG9ydF9pZCI6ImQ0ODIyNGYwIn0sImhvc3QiOiJub2RlLmV4YW1wbGUudGVzdCIsImJhc2VfY29uZmlnIjp7InB1c2hfaW50ZXJ2YWwiOjYwLCJwdWxsX2ludGVydmFsIjo2MCwibm9kZV9yZXBvcnRfbWluX3RyYWZmaWMiOjAsImRldmljZV9vbmxpbmVfbWluX3RyYWZmaWMiOjB9fQ==",
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0Mywic2VydmVyX25hbWUiOm51bGwsInBhZGRpbmdfc2NoZW1lIjpudWxsLCJ0bHMiOjIsInRsc19zZXR0aW5ncyI6eyJzZXJ2ZXJfbmFtZSI6ImNvdmVyLmV4YW1wbGUudGVzdCIsInNlcnZlcl9wb3J0IjoiNDQzIiwicHVibGljX2tleSI6IllEUG5yQWFoQVBTNmhlV1VjZEpaenJobGtaMTRGdTEwYmRXZ1IwOFdiRmMiLCJwcml2YXRlX2tleSI6InpTSDBtTVFuSXNmWnVqaHI5dk9pNFFzWVl0UElwVkhMeVRWd0YxakF4SlEiLCJzaG9ydF9pZCI6ImE5N2MzMGIyIn0sImhvc3QiOiJub2RlLmV4YW1wbGUudGVzdCIsImJhc2VfY29uZmlnIjp7InB1c2hfaW50ZXJ2YWwiOjYwLCJwdWxsX2ludGVydmFsIjo2MCwibm9kZV9yZXBvcnRfbWluX3RyYWZmaWMiOjAsImRldmljZV9vbmxpbmVfbWluX3RyYWZmaWMiOjB9fQ==",
                 "content_type": "application/json",
-                "etag": "\"4e192d79da58f1976bdcd7e04c70d8b8a1a87e76\""
+                "etag": "\"fdbd58891ec5ad82c264ab42a59cf3fc3fd8d763\""
             },
             "clash": {
                 "name": "anytls/reality",
@@ -1520,8 +1520,8 @@
                 "sni": "cover.example.test",
                 "skip-cert-verify": false,
                 "reality-opts": {
-                    "public-key": "icmGg7rEd9Bz2OoldTlldSrvxalt5ZCPtoYm7-NIU0o",
-                    "short-id": "d48224f0"
+                    "public-key": "YDPnrAahAPS6heWUcdJZzrhlkZ14Fu10bdWgR08WbFc",
+                    "short-id": "a97c30b2"
                 }
             },
             "singbox": {
@@ -1542,8 +1542,8 @@
                     "server_name": "cover.example.test",
                     "reality": {
                         "enabled": true,
-                        "public_key": "icmGg7rEd9Bz2OoldTlldSrvxalt5ZCPtoYm7-NIU0o",
-                        "short_id": "d48224f0"
+                        "public_key": "YDPnrAahAPS6heWUcdJZzrhlkZ14Fu10bdWgR08WbFc",
+                        "short_id": "a97c30b2"
                     },
                     "utls": {
                         "enabled": true,
@@ -1551,11 +1551,99 @@
                     }
                 }
             },
-            "link": "anytls://11111111-2222-3333-4444-555555555555@node.example.test:20035/?type=tcp&insecure=0&fp=chrome&sni=cover.example.test&security=reality&pbk=icmGg7rEd9Bz2OoldTlldSrvxalt5ZCPtoYm7-NIU0o&sid=d48224f0#anytls%2Freality",
+            "link": "anytls://11111111-2222-3333-4444-555555555555@node.example.test:20035/?type=tcp&insecure=0&fp=chrome&sni=cover.example.test&security=reality&pbk=YDPnrAahAPS6heWUcdJZzrhlkZ14Fu10bdWgR08WbFc&sid=a97c30b2#anytls%2Freality",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
+            }
+        },
+        "trusttunnel/self-signed": {
+            "node_type": "trusttunnel",
+            "node_id": 1,
+            "config": {
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiaG9zdG5hbWUiOiJub2RlLmV4YW1wbGUudGVzdCIsImNlcnRfdHlwZSI6InNlbGYtc2lnbmVkIiwiYWNtZV9lbWFpbCI6bnVsbCwiY2VydF9jaGFpbl9wYXRoIjpudWxsLCJjZXJ0X2tleV9wYXRoIjpudWxsLCJ1cHN0cmVhbV9wcm90b2NvbCI6IiIsImhhc19pcHY2IjpmYWxzZSwiYmFzZV9jb25maWciOnsicHVzaF9pbnRlcnZhbCI6NjAsInB1bGxfaW50ZXJ2YWwiOjYwLCJub2RlX3JlcG9ydF9taW5fdHJhZmZpYyI6MCwiZGV2aWNlX29ubGluZV9taW5fdHJhZmZpYyI6MH19",
+                "content_type": "application/json",
+                "etag": "\"09c1a998f209fab7c442db6ac10a92bb4a3fb757\""
+            },
+            "clash": {
+                "name": "trusttunnel/self-signed",
+                "type": "trusttunnel",
+                "server": "node.example.test",
+                "port": 20036,
+                "username": "11111111-2222-3333-4444-555555555555",
+                "password": "11111111-2222-3333-4444-555555555555",
+                "udp": true,
+                "health-check": true,
+                "sni": "node.example.test",
+                "quic": false,
+                "skip-cert-verify": true
+            },
+            "singbox": null,
+            "link": "tt://?ARFub2RlLmV4YW1wbGUudGVzdAIXbm9kZS5leGFtcGxlLnRlc3Q6MjAwMzYFJDExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NQYkMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1DBd0cnVzdHR1bm5lbC9zZWxmLXNpZ25lZAcBAQQBAA",
+            "users": {
+                "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
+                "content_type": "application/x-msgpack",
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
+            }
+        },
+        "trusttunnel/http2": {
+            "node_type": "trusttunnel",
+            "node_id": 2,
+            "config": {
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiaG9zdG5hbWUiOiJub2RlLmV4YW1wbGUudGVzdCIsImNlcnRfdHlwZSI6ImxldHNlbmNyeXB0IiwiYWNtZV9lbWFpbCI6Im9wZXJhdG9yQGV4YW1wbGUudGVzdCIsImNlcnRfY2hhaW5fcGF0aCI6bnVsbCwiY2VydF9rZXlfcGF0aCI6bnVsbCwidXBzdHJlYW1fcHJvdG9jb2wiOiJodHRwMiIsImhhc19pcHY2IjpmYWxzZSwiYmFzZV9jb25maWciOnsicHVzaF9pbnRlcnZhbCI6NjAsInB1bGxfaW50ZXJ2YWwiOjYwLCJub2RlX3JlcG9ydF9taW5fdHJhZmZpYyI6MCwiZGV2aWNlX29ubGluZV9taW5fdHJhZmZpYyI6MH19",
+                "content_type": "application/json",
+                "etag": "\"0c8848f83805dbe0fd2d88a0746808dabb12fffe\""
+            },
+            "clash": {
+                "name": "trusttunnel/http2",
+                "type": "trusttunnel",
+                "server": "node.example.test",
+                "port": 20037,
+                "username": "11111111-2222-3333-4444-555555555555",
+                "password": "11111111-2222-3333-4444-555555555555",
+                "udp": true,
+                "health-check": true,
+                "sni": "node.example.test",
+                "quic": false,
+                "skip-cert-verify": false
+            },
+            "singbox": null,
+            "link": "tt://?ARFub2RlLmV4YW1wbGUudGVzdAIXbm9kZS5leGFtcGxlLnRlc3Q6MjAwMzcFJDExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NQYkMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1DBF0cnVzdHR1bm5lbC9odHRwMgkBAQQBAA",
+            "users": {
+                "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
+                "content_type": "application/x-msgpack",
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
+            }
+        },
+        "trusttunnel/http3-custom-sni": {
+            "node_type": "trusttunnel",
+            "node_id": 3,
+            "config": {
+                "body": "eyJzZXJ2ZXJfcG9ydCI6MjQ0MywiaG9zdG5hbWUiOiJub2RlLmV4YW1wbGUudGVzdCIsImNlcnRfdHlwZSI6ImxldHNlbmNyeXB0IiwiYWNtZV9lbWFpbCI6Im9wZXJhdG9yQGV4YW1wbGUudGVzdCIsImNlcnRfY2hhaW5fcGF0aCI6bnVsbCwiY2VydF9rZXlfcGF0aCI6bnVsbCwidXBzdHJlYW1fcHJvdG9jb2wiOiJodHRwMyIsImhhc19pcHY2IjpmYWxzZSwiYWxsb3dlZF9zbmkiOlsiZnJvbnQuZXhhbXBsZS50ZXN0Il0sImJhc2VfY29uZmlnIjp7InB1c2hfaW50ZXJ2YWwiOjYwLCJwdWxsX2ludGVydmFsIjo2MCwibm9kZV9yZXBvcnRfbWluX3RyYWZmaWMiOjAsImRldmljZV9vbmxpbmVfbWluX3RyYWZmaWMiOjB9fQ==",
+                "content_type": "application/json",
+                "etag": "\"bf6c56717c0fa4975f4a1e5b06a5c23b5d3dac31\""
+            },
+            "clash": {
+                "name": "trusttunnel/http3-custom-sni",
+                "type": "trusttunnel",
+                "server": "node.example.test",
+                "port": 20038,
+                "username": "11111111-2222-3333-4444-555555555555",
+                "password": "11111111-2222-3333-4444-555555555555",
+                "udp": true,
+                "health-check": true,
+                "sni": "front.example.test",
+                "quic": true,
+                "skip-cert-verify": false,
+                "name-cert-verify": "node.example.test"
+            },
+            "singbox": null,
+            "link": "tt://?ARFub2RlLmV4YW1wbGUudGVzdAIXbm9kZS5leGFtcGxlLnRlc3Q6MjAwMzgFJDExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NQYkMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1DBx0cnVzdHR1bm5lbC9odHRwMy1jdXN0b20tc25pAxJmcm9udC5leGFtcGxlLnRlc3QJAQIEAQA",
+            "users": {
+                "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
+                "content_type": "application/x-msgpack",
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "http/plain": {
@@ -1573,14 +1661,14 @@
                 "password": "11111111-2222-3333-4444-555555555555",
                 "tls": false,
                 "server": "node.example.test",
-                "port": 20036
+                "port": 20039
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "http/tls": {
@@ -1599,14 +1687,14 @@
                 "tls": true,
                 "sni": "node.example.test",
                 "server": "node.example.test",
-                "port": 20037
+                "port": 20040
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "socks5/plain": {
@@ -1624,14 +1712,14 @@
                 "password": "11111111-2222-3333-4444-555555555555",
                 "udp": true,
                 "server": "node.example.test",
-                "port": 20038
+                "port": 20041
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "socks5/tls": {
@@ -1650,14 +1738,14 @@
                 "tls": true,
                 "udp": true,
                 "server": "node.example.test",
-                "port": 20039
+                "port": 20042
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "mieru/tcp": {
@@ -1676,14 +1764,14 @@
                 "username": "11111111-2222-3333-4444-555555555555",
                 "password": "11111111-2222-3333-4444-555555555555",
                 "server": "node.example.test",
-                "port": 20040
+                "port": 20043
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "mieru/udp": {
@@ -1702,14 +1790,14 @@
                 "username": "11111111-2222-3333-4444-555555555555",
                 "password": "11111111-2222-3333-4444-555555555555",
                 "server": "node.example.test",
-                "port": 20041
+                "port": 20044
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "shadowquic/default": {
@@ -1727,14 +1815,14 @@
                 "password": "11111111-2222-3333-4444-555555555555",
                 "sni": "node.example.test",
                 "server": "node.example.test",
-                "port": 20042
+                "port": 20045
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "shadowquic/udp-over-stream": {
@@ -1753,14 +1841,14 @@
                 "sni": "node.example.test",
                 "udp-over-stream": true,
                 "server": "node.example.test",
-                "port": 20043
+                "port": 20046
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "sudoku/default": {
@@ -1780,14 +1868,14 @@
                 "padding-max": 7,
                 "table-type": "prefer_ascii",
                 "server": "node.example.test",
-                "port": 20044
+                "port": 20047
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "sudoku/http-mask": {
@@ -1809,14 +1897,14 @@
                 "http-mask": true,
                 "http-mask-mode": "stream",
                 "server": "node.example.test",
-                "port": 20045
+                "port": 20048
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         },
         "snell/shadow-tls": {
@@ -1840,14 +1928,14 @@
                     "password": "11111111-2222-3333-4444-555555555555"
                 },
                 "server": "node.example.test",
-                "port": 20046
+                "port": 20049
             },
             "singbox": null,
             "link": "",
             "users": {
                 "body": "gaV1c2Vyc5GComlkAqR1dWlk2SQxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTU=",
                 "content_type": "application/x-msgpack",
-                "etag": "\"bc358cc054e2d98ab6724d16643b87e24e0cf7c7\""
+                "etag": "\"8f2b1135b7f8a40e9726ffc070b7d53c238312d2\""
             }
         }
     }

@@ -66,7 +66,7 @@ func TestNativeEndpoint_StartupSyncAndReload(t *testing.T) {
 	}
 	params := &panel.TrustTunnelNode{
 		CommonNode: panel.CommonNode{ServerPort: port},
-		Hostname:   "native.test", CertType: "self-signed",
+		Hostname:   "native.test", CertType: "self-signed", AllowedSNI: nativeNames[1:],
 	}
 	if err := core.generateConfig(dir, params, metricsPort, &conf.Options{ListenIP: "127.0.0.1"}); err != nil {
 		t.Fatal(err)
@@ -148,12 +148,14 @@ func TestNativeEndpoint_StartupSyncAndReload(t *testing.T) {
 		if err := assertPID(); err != nil {
 			return err
 		}
-		status, err := nativeConnect(ctx, endpoint, target, user)
-		if err != nil {
-			return err
-		}
-		if status != want {
-			return fmt.Errorf("CONNECT returned %d, want %d", status, want)
+		for _, name := range nativeNames {
+			status, err := nativeConnect(ctx, endpoint, name, target, user)
+			if err != nil {
+				return fmt.Errorf("as %s: %w", name, err)
+			}
+			if status != want {
+				return fmt.Errorf("CONNECT as %s returned %d, want %d", name, status, want)
+			}
 		}
 		return nil
 	}
@@ -163,6 +165,9 @@ func TestNativeEndpoint_StartupSyncAndReload(t *testing.T) {
 	}
 	if err := probe("placeholder", http.StatusProxyAuthRequired); err != nil {
 		t.Fatal("fixed bootstrap credential:", err)
+	}
+	if status, err := nativeConnect(ctx, endpoint, "unknown.test", target, userA.Uuid); err == nil {
+		t.Fatalf("the endpoint serves names it was not told about (%d): AllowedSNI has no use any more", status)
 	}
 	if err := core.DelUsers([]panel.UserInfo{userA}, tag, nil); err != nil {
 		t.Fatal(err)
@@ -230,7 +235,7 @@ func TestNativeEndpoint_ProvidedCertificateRotation(t *testing.T) {
 	}
 	p := &panel.TrustTunnelNode{
 		CommonNode: panel.CommonNode{ServerPort: port},
-		Hostname:   "native.test", CertType: "provided",
+		Hostname:   "native.test", CertType: "provided", AllowedSNI: nativeNames[1:],
 	}
 	p.CertChainPath, p.CertKeyPath = providedCertificateFixture(t, p.Hostname, "other-cn.test")
 	initialPair, err := tls.LoadX509KeyPair(p.CertChainPath, p.CertKeyPath)
@@ -260,12 +265,14 @@ func TestNativeEndpoint_ProvidedCertificateRotation(t *testing.T) {
 		if nativeEndpointPID(n) != pid || syscall.Kill(pid, 0) != nil {
 			return fmt.Errorf("native certificate reload restarted or lost its process")
 		}
-		got, err := nativePeerCertificate(ctx, endpoint)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(got, want) {
-			return fmt.Errorf("native TLS served a different certificate")
+		for _, name := range nativeNames {
+			got, err := nativePeerCertificate(ctx, endpoint, name)
+			if err != nil {
+				return fmt.Errorf("as %s: %w", name, err)
+			}
+			if !bytes.Equal(got, want) {
+				return fmt.Errorf("native TLS served a different certificate for %s", name)
+			}
 		}
 		return nil
 	}
@@ -305,11 +312,15 @@ func TestNativeEndpoint_ProvidedCertificateRotation(t *testing.T) {
 	nativeAwait(t, ctx, "complete external pair reaches live native TLS without restart", func() error { return probe(nextPair.Certificate[0]) })
 }
 
-func nativePeerCertificate(parent context.Context, endpoint string) ([]byte, error) {
+// nativeNames are a node's hostname, a name right below it and another one, as
+// subscribers with a custom SNI present them.
+var nativeNames = []string{"native.test", "www.native.test", "front.test"}
+
+func nativePeerCertificate(parent context.Context, endpoint, name string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: time.Second}, Config: &tls.Config{
-		ServerName: "native.test", NextProtos: []string{"h2"},
+		ServerName: name, NextProtos: []string{"h2"},
 		InsecureSkipVerify: true, // Generated self-signed loopback fixture only.
 	}}
 	conn, err := dialer.DialContext(ctx, "tcp", endpoint)
@@ -411,11 +422,11 @@ const nativeEchoPayload = "native TrustTunnel authenticated echo\n"
 
 const nativeEchoPayloadSize = int64(len(nativeEchoPayload))
 
-func nativeConnect(parent context.Context, endpoint, target, user string) (int, error) {
+func nativeConnect(parent context.Context, endpoint, name, target, user string) (int, error) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	dialer := &tls.Dialer{NetDialer: &net.Dialer{Timeout: time.Second}, Config: &tls.Config{
-		ServerName: "native.test", NextProtos: []string{"h2"},
+		ServerName: name, NextProtos: []string{"h2"},
 		InsecureSkipVerify: true, // Only the generated self-signed loopback fixture.
 	}}
 	conn, err := dialer.DialContext(ctx, "tcp", endpoint)

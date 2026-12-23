@@ -329,7 +329,7 @@ flowchart TD
 
 این پروتکل روی دو هسته اجرا می‌شود. ستون TrustTunnel در جدول ۵ مربوط به هستهٔ TrustTunnel است؛ اگر TrustTunnel را روی Mihomo اجرا کنید، امکانات ستون Mihomo را دارد.
 
-- **هستهٔ TrustTunnel** (انتخاب خودکار ویزارد): برنامهٔ رسمی endpoint. تغییر کاربران هیچ اتصالی را قطع نمی‌کند، ولی محدودیت سرعت، محدودیت دستگاه و قوانین پنل ندارد. برنامهٔ endpoint را اسکریپت نصب دانلود می‌کند.
+- **هستهٔ TrustTunnel** (انتخاب خودکار ویزارد): برنامهٔ رسمی endpoint. تغییر کاربران هیچ اتصالی را قطع نمی‌کند، ولی محدودیت سرعت، محدودیت دستگاه و قوانین پنل ندارد. برنامهٔ endpoint را اسکریپت نصب دانلود می‌کند. فقط نام‌هایی را در TLS می‌پذیرد که پنل به مشترک‌ها داده است: `hostname` نود، SNI سفارشی آن و نام نودهای زیرمجموعه‌اش. اگر `hostname` یک IP باشد، کلاینت‌های Clash/Mihomo هیچ نامی نمی‌فرستند و وصل نمی‌شوند؛ دامنه بگذارید یا هستهٔ Mihomo را انتخاب کنید.
 - **هستهٔ Mihomo:** همهٔ آن محدودیت‌ها و قوانین را دارد و تغییر کاربران در آن هم کسی را قطع نمی‌کند. HTTP/2 و HTTP/3 را روی یک پورت سرویس می‌دهد، با کلاینت‌های رسمی TrustTunnel و Mihomo کار می‌کند، به غریبه‌ها سایت پوششی نشان می‌دهد و به برنامهٔ جداگانه نیاز ندارد. گواهی را از `CertConfig` نود می‌گیرد و ICMP (ping) را عبور نمی‌دهد. برای انتخابش در تنظیم نود `"Core": "mihomo"` بگذارید.
 
 ### ۸. نسخهٔ هسته‌ها
@@ -461,7 +461,7 @@ Afterwards, `v2bx menu` manages the service and `v2bx update` upgrades it (`v2bx
 **Cores.** Tables 3 to 5 above show which protocols, transports and management features each core has. Two cores differ from the rest:
 
 - **mdns** carries traffic inside DNS queries. It needs a domain delegated to the server and the node's UDP port (usually 53). It has accounting, speed and device limits, and the private-address block, but no panel rules.
-- **TrustTunnel** runs on its own core (the official endpoint) or on Mihomo. Neither disconnects users on a user-list change. The TrustTunnel core has no speed limit, device limit or panel rules; Mihomo has all of those, serves HTTP/2 and HTTP/3 to TrustTunnel's own clients and to Mihomo's, shows strangers a cover site and needs no separate program, but does not carry ICMP.
+- **TrustTunnel** runs on its own core (the official endpoint) or on Mihomo. Neither disconnects users on a user-list change. The TrustTunnel core has no speed limit, device limit or panel rules; Mihomo has all of those, serves HTTP/2 and HTTP/3 to TrustTunnel's own clients and to Mihomo's, shows strangers a cover site and needs no separate program, but does not carry ICMP. The TrustTunnel core answers only to the TLS names the panel gives subscribers (the node's hostname, its custom SNI and those of its child nodes); a node whose hostname is an IP address does not work there with Clash/Mihomo clients, which send no name for one.
 
 ## Credits
 

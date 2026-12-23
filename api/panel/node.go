@@ -309,6 +309,9 @@ type TrustTunnelNode struct {
 	CommonNode
 	// Certificate hostname the endpoint serves TLS for.
 	Hostname string `json:"hostname"`
+	// Other names that the panel has subscribers present in the TLS
+	// handshake: the node's custom SNI, and those of the nodes leading to it.
+	AllowedSNI []string `json:"allowed_sni"`
 	// How the endpoint obtains its certificate: "self-signed", "letsencrypt"
 	// or "provided". Each needs different things from the host - letsencrypt
 	// wants port 80 reachable and an account email, provided wants the two
