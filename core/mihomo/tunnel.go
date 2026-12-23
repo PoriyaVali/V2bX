@@ -329,20 +329,31 @@ func closeWrite(c net.Conn) bool {
 	return false
 }
 
-type packetAddress struct{ network, address string }
-
-func packetEndpoint(addr net.Addr) packetAddress {
-	if addr == nil {
-		return packetAddress{}
-	}
-	return packetAddress{addr.Network(), addr.String()}
+// packetAddress is one of a packet's addresses: that of a socket, or whatever
+// a protocol tells its sessions apart by.
+type packetAddress struct {
+	socket        netip.AddrPort
+	network, name string
 }
 
+func packetEndpoint(addr net.Addr) packetAddress {
+	switch a := addr.(type) {
+	case nil:
+		return packetAddress{}
+	case *net.UDPAddr:
+		socket := a.AddrPort()
+		return packetAddress{socket: netip.AddrPortFrom(socket.Addr().Unmap(), socket.Port())}
+	}
+	return packetAddress{network: addr.Network(), name: addr.String()}
+}
+
+// udpKey finds the flow of a packet.
 type udpKey struct {
 	generation      uint64
 	user            string
 	source, inbound packetAddress
-	destination     string
+	host            string // or else the address in destination
+	destination     netip.AddrPort
 }
 
 type udpFlow struct {
@@ -353,7 +364,7 @@ type udpFlow struct {
 	packet   C.UDPPacket // the flow's first, dropped; it answers the client
 	device   *counter.TrafficStorage
 	limiter  *rate.LiveLimiter
-	send     chan []byte
+	send     chan *buf.Buffer
 	sniff    *packetSniff // while the first packets are sniffed; UDP worker only
 }
 
@@ -384,12 +395,14 @@ func (n *node) sendUDP(j udpJob) {
 		return
 	}
 	owned := true
+	payload := buf.NewSize(int(size))
 	defer func() {
 		if owned {
 			n.queuedBytes.Add(-size)
+			payload.Release()
 		}
 	}()
-	payload := append([]byte(nil), p.Data()...)
+	_, _ = payload.Write(p.Data())
 	// A dropped packet gives its buffer back and still answers its sender. A
 	// flow keeps its first packet to answer with, so one dropped at the end
 	// held 16 KB for every name a user had looked up in the last minutes.
@@ -400,9 +413,12 @@ func (n *node) sendUDP(j udpJob) {
 	}
 	// SDK packet addresses carry logical session IDs; the IP metadata alone
 	// collapses separate UDP-over-stream connections into the same NAT entry.
-	key := udpKey{generation: j.generation, user: m.InUser, source: packetEndpoint(p.LocalAddr()), destination: m.RemoteAddress()}
+	key := udpKey{generation: j.generation, user: m.InUser, source: packetEndpoint(p.LocalAddr()), host: m.Host, destination: netip.AddrPortFrom(m.DstIP, m.DstPort)}
+	if m.Host != "" {
+		key.destination = netip.AddrPortFrom(netip.Addr{}, m.DstPort)
+	}
 	if p.LocalAddr() == nil {
-		key.source = packetAddress{address: m.SourceAddress()}
+		key.source = packetAddress{socket: netip.AddrPortFrom(m.SrcIP, m.SrcPort)}
 	}
 	if inbound, ok := p.(C.UDPPacketInAddr); ok {
 		key.inbound = packetEndpoint(inbound.InAddr())
@@ -420,7 +436,7 @@ func (n *node) sendUDP(j udpJob) {
 			n.logAdmission(e, source, "udp")
 			return
 		}
-		uf = &udpFlow{flow: f, key: key, metadata: *m, packet: p, device: device, limiter: n.limiter.RateLimiter(format.UserTag(n.tag, f.user.uuid)), send: make(chan []byte, 64)}
+		uf = &udpFlow{flow: f, key: key, metadata: *m, packet: p, device: device, limiter: n.limiter.RateLimiter(format.UserTag(n.tag, f.user.uuid)), send: make(chan *buf.Buffer, 64)}
 		// A "udp" protocol rule refuses every UDP flow, as on the sing core.
 		if n.limiter.CheckProtocolRule("udp") {
 			n.logDestination(blockedError{"a panel rule blocks UDP"}, f.user.id, source, "udp", m)
@@ -429,7 +445,7 @@ func (n *node) sendUDP(j udpJob) {
 		}
 		if n.sniffs(m) {
 			uf.sniff = &packetSniff{}
-			if n.sniffPacket(uf, payload) {
+			if n.sniffPacket(uf, payload.Bytes()) {
 				n.logDestination(blockedError{"a panel rule blocks the sniffed protocol or domain"}, f.user.id, source, "udp", m)
 				n.finish(f)
 				return
@@ -453,7 +469,7 @@ func (n *node) sendUDP(j udpJob) {
 		// The flow resolves and dials on its own goroutine. This worker carries
 		// every packet of the node: a slow lookup here stalled all of them.
 		go n.runUDP(uf)
-	} else if uf.sniff != nil && n.sniffPacket(uf, payload) {
+	} else if uf.sniff != nil && n.sniffPacket(uf, payload.Bytes()) {
 		// The rest of a split QUIC ClientHello named a refused domain.
 		uf.close()
 		return
@@ -486,16 +502,17 @@ func (n *node) runUDP(f *udpFlow) {
 			n.endUDP(f)
 			return
 		case payload := <-f.send:
-			if e := f.limiter.WaitContext(f.ctx, int64(len(payload))); e != nil {
-				n.queuedBytes.Add(-int64(len(payload)))
-				f.close()
-				continue
+			size := int64(payload.Len())
+			e := f.limiter.WaitContext(f.ctx, size)
+			if e == nil {
+				var count int
+				_ = f.conn.SetWriteDeadline(time.Now().Add(time.Duration(n.config.DialTimeout) * time.Second))
+				count, e = f.conn.Write(payload.Bytes())
+				f.user.traffic.UpCounter.Add(int64(count))
+				f.device.UpCounter.Add(int64(count))
 			}
-			_ = f.conn.SetWriteDeadline(time.Now().Add(time.Duration(n.config.DialTimeout) * time.Second))
-			count, e := f.conn.Write(payload)
-			n.queuedBytes.Add(-int64(len(payload)))
-			f.user.traffic.UpCounter.Add(int64(count))
-			f.device.UpCounter.Add(int64(count))
+			payload.Release()
+			n.queuedBytes.Add(-size)
 			if e != nil {
 				f.close()
 				continue
@@ -532,7 +549,8 @@ func (n *node) endUDP(f *udpFlow) {
 	for draining := true; draining; {
 		select {
 		case payload := <-f.send:
-			n.queuedBytes.Add(-int64(len(payload)))
+			n.queuedBytes.Add(-int64(payload.Len()))
+			payload.Release()
 		default:
 			draining = false
 		}
