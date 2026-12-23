@@ -221,6 +221,11 @@ func (c *trackedConn) ReaderReplaceable() bool { return false }
 
 func (c *trackedConn) WriterReplaceable() bool { return false }
 
+// CreateReadWaiter is how sing's copy asks for its buffers.
+func (c *trackedConn) CreateReadWaiter() (N.ReadWaiter, bool) {
+	return rate.NewReadWaiter(c), true
+}
+
 func (c *trackedConn) Read(p []byte) (int, error) {
 	if !c.lifetime.begin() {
 		return 0, net.ErrClosed

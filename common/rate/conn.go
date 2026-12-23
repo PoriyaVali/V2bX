@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -52,6 +53,11 @@ func (c *Conn) ReaderReplaceable() bool { return false }
 
 func (c *Conn) WriterReplaceable() bool { return false }
 
+// CreateReadWaiter is how sing's copy asks for its buffers.
+func (c *Conn) CreateReadWaiter() (N.ReadWaiter, bool) {
+	return NewReadWaiter(bufio.NewExtendedReader(c)), true
+}
+
 func (c *Conn) ReadCached() *buf.Buffer {
 	c.cacheMu.Lock()
 	if len(c.cached) == 0 {
@@ -91,7 +97,11 @@ func (c *Conn) Read(b []byte) (n int, err error) {
 		return n, err
 	}
 	c.cacheMu.Unlock()
-	n, err = c.Conn.Read(b)
+	// Past the wrappers that have nothing left to do. sing-box puts one around
+	// a protocol without read deadlines to sniff it, and every read through
+	// that takes a goroutine, a buffer of its own and a copy: an idle
+	// connection held both for as long as it was open.
+	n, err = N.UnwrapReader(c.Conn).Read(b)
 	if n > 0 {
 		if waitErr := waitWithContext(c.ctx, c.limiter, int64(n)); waitErr != nil {
 			err = waitErr
