@@ -494,6 +494,9 @@ func (c *Client) GetNodeInfoContext(ctx context.Context) (node *NodeInfo, err er
 			rsp.NetworkSettingsBack = nil
 		}
 		rsp.NetworkSettings = NormalizeNetworkSettings(rsp.NetworkSettings)
+		if rsp.Encryption == "none" { // as VLESS itself calls having none
+			rsp.Encryption = ""
+		}
 		if rsp.TlsSettingsBack != nil {
 			rsp.TlsSettings = *rsp.TlsSettingsBack
 			rsp.TlsSettingsBack = nil

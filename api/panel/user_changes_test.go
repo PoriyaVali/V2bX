@@ -2,6 +2,7 @@ package panel
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/PoriyaVali/V2bX/conf"
+	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -308,6 +310,53 @@ func TestChangesThatDoNotFitAreReplacedByTheWholeList(t *testing.T) {
 }
 
 // A panel from before the changes ignores the header.
+// Two accounts with one UUID, as a panel's database can hold after an import:
+// the Xray and Mihomo cores refused the whole list for it.
+func TestAUUIDOfTwoAccountsIsListedOnce(t *testing.T) {
+	hook := test.NewGlobal()
+	defer hook.Reset()
+	users := []UserInfo{{Id: 3, Uuid: "a"}, {Id: 7, Uuid: "b", SpeedLimit: 50}, {Id: 9, Uuid: "a", SpeedLimit: 10}, {Id: 12, Uuid: "c"}, {Id: 14, Uuid: "b"}}
+	version := 0
+	for _, msgpackAnswer := range []bool{true, false} {
+		_, c := newUserPanel(t, func(w http.ResponseWriter, _ *http.Request) {
+			version++
+			if msgpackAnswer {
+				body, _ := msgpack.Marshal(UserListBody{Users: users})
+				sendUsers(w, fmt.Sprintf("%040d", version), false, body)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(UserListBody{Users: users})
+		})
+		hook.Reset()
+		for range 3 {
+			got, err := c.GetUserList()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []UserInfo{users[0], users[1], users[3]}; !slices.Equal(got, want) {
+				t.Fatalf("users %v, want %v", got, want)
+			}
+		}
+		if entries := hook.AllEntries(); len(entries) != 1 || !strings.Contains(entries[0].Message, "9 (as 3), 14 (as 7)") {
+			t.Errorf("logged %d times, want once with both accounts: %v", len(entries), entries)
+		}
+		// Put right in the panel, and wrong again: worth another line.
+		all := users
+		users = users[:2]
+		if got, err := c.GetUserList(); err != nil || len(got) != 2 {
+			t.Fatalf("users %v, %v", got, err)
+		}
+		users = all
+		if _, err := c.GetUserList(); err != nil {
+			t.Fatal(err)
+		}
+		if entries := hook.AllEntries(); len(entries) != 2 {
+			t.Errorf("logged %d times after the accounts were put right and wrong again, want 2", len(entries))
+		}
+	}
+}
+
 func TestAPanelWithoutUserChanges(t *testing.T) {
 	etag := "a"
 	list := []UserInfo{{Id: 2, Uuid: "u2"}, {Id: 1, Uuid: "u1"}}

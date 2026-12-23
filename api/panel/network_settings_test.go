@@ -64,3 +64,31 @@ func TestGetNodeInfo_NetworkSettingsAsPHPPanelsSendThem(t *testing.T) {
 		t.Errorf("trojan settings %s", got)
 	}
 }
+
+func TestTCPHeaderHTTP(t *testing.T) {
+	for in, want := range map[string]bool{
+		`{"header":{"type":"http","request":{"path":["/"]}}}`: true,
+		`{"header":{"type":"none"}}`:                          false,
+		`{"path":"/"}`:                                        false,
+		`[]`:                                                  false,
+		`null`:                                                false,
+		``:                                                    false,
+	} {
+		if got := TCPHeaderHTTP(json.RawMessage(in)); got != want {
+			t.Errorf("TCPHeaderHTTP(%s) = %v", in, got)
+		}
+	}
+}
+
+// VLESS calls having no encryption "none"; every core took it for a method.
+func TestGetNodeInfo_EncryptionNoneIsNoEncryption(t *testing.T) {
+	for given, want := range map[string]string{`"none"`: "", `null`: "", `""`: "", `"mlkem768x25519plus"`: "mlkem768x25519plus"} {
+		n, err := fetchNode(t, "vless", `{"network":"tcp","tls":0,"encryption":`+given+`,"server_port":443,"base_config":{"push_interval":60,"pull_interval":60}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.VAllss.Encryption != want {
+			t.Errorf("encryption %s became %q", given, n.VAllss.Encryption)
+		}
+	}
+}

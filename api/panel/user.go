@@ -139,8 +139,36 @@ func (c *Client) requestUsers() (*UserUpdate, error) {
 			return nil, fmt.Errorf("decode user list error: invalid identity at index %d", i)
 		}
 	}
-	c.userEtag, c.users = r.Header().Get("ETag"), userlist.Users
-	return &UserUpdate{Users: userlist.Users}, nil
+	users := c.withoutSharedUUIDs(userlist.Users)
+	c.userEtag, c.users = r.Header().Get("ETag"), users
+	return &UserUpdate{Users: users}, nil
+}
+
+// withoutSharedUUIDs leaves out whoever has the UUID of a user listed
+// before them. A panel's database can hold two such accounts, after an import
+// for one, and nothing on a node can tell them apart; but the Xray and Mihomo
+// cores refuse a list that names one twice, so two accounts kept the whole
+// node down.
+func (c *Client) withoutSharedUUIDs(users []UserInfo) []UserInfo {
+	owner := make(map[string]int, len(users))
+	var shared []string
+	kept := users[:0]
+	for _, user := range users {
+		if first, taken := owner[user.Uuid]; taken {
+			shared = append(shared, fmt.Sprintf("%d (as %d)", user.Id, first))
+			continue
+		}
+		owner[user.Uuid] = user.Id
+		kept = append(kept, user)
+	}
+	// Every change of the list brings the same accounts again.
+	if report := strings.Join(shared, ", "); report != c.sharedUUIDs {
+		c.sharedUUIDs = report
+		if report != "" {
+			log.Warnf("Users with the UUID of another account are served and billed as that account; reset the UUID of one of the two in the panel: %s", report)
+		}
+	}
+	return kept
 }
 
 func decodeMsgpackUserList(decoder *msgpack.Decoder, userlist *UserListBody) error {

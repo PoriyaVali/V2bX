@@ -401,6 +401,11 @@ func bandwidth(mbps int) string {
 func transportOptions(network string, raw json.RawMessage) (path, service string, err error) {
 	switch network {
 	case "", "tcp":
+		// The listeners have no HTTP header over TCP. The subscription's
+		// clients send one, and the node would look up while refusing them all.
+		if panel.TCPHeaderHTTP(raw) {
+			err = errors.New("the mihomo core cannot serve TCP with an HTTP header; set Core to xray for this node")
+		}
 		return
 	case "ws", "grpc":
 		var v struct {

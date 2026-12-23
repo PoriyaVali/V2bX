@@ -597,6 +597,7 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 		return fmt.Errorf("inbound %s already exists; retire it before replacement", tag)
 	}
 	warnPanelRoutesUnsupported(tag, info)
+	warnClientsUnserved(tag, info)
 	c, err := getInboundOptions(tag, info, config)
 	if err != nil {
 		return err
@@ -693,6 +694,28 @@ func (b *Sing) DelNode(tag string) error {
 		return fmt.Errorf("delete inbound error: %s", err)
 	}
 	return nil
+}
+
+// warnClientsUnserved says so when the node will start and its users will not
+// get in: the subscription tells their clients to use something sing-box's
+// server does not have. Nothing said why, on the node or in the panel.
+func warnClientsUnserved(tag string, info *panel.NodeInfo) {
+	logger := log.WithField("tag", tag)
+	if v := info.VAllss; v != nil {
+		if info.Type == "vless" && v.Encryption != "" {
+			logger.Warn("This node has VLESS encryption, which only the xray core serves; this node runs on sing, where clients that use it are refused. Set Core to xray for this node")
+		}
+		if (v.Network == "" || v.Network == "tcp") && panel.TCPHeaderHTTP(v.NetworkSettings) {
+			logger.Warn("This node is TCP with an HTTP header, which only the xray core serves; sing-box has its own HTTP transport instead, which Xray-based and Clash clients cannot reach. Set Core to xray for this node")
+		}
+	}
+	if t := info.Trojan; t != nil {
+		switch t.Network {
+		case "", "tcp", "ws", "grpc":
+		default:
+			logger.Warnf("A Trojan node over %q is served as plain TCP. Choose TCP, WebSocket or gRPC for it in the panel", t.Network)
+		}
+	}
 }
 
 // warnPanelRoutesUnsupported says so when the panel sends this node rules the

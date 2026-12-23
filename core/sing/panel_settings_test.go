@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/conf"
+	"github.com/sirupsen/logrus/hooks/test"
 )
 
 // Nodes whose transport settings a PHP panel emptied, decoded by the panel
@@ -49,6 +51,48 @@ func TestSingStartsNodesWithSettingsAsPHPPanelsSendThem(t *testing.T) {
 			opts.SingOptions.DecoySite = new(false)
 			if err := b.AddNode("php-"+tc.nodeType+"-"+tc.network, info, opts); err != nil {
 				t.Fatalf("the node did not start: %v", err)
+			}
+		})
+	}
+}
+
+// A node can start on this core and still turn its subscribers away, because
+// their clients were told of something only Xray has. The log says so.
+func TestSingSaysWhenTheSubscribersClientsCannotGetIn(t *testing.T) {
+	vless := func(network, settings, encryption string) *panel.NodeInfo {
+		return &panel.NodeInfo{Type: "vless", VAllss: &panel.VAllssNode{Network: network, NetworkSettings: []byte(settings), Encryption: encryption}}
+	}
+	trojan := func(network string) *panel.NodeInfo {
+		return &panel.NodeInfo{Type: "trojan", Trojan: &panel.TrojanNode{Network: network}}
+	}
+	for _, tc := range []struct {
+		name string
+		info *panel.NodeInfo
+		want string
+	}{
+		{"VLESS encryption", vless("tcp", "", "mlkem768x25519plus"), "VLESS encryption"},
+		{"the HTTP header", vless("tcp", `{"header":{"type":"http"}}`, ""), "HTTP header"},
+		{"the HTTP header, no network named", vless("", `{"header":{"type":"http"}}`, ""), "HTTP header"},
+		{"plain VLESS", vless("tcp", `{"header":{"type":"none"}}`, ""), ""},
+		{"WebSocket", vless("ws", `{"path":"/"}`, ""), ""},
+		{"Trojan over what it has not", trojan("httpupgrade"), "served as plain TCP"},
+		{"Trojan", trojan("tcp"), ""},
+		{"Trojan, no network named", trojan(""), ""},
+		{"another type", &panel.NodeInfo{Type: "anytls", AnyTls: &panel.AnyTlsNode{}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := test.NewGlobal()
+			defer hook.Reset()
+			warnClientsUnserved("t", tc.info)
+			entries := hook.AllEntries()
+			if tc.want == "" {
+				if len(entries) != 0 {
+					t.Fatalf("warned: %s", entries[0].Message)
+				}
+				return
+			}
+			if len(entries) != 1 || !strings.Contains(entries[0].Message, tc.want) {
+				t.Fatalf("warned %d times, want once about %q", len(entries), tc.want)
 			}
 		})
 	}

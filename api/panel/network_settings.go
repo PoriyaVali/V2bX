@@ -73,3 +73,14 @@ func mendEmptyArrays(level map[string]any) (changed bool) {
 	}
 	return changed
 }
+
+// TCPHeaderHTTP reports whether the settings of a TCP node put V2Ray's HTTP
+// header in front of the traffic, as Irboard's VMess form does by default.
+func TCPHeaderHTTP(raw json.RawMessage) bool {
+	var settings struct {
+		Header struct {
+			Type string `json:"type"`
+		} `json:"header"`
+	}
+	return json.Unmarshal(raw, &settings) == nil && settings.Header.Type == "http"
+}

@@ -34,7 +34,7 @@ var setupCoreProtocols = map[string][]string{
 // WebSocket and gRPC only. tcp+http is TCP with V2Ray's HTTP header, the
 // default of Irboard's VMess form: sing-box serves its own HTTP transport
 // instead, which Xray-based and Clash clients cannot reach, and the Mihomo
-// core ignores the header.
+// core has neither.
 var setupCoreTransports = map[string][]string{
 	"xray":   {"tcp", "tcp+http", "ws", "grpc", "httpupgrade", "xhttp", "splithttp", "kcp", "mkcp"},
 	"sing":   {"tcp", "ws", "grpc", "httpupgrade", "http", "quic"},
@@ -47,12 +47,7 @@ func setupTransport(info *panel.NodeInfo) string {
 		return ""
 	}
 	if info.VAllss.Network == "" || info.VAllss.Network == "tcp" {
-		var settings struct {
-			Header struct {
-				Type string `json:"type"`
-			} `json:"header"`
-		}
-		if json.Unmarshal(info.VAllss.NetworkSettings, &settings) == nil && settings.Header.Type == "http" {
+		if panel.TCPHeaderHTTP(info.VAllss.NetworkSettings) {
 			return "tcp+http"
 		}
 		return "tcp"

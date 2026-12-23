@@ -49,6 +49,7 @@ type Client struct {
 	nodeEtag         string
 	userEtag         string
 	users            []UserInfo // the list userEtag stands for; its changes are applied to it
+	sharedUUIDs      string     // what was last logged about them
 	responseBodyHash string
 	UserList         *UserListBody
 	AliveMap         *AliveMap

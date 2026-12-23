@@ -280,9 +280,10 @@ Other nodes are isolated. Preparation failures keep the existing listener;
 bind failures attempt rollback and return any rollback error. Speed/device
 limit edits do not rebuild listeners or disconnect established sessions.
 
-Panel REALITY/ECH/VLESS encryption translation, XHTTP and other transports,
-custom panel DNS, custom outbound routes, and `RejectUnknownSni` are
-currently rejected with explicit errors. Client-only
+Panel REALITY/ECH/VLESS encryption translation, TCP with an HTTP header (the
+default of the VMess form), XHTTP and other transports, custom panel DNS,
+custom outbound routes, and `RejectUnknownSni` are currently rejected with
+explicit errors. Client-only
 outbound options are not automatically server settings. Of this core's
 listeners, only Sudoku's fallback and TrustTunnel use the V2bX cover site. These limits are
 not advertised as supported features.

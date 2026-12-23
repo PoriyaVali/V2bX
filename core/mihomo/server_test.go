@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -379,6 +380,27 @@ func TestForkServerRoundTripsAndRevocation(t *testing.T) {
 				t.Fatalf("final upload=%d", uploaded)
 			}
 		})
+	}
+}
+
+// The listeners have no HTTP header over TCP, which Irboard's VMess form puts
+// on by default. The node came up, and refused every subscriber.
+func TestHTTPHeaderOverTCPIsRefused(t *testing.T) {
+	header := []byte(`{"header":{"type":"http","request":{"path":["/"],"headers":{"Host":["www.example.com"]}}}}`)
+	for _, network := range []string{"", "tcp"} {
+		if _, _, e := transportOptions(network, header); e == nil || !strings.Contains(e.Error(), "HTTP header") {
+			t.Errorf("network %q with an HTTP header: %v", network, e)
+		}
+		for _, settings := range []string{"", `null`, `{"header":{"type":"none"}}`} {
+			if _, _, e := transportOptions(network, []byte(settings)); e != nil {
+				t.Errorf("network %q with settings %s: %v", network, settings, e)
+			}
+		}
+	}
+	c, info, options := fixture(t, "vmess", nil)
+	info.VAllss.Network, info.VAllss.NetworkSettings = "tcp", header
+	if e := c.AddNode(t.Name()+"/header", info, options); e == nil {
+		t.Error("the node came up")
 	}
 }
 
