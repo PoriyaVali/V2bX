@@ -14,9 +14,9 @@ import (
 
 type ConnCounter struct {
 	network.ExtendedConn
-	storages  []*TrafficStorage
-	readFunc  network.CountFunc
-	writeFunc network.CountFunc
+	takesBuffers bool // the connection has a way of its own to write one
+	storages     []*TrafficStorage
+	readFunc     network.CountFunc
 }
 
 // NewConnCounter counts this connection into every storage given.
@@ -24,24 +24,21 @@ type ConnCounter struct {
 // Variadic so one wrapper can feed several ledgers at once - today the user's
 // total and, alongside it, that user's per-source-address total. Stacking two
 // ConnCounters would look equivalent and is not: each declares its upstream
-// replaceable and hands out its own CountFunc through UnwrapReader/UnwrapWriter,
-// so sing may take the inner one and skip the outer entirely. That failure is
+// replaceable and hands out its own CountFunc through UnwrapReader, so sing may
+// take the inner one and skip the outer entirely. That failure is
 // silent - data keeps flowing, one of the ledgers just stays at zero - which is
 // exactly the shape of bug that cost a release to notice before. Counting both
 // from a single wrapper removes the question.
 func NewConnCounter(conn net.Conn, s ...*TrafficStorage) net.Conn {
 	storages := append([]*TrafficStorage(nil), s...)
+	_, takesBuffers := conn.(network.ExtendedWriter)
 	return &ConnCounter{
 		ExtendedConn: bufio.NewExtendedConn(conn),
+		takesBuffers: takesBuffers,
 		storages:     storages,
 		readFunc: func(n int64) {
 			for _, st := range storages {
 				st.UpCounter.Add(n)
-			}
-		},
-		writeFunc: func(n int64) {
-			for _, st := range storages {
-				st.DownCounter.Add(n)
 			}
 		},
 	}
@@ -62,9 +59,9 @@ func (c *ConnCounter) addDown(n int64) {
 // Add, not Store. These two used Store, which REPLACES the running total with
 // the size of the last read or write instead of adding to it - so a connection
 // that moved 300 bytes in three calls reported 100. Every other path here
-// (ReadBuffer, WriteBuffer, and the CountFuncs handed out by UnwrapReader and
-// UnwrapWriter) already accumulates correctly, which is why billing has held up:
-// ConnCounter is an ExtendedConn, so sing's copy path prefers those. That also
+// (ReadBuffer, WriteBuffer, and the CountFunc handed out by UnwrapReader)
+// already accumulates correctly, which is why billing has held up: ConnCounter
+// is an ExtendedConn, so sing's copy path prefers those. That also
 // made this harmless enough to survive - it was inherited with the file rather
 // than written here - but it is a mine for any caller that treats the counter as
 // a plain net.Conn, whose traffic would silently go almost entirely uncounted.
@@ -95,7 +92,17 @@ func (c *ConnCounter) ReadBuffer(buffer *buf.Buffer) error {
 	return nil
 }
 
+// WriteBuffer counts what was written, as Write does, though the write failed.
+// The last one of a download over QUIC fails if the client hangs up as soon as
+// it has everything: up to 64 KB were delivered and not billed. For the same
+// reason there is no UnwrapWriter, which would have sing count only what
+// succeeds.
 func (c *ConnCounter) WriteBuffer(buffer *buf.Buffer) error {
+	if !c.takesBuffers {
+		defer buffer.Release()
+		_, err := c.Write(buffer.Bytes())
+		return err
+	}
 	dataLen := int64(buffer.Len())
 	err := c.ExtendedConn.WriteBuffer(buffer)
 	if err != nil {
@@ -110,12 +117,6 @@ func (c *ConnCounter) WriteBuffer(buffer *buf.Buffer) error {
 func (c *ConnCounter) UnwrapReader() (io.Reader, []network.CountFunc) {
 	return c.ExtendedConn, []network.CountFunc{
 		c.readFunc,
-	}
-}
-
-func (c *ConnCounter) UnwrapWriter() (io.Writer, []network.CountFunc) {
-	return c.ExtendedConn, []network.CountFunc{
-		c.writeFunc,
 	}
 }
 
