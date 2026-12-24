@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -140,6 +141,9 @@ func addTransportNode(t *testing.T, b *Sing, protocol, network, settings string,
 	limiter.AddLimiter(n.tag, &conf.LimitConfig{}, []panel.UserInfo{transportUser}, nil)
 	t.Cleanup(func() { limiter.DeleteLimiter(n.tag) })
 	if err := b.AddNode(n.tag, n.info, options); err != nil {
+		if security == panel.Reality && strings.Contains(err.Error(), "with_utls") {
+			t.Skip("this build has no uTLS, and so no REALITY")
+		}
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = b.DelNode(n.tag) })

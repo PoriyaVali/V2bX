@@ -177,6 +177,14 @@ It also listens before `Listen` returns. It did so in a goroutine and wrote what
 went wrong to the log, so a gRPC node whose port was taken counted as started
 and served nobody (`TestAGRPCNodeNeedsItsPort` in V2bX).
 
+## A stream of a mux.cool connection that is refused
+
+V2bX's dispatcher refuses connections: those over a user's limit, and all of a
+user who has been removed. `common/mux/server.go` took that for the end of the
+whole mux.cool connection, so one stream too many ended every other one the user
+had in there. Now the client gets the end of that stream, marked as an error.
+`TestARefusedStreamLeavesTheOthersOfItsConnection` in `core/xray`.
+
 ## XHTTP
 
 `transport/internet/splithttp`, for every node with this transport:

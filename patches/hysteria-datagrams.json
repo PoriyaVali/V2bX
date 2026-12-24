@@ -1,0 +1,21 @@
+{
+  "module": "github.com/apernet/hysteria/core/v2",
+  "module_path": "github.com/apernet/hysteria/core/v2",
+  "version": "v2.11.0",
+  "module_sum": "h1:P+y6P5qA7hMAAAmlpgGYSAdeSntKiQvKAIGvPF94nqg=",
+  "go_mod_sum": "h1:wCza6vKmf/2NqcsFDIr+npwgiVV8ld278/s745svRIc=",
+  "patch": "hysteria-datagrams.patch",
+  "patch_sha256": "9aaec12d925813950926a4bb0a1e59d062f59a9fb6dfa698bcc51bddf7d1b656",
+  "files": [
+    {
+      "path": "internal/frag/frag.go",
+      "base_sha256": "246aed0a20fd9a00255c1d74b8dd49d5f5e9bf6f7593376cad35dfa4976091d3",
+      "patched_sha256": "ed1f338c29c199d8cb6b8a58e224656b798e09954a19994b6dfa1551ac9d8a4d"
+    },
+    {
+      "path": "server/udp.go",
+      "base_sha256": "26687d47358993f4c8d17780641b98fd6aa0b963a66388d4864d4a3a68f392cf",
+      "patched_sha256": "3ec56081f08de3037a09f5ccd858e626370adba5b7100cf6ed18c78e299eed81"
+    }
+  ]
+}

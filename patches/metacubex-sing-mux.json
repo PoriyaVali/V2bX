@@ -1,0 +1,21 @@
+{
+  "module": "github.com/metacubex/sing-mux",
+  "module_path": "github.com/metacubex/sing-mux",
+  "version": "v0.3.12",
+  "module_sum": "h1:80jrJsGgRW7ZHpJCRpwJhG3yzT5muEHIWjaOsDJZ2wE=",
+  "go_mod_sum": "h1:8bT7ZKT3clRrJjYc/x5CRYibC1TX/bK73a3r3+2E+Fc=",
+  "patch": "metacubex-sing-mux.patch",
+  "patch_sha256": "a39fa93621cd897a3c55fea18f327fa1ab4413f0d67f48daf8f518af97ec1c2c",
+  "files": [
+    {
+      "path": "h2mux.go",
+      "base_sha256": "8b9f4b3044b2862fea3440dca905f5dcc3322a842fa2a929cf4f6dad647e132e",
+      "patched_sha256": "c90cad1d26f18260094a07d3f2eef8c7789239299d179c3ab1282a6386a7a1eb"
+    },
+    {
+      "path": "h2mux_test.go",
+      "base_sha256": null,
+      "patched_sha256": "440a7a415d2c4f8716f429f27334cd62755043a78e665e3fc9b60d1cb83072eb"
+    }
+  ]
+}

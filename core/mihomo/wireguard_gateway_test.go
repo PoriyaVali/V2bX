@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"strconv"
-	"strings"
 	"testing"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -36,24 +34,13 @@ func TestWireGuardGatewayRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = dev.IpcSet(fmt.Sprintf("private_key=%x\nlisten_port=0\npublic_key=%x\nallowed_ip=192.0.2.78/32\n", upstream.Bytes(), local.PublicKey().Bytes())); err != nil {
+	// On a host without IPv6 the device forgets which port it was given.
+	port := freePort(t)
+	if err = dev.IpcSet(fmt.Sprintf("private_key=%x\nlisten_port=%d\npublic_key=%x\nallowed_ip=192.0.2.78/32\n", upstream.Bytes(), port, local.PublicKey().Bytes())); err != nil {
 		t.Fatal(err)
 	}
 	if err = dev.Up(); err != nil {
 		t.Fatal(err)
-	}
-	cfg, err := dev.IpcGet()
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := 0
-	for line := range strings.SplitSeq(cfg, "\n") {
-		if v, ok := strings.CutPrefix(line, "listen_port="); ok {
-			port, _ = strconv.Atoi(v)
-		}
-	}
-	if port == 0 {
-		t.Fatal("no WireGuard endpoint")
 	}
 	l, err := stack.ListenTCPAddrPort(dst)
 	if err != nil {

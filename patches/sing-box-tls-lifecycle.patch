@@ -1775,7 +1775,17 @@ diff --git a/protocol/vless/vless_user.go b/protocol/vless/vless_user.go
 diff --git a/route/route.go b/route/route.go
 --- a/route/route.go
 +++ b/route/route.go
-@@ -561,6 +561,11 @@
+@@ -172,6 +172,9 @@
+ 		} else {
+ 			r.logger.ErrorContext(ctx, err)
+ 		}
++		// Nobody took this connection, so nobody says when it is done. Every
++		// UDP session that a Shadowsocks node refused waited here for good.
++		return nil
+ 	}
+ 	select {
+ 	case <-done:
+@@ -561,6 +564,11 @@
  	return
  }
  
@@ -1787,7 +1797,7 @@ diff --git a/route/route.go b/route/route.go
  func (r *Router) actionSniff(
  	ctx context.Context, metadata *adapter.InboundContext, action *R.RuleActionSniff,
  	inputConn net.Conn, inputPacketConn N.PacketConn, inputBuffers []*buf.Buffer, inputPacketBuffers []*N.PacketBuffer,
-@@ -727,7 +732,7 @@
+@@ -727,7 +735,7 @@
  				packetBuffers = append(packetBuffers, packetBuffer)
  				metadata.SnifferNames = action.SnifferNames
  				metadata.SniffError = err
@@ -2192,7 +2202,13 @@ new file mode 100644
 diff --git a/route/conn.go b/route/conn.go
 --- a/route/conn.go
 +++ b/route/conn.go
-@@ -213,6 +213,8 @@
+@@ -208,11 +208,13 @@
+ 	}
+ 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
+ 	if err != nil {
+-		conn.Close()
+ 		remotePacketConn.Close()
++		N.CloseOnHandshakeFailure(conn, onClose, err)
  		m.logger.ErrorContext(ctx, "report handshake success: ", err)
  		return
  	}

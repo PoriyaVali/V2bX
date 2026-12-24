@@ -1,0 +1,26 @@
+{
+  "module": "github.com/sagernet/sing-mux",
+  "module_path": "github.com/sagernet/sing-mux",
+  "version": "v0.3.6",
+  "module_sum": "h1:ix+CPhZsR9XIAmEVLIUdz+itDzXs1T6iKO8eF/XOVOQ=",
+  "go_mod_sum": "h1:QvlKMyNBNrQoyX4x+gq028uPbLM2XeRpWtDsWBJbFSk=",
+  "patch": "sing-mux.patch",
+  "patch_sha256": "4d9164d5aeb15449358996867b7edac724be01fd654daaba213dcf93c0e0dd1e",
+  "files": [
+    {
+      "path": "h2mux.go",
+      "base_sha256": "bd5e27bb55ab354d36432099000308c6e3222e5085a18b850d89ab5ded6457a4",
+      "patched_sha256": "41b19b84c4caeb74173b7284803c901c683274efc3241b9bb72837604787e45e"
+    },
+    {
+      "path": "h2mux_conn.go",
+      "base_sha256": "4ff03148968a65cf625a4a7c52f7f8328a667421193ba2b6001e028025a768b5",
+      "patched_sha256": "518bc0c7c0cbe76a5232d8a28241baf389756f3ceedddaffb14a1e0bff7f11d8"
+    },
+    {
+      "path": "h2mux_test.go",
+      "base_sha256": null,
+      "patched_sha256": "bef43b98651cb468b9fc1c5d5c3b0a0079f0c78f0d7da871cd62007b1e18f061"
+    }
+  ]
+}

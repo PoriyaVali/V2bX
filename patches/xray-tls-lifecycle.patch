@@ -4619,3 +4619,54 @@ diff --git a/transport/internet/splithttp/upload_queue_test.go b/transport/inter
 +		}
 +	})
 +}
+diff --git a/common/mux/server.go b/common/mux/server.go
+--- a/common/mux/server.go
++++ b/common/mux/server.go
+@@ -162,6 +162,15 @@
+ 	return nil
+ }
+ 
++// refuse ends a stream that the dispatcher does not take, as over a user's limit
++// of connections. The other streams of the connection go on.
++func (w *ServerWorker) refuse(ctx context.Context, meta *FrameMetadata, err error) {
++	errors.LogInfoInner(ctx, err, "failed to dispatch request to ", meta.Target)
++	closingWriter := NewResponseWriter(meta.SessionID, w.link.Writer, protocol.TransferTypeStream)
++	closingWriter.hasError = true
++	closingWriter.Close()
++}
++
+ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
+ 	ctx = session.SubContextFromMuxInbound(ctx)
+ 	if meta.Inbound != nil && meta.Inbound.Source.IsValid() && meta.Inbound.Local.IsValid() {
+@@ -228,14 +237,14 @@
+ 		}
+ 		if mb != nil {
+ 			ctx = session.ContextWithTimeoutOnly(ctx, true)
+-			// Actually, it won't return an error in Xray-core's implementations.
+ 			link, err := w.dispatcher.Dispatch(ctx, meta.Target)
+ 			if err != nil {
+ 				XUDPManager.Lock()
+ 				delete(XUDPManager.Map, x.GlobalID)
+ 				XUDPManager.Unlock()
+-				err = errors.New("XUDP new ", meta.GlobalID).Base(errors.New("failed to dispatch request to ", meta.Target).Base(err))
+-				return err // it will break the whole Mux connection
++				buf.ReleaseMulti(mb)
++				w.refuse(ctx, meta, err)
++				return nil
+ 			}
+ 			link.Writer.WriteMultiBuffer(mb) // it's meaningless to test a new pipe
+ 			x.Mux = &Session{
+@@ -263,10 +272,11 @@
+ 
+ 	link, err := w.dispatcher.Dispatch(ctx, meta.Target)
+ 	if err != nil {
++		w.refuse(ctx, meta, err)
+ 		if meta.Option.Has(OptionData) {
+-			buf.Copy(NewStreamReader(reader), buf.Discard)
++			return buf.Copy(NewStreamReader(reader), buf.Discard)
+ 		}
+-		return errors.New("failed to dispatch request.").Base(err)
++		return nil
+ 	}
+ 	s := &Session{
+ 		input:        link.Reader,

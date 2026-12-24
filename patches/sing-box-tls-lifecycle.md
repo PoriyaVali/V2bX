@@ -216,6 +216,15 @@ had forgotten about it. It now ends after five minutes of silence.
 Tests: `listener_udp_test.go`, and in V2bX `common/udprelay` and
 `core/sing/udp_batch_test.go`.
 
+## UDP sessions that nobody serves
+
+A UDP session that a node refuses, for a rule of the panel or for its
+destination, was never closed: the connection of the client is served by the one
+that reads it, and that one had gone. Each kept a goroutine and what it refers
+to until the client left (`route/route.go`). `route/conn.go` left the socket it
+had opened for a session open when the client was gone before the answer that the
+session was there. `TestSing_RefusedUDPLeavesNothingBehind` in `core/sing`.
+
 ## Packets a Shadowsocks node refuses
 
 `protocol/shadowsocks` wrote a line to the log for every packet it refused. A

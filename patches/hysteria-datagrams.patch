@@ -1,0 +1,166 @@
+diff --git a/internal/frag/frag.go b/internal/frag/frag.go
+--- a/internal/frag/frag.go
++++ b/internal/frag/frag.go
+@@ -1,9 +1,14 @@
+ package frag
+ 
+ import (
++	"math"
++
+ 	"github.com/apernet/hysteria/core/v2/internal/protocol"
+ )
+ 
++// FragUDPMessage returns the message in fragments of at most maxSize bytes, or
++// nothing if it takes more than there can be. The other side says how large a
++// datagram it takes.
+ func FragUDPMessage(m *protocol.UDPMessage, maxSize int) []protocol.UDPMessage {
+ 	if m.Size() <= maxSize {
+ 		return []protocol.UDPMessage{*m}
+@@ -13,9 +18,13 @@
+ 	if maxPayloadSize <= 0 {
+ 		return nil
+ 	}
++	count := (len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize // round up
++	if count > math.MaxUint8 {
++		return nil
++	}
+ 	off := 0
+ 	fragID := uint8(0)
+-	fragCount := uint8((len(fullPayload) + maxPayloadSize - 1) / maxPayloadSize) // round up
++	fragCount := uint8(count)
+ 	frags := make([]protocol.UDPMessage, fragCount)
+ 	for off < len(fullPayload) {
+ 		payloadSize := len(fullPayload) - off
+@@ -38,10 +47,11 @@
+ // If another packet arrives before a packet has received all fragments
+ // in their entirety, any previous state is discarded.
+ type Defragger struct {
+-	pktID uint16
+-	frags []*protocol.UDPMessage
+-	count uint8
+-	size  int // data size
++	sessionID uint32
++	pktID     uint16
++	frags     []*protocol.UDPMessage
++	count     uint8
++	size      int // data size
+ }
+ 
+ func (d *Defragger) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
+@@ -52,8 +62,9 @@
+ 		// wtf is this?
+ 		return nil
+ 	}
+-	if m.PacketID != d.pktID || m.FragCount != uint8(len(d.frags)) {
++	if m.SessionID != d.sessionID || m.PacketID != d.pktID || m.FragCount != uint8(len(d.frags)) {
+ 		// new message, clear previous state
++		d.sessionID = m.SessionID
+ 		d.pktID = m.PacketID
+ 		d.frags = make([]*protocol.UDPMessage, m.FragCount)
+ 		d.frags[m.FragID] = m
+@@ -63,6 +74,11 @@
+ 		d.frags[m.FragID] = m
+ 		d.count++
+ 		d.size += len(m.Data)
++		if d.size > math.MaxUint16 {
++			// more than a UDP packet can have
++			*d = Defragger{}
++			return nil
++		}
+ 		if int(d.count) == len(d.frags) {
+ 			// all fragments received, assemble
+ 			data := make([]byte, d.size)
+@@ -73,8 +89,30 @@
+ 			m.Data = data
+ 			m.FragID = 0
+ 			m.FragCount = 1
++			*d = Defragger{}
+ 			return m
+ 		}
+ 	}
+ 	return nil
+ }
++
++// unfinished is how many messages of a connection can miss fragments at a time.
++// One that is lost never comes, and the other side need not send any: a later
++// message takes the place then.
++const unfinished = 64
++
++// Defraggers handles the defragmentation of the messages of all the sessions of
++// a connection.
++type Defraggers struct {
++	d *[unfinished]Defragger // nil until there is a fragment
++}
++
++func (d *Defraggers) Feed(m *protocol.UDPMessage) *protocol.UDPMessage {
++	if m.FragCount <= 1 {
++		return m
++	}
++	if d.d == nil {
++		d.d = new([unfinished]Defragger)
++	}
++	return d.d[(m.SessionID*31+uint32(m.PacketID))%unfinished].Feed(m)
++}
+diff --git a/server/udp.go b/server/udp.go
+--- a/server/udp.go
++++ b/server/udp.go
+@@ -35,7 +35,6 @@
+ 	ID           uint32
+ 	OverrideAddr string // Ignore the address in the UDP message, always use this if not empty
+ 	OriginalAddr string // The original address in the UDP message
+-	D            *frag.Defragger
+ 	Last         *utils.AtomicTime
+ 	IO           udpIO
+ 
+@@ -56,7 +55,6 @@
+ ) (e *udpSessionEntry) {
+ 	e = &udpSessionEntry{
+ 		ID:   id,
+-		D:    &frag.Defragger{},
+ 		Last: utils.NewAtomicTime(time.Now()),
+ 		IO:   io,
+ 
+@@ -88,18 +86,10 @@
+ 	e.ExitFunc(err)
+ }
+ 
+-// Feed feeds a UDP message to the session.
+-// If the message itself is a complete message, or it completes a fragmented message,
+-// the message is written to the session's UDP connection, and the number of bytes
+-// written is returned.
+-// Otherwise, 0 and nil are returned.
+-func (e *udpSessionEntry) Feed(msg *protocol.UDPMessage) (int, error) {
++// Feed feeds a UDP message, a complete one, to the session. It is written to the
++// session's UDP connection, and the number of bytes written is returned.
++func (e *udpSessionEntry) Feed(dfMsg *protocol.UDPMessage) (int, error) {
+ 	e.Last.Set(time.Now())
+-	dfMsg := e.D.Feed(msg)
+-	if dfMsg == nil {
+-		return 0, nil
+-	}
+-
+ 	if e.conn == nil {
+ 		err := e.initConn(dfMsg)
+ 		if err != nil {
+@@ -246,6 +236,8 @@
+ 
+ 	mutex sync.RWMutex
+ 	m     map[uint32]*udpSessionEntry
++
++	d frag.Defraggers // of feed only
+ }
+ 
+ func newUDPSessionManager(io udpIO, eventLogger udpEventLogger, idleTimeout time.Duration) *udpSessionManager {
+@@ -307,6 +299,12 @@
+ }
+ 
+ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
++	// No session for a message that never comes to be complete
++	msg = m.d.Feed(msg)
++	if msg == nil {
++		return
++	}
++
+ 	m.mutex.RLock()
+ 	entry := m.m[msg.SessionID]
+ 	m.mutex.RUnlock()

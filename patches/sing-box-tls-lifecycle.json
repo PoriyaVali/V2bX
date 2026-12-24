@@ -6,7 +6,7 @@
   "module_sum": "h1:9fqgzsOwlTtDQ83kSbtcdSNHkctXqOjBpzgWUHOxEiM=",
   "go_mod_sum": "h1:3QuzuhcfVrYNDkKPuPsMd/goaOGSTEUyDBbFlBaGx48=",
   "patch": "sing-box-tls-lifecycle.patch",
-  "patch_sha256": "c38f753d4f461e10156e3ed7bee617ef9455c528fc5dd2dc91e40ea98894ee85",
+  "patch_sha256": "7dce1e43396152a60b52ae7016bb5d74a14c363decca98d9bc16896249804dd1",
   "files": [
     {
       "path": "common/tls/std_server.go",
@@ -171,7 +171,7 @@
     {
       "path": "route/route.go",
       "base_sha256": "3c3453f207b1b4cad59b50b2a6c0606cfb386c2f9f628bfc871e728f7018d0c3",
-      "patched_sha256": "558d9b8b727d8d05dabe62ac70e02cef58dc8f3d70b6d36aa20f157dc1501be2"
+      "patched_sha256": "0cd29078abce1713dee43f25aadbb6dfefbc48307a69778c4d465f06f72f2a8e"
     },
     {
       "path": "common/listener/listener.go",
@@ -206,7 +206,7 @@
     {
       "path": "route/conn.go",
       "base_sha256": "e2c50e01101c53b0570f8d7b60b0fee3aa4a99cec22cc6f4d4ed261e41780bb4",
-      "patched_sha256": "a10a3f1eaaf78d041e4b2f8a9e22536e6f00cca0f85259f25ef5b3f2f72858e3"
+      "patched_sha256": "dececb58225c858a7165b0e38c1992e54d1277ea5dfb1b1666afd3251917b5f3"
     }
   ]
 }

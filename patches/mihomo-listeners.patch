@@ -1,0 +1,751 @@
+diff --git a/adapter/inbound/util.go b/adapter/inbound/util.go
+--- a/adapter/inbound/util.go
++++ b/adapter/inbound/util.go
+@@ -13,12 +13,16 @@
+ 
+ func parseSocksAddr(target socks5.Addr) *C.Metadata {
+ 	metadata := &C.Metadata{}
++	if len(target) == 0 { // what ParseAddr makes of something that is no address
++		return metadata
++	}
+ 
+ 	switch target[0] {
+ 	case socks5.AtypDomainName:
++		hostLen := int(target[1]) // in one byte, 2+254 would be 0
+ 		// trim for FQDN
+-		metadata.Host = strings.TrimRight(string(target[2:2+target[1]]), ".")
+-		metadata.DstPort = uint16((int(target[2+target[1]]) << 8) | int(target[2+target[1]+1]))
++		metadata.Host = strings.TrimRight(string(target[2:2+hostLen]), ".")
++		metadata.DstPort = uint16((int(target[2+hostLen]) << 8) | int(target[2+hostLen+1]))
+ 	case socks5.AtypIPv4:
+ 		metadata.DstIP, _ = netip.AddrFromSlice(target[1 : 1+net.IPv4len])
+ 		metadata.DstPort = uint16((int(target[1+net.IPv4len]) << 8) | int(target[1+net.IPv4len+1]))
+diff --git a/listener/shadowquic/server.go b/listener/shadowquic/server.go
+--- a/listener/shadowquic/server.go
++++ b/listener/shadowquic/server.go
+@@ -28,7 +28,9 @@
+ 	"github.com/metacubex/jls-tls"
+ )
+ 
+-const ServerMaxIncomingStreams = (1 << 32) - 1
++// ServerMaxIncomingStreams is how many streams a client has at a time. Each
++// costs the server a goroutine and buffers.
++const ServerMaxIncomingStreams = 4096
+ 
+ type Listener struct {
+ 	closed       atomic.Bool
+diff --git a/listener/tuic/server.go b/listener/tuic/server.go
+--- a/listener/tuic/server.go
++++ b/listener/tuic/server.go
+@@ -25,7 +25,9 @@
+ 	"golang.org/x/exp/slices"
+ )
+ 
+-const ServerMaxIncomingStreams = (1 << 32) - 1
++// ServerMaxIncomingStreams is how many streams a client has at a time. Each
++// costs the server a goroutine and buffers.
++const ServerMaxIncomingStreams = 4096
+ 
+ type Listener struct {
+ 	closed       atomic.Bool
+diff --git a/transport/snell/snell.go b/transport/snell/snell.go
+--- a/transport/snell/snell.go
++++ b/transport/snell/snell.go
+@@ -195,8 +195,8 @@
+ 	buf.WriteByte(CommondUDPForward)
+ 	switch socks5Addr[0] {
+ 	case socks5.AtypDomainName:
+-		hostLen := socks5Addr[1]
+-		if len(socks5Addr) < 1+1+int(hostLen)+2 {
++		hostLen := int(socks5Addr[1]) // in one byte, 1+1+252+2 would be 0
++		if len(socks5Addr) < 1+1+hostLen+2 {
+ 			return 0, errors.New("snell UDP address invalid")
+ 		}
+ 		buf.Write(socks5Addr[1 : 1+1+hostLen+2])
+diff --git a/transport/tuic/server.go b/transport/tuic/server.go
+--- a/transport/tuic/server.go
++++ b/transport/tuic/server.go
+@@ -78,12 +78,62 @@
+ 	v5Handler types.ServerHandler
+ }
+ 
++// waiting is how many messages of a client that has not logged in yet are held
++// for it at a time. The login is among the first a client sends, but the path
++// may bring something else sooner.
++const waiting = 64
++
++// authDone waits until it is known who the client is, and says whether it is.
++func (s *serverHandler) authDone() bool {
++	select {
++	case <-s.authDoneV4():
++		return s.v4Handler.AuthOk()
++	case <-s.authDoneV5():
++		return s.v5Handler.AuthOk()
++	case <-s.quicConn.Context().Done():
++		return false
++	}
++}
++
++func (s *serverHandler) authDoneV4() <-chan struct{} {
++	if s.v4Handler == nil {
++		return nil
++	}
++	return s.v4Handler.AuthDone()
++}
++
++func (s *serverHandler) authDoneV5() <-chan struct{} {
++	if s.v5Handler == nil {
++		return nil
++	}
++	return s.v5Handler.AuthDone()
++}
++
++// serve starts serving a message, if need be once there is room to wait for
++// the login in.
++func (s *serverHandler) serve(slots chan struct{}, message func()) {
++	select {
++	case <-s.authDoneV4():
++		go message()
++	case <-s.authDoneV5():
++		go message()
++	case <-s.quicConn.Context().Done():
++	case slots <- struct{}{}:
++		go func() {
++			defer func() { <-slots }()
++			message()
++		}()
++	}
++}
++
+ func (s *serverHandler) handle() {
+ 	go func() {
+ 		_ = s.handleUniStream()
+ 	}()
+ 	go func() {
+-		_ = s.handleStream()
++		if s.authDone() { // no streams for a client that is not known
++			_ = s.handleStream()
++		}
+ 	}()
+ 	go func() {
+ 		_ = s.handleMessage()
+@@ -118,27 +168,34 @@
+ }
+ 
+ func (s *serverHandler) handleMessage() (err error) {
++	slots := make(chan struct{}, waiting)
+ 	for {
+ 		var message []byte
+ 		message, err = s.quicConn.ReceiveDatagram(context.Background())
+ 		if err != nil {
+ 			return err
+ 		}
+-		go func() (err error) {
+-			if len(message) > 0 {
+-				switch message[0] {
+-				case v4.VER:
+-					if s.v4Handler != nil {
+-						return s.v4Handler.HandleMessage(message)
+-					}
+-				case v5.VER:
+-					if s.v5Handler != nil {
+-						return s.v5Handler.HandleMessage(message)
+-					}
+-				}
+-			}
+-			return
+-		}()
++		if s.v4Handler != nil && s.v4Handler.AuthOk() || s.v5Handler != nil && s.v5Handler.AuthOk() {
++			s.handleDatagram(message) // nothing to wait for: in the order they came
++			continue
++		}
++		s.serve(slots, func() { s.handleDatagram(message) })
++	}
++}
++
++func (s *serverHandler) handleDatagram(message []byte) {
++	if len(message) == 0 {
++		return
++	}
++	switch message[0] {
++	case v4.VER:
++		if s.v4Handler != nil {
++			_ = s.v4Handler.HandleMessage(message)
++		}
++	case v5.VER:
++		if s.v5Handler != nil {
++			_ = s.v5Handler.HandleMessage(message)
++		}
+ 	}
+ }
+ 
+@@ -181,34 +238,34 @@
+ }
+ 
+ func (s *serverHandler) handleUniStream() (err error) {
++	slots := make(chan struct{}, waiting)
+ 	for {
+ 		var stream *quic.ReceiveStream
+ 		stream, err = s.quicConn.AcceptUniStream(context.Background())
+ 		if err != nil {
+ 			return err
+ 		}
+-		go func() (err error) {
++		s.serve(slots, func() {
+ 			defer func() {
+ 				stream.CancelRead(0)
+ 			}()
+ 			reader := bufio.NewReader(stream)
+ 			verBytes, err := reader.Peek(1)
+ 			if err != nil {
+-				return err
++				return
+ 			}
+ 
+ 			switch verBytes[0] {
+ 			case v4.VER:
+ 				if s.v4Handler != nil {
+-					return s.v4Handler.HandleUniStream(reader)
++					_ = s.v4Handler.HandleUniStream(reader)
+ 				}
+ 			case v5.VER:
+ 				if s.v5Handler != nil {
+-					return s.v5Handler.HandleUniStream(reader)
++					_ = s.v5Handler.HandleUniStream(reader)
+ 				}
+ 			}
+-			return
+-		}()
++		})
+ 	}
+ }
+ 
+diff --git a/transport/tuic/types/type.go b/transport/tuic/types/type.go
+--- a/transport/tuic/types/type.go
++++ b/transport/tuic/types/type.go
+@@ -31,6 +31,7 @@
+ 
+ type ServerHandler interface {
+ 	AuthOk() bool
++	AuthDone() <-chan struct{} // closed once it is known whether the client is
+ 	HandleTimeout()
+ 	HandleStream(conn *N.BufferedConn) (err error)
+ 	HandleMessage(message []byte) (err error)
+diff --git a/transport/tuic/v4/protocol.go b/transport/tuic/v4/protocol.go
+--- a/transport/tuic/v4/protocol.go
++++ b/transport/tuic/v4/protocol.go
+@@ -521,7 +521,7 @@
+ 		if err != nil {
+ 			return
+ 		}
+-		c.ADDR = make([]byte, addrLen+1)
++		c.ADDR = make([]byte, int(addrLen)+1) // in one byte, 255+1 would be 0
+ 		c.ADDR[0] = addrLen
+ 		_, err = io.ReadFull(reader, c.ADDR[1:])
+ 		if err != nil {
+diff --git a/transport/tuic/v4/server.go b/transport/tuic/v4/server.go
+--- a/transport/tuic/v4/server.go
++++ b/transport/tuic/v4/server.go
+@@ -53,6 +53,10 @@
+ 	return s.authOk.Load()
+ }
+ 
++func (s *serverHandler) AuthDone() <-chan struct{} {
++	return s.authCh
++}
++
+ func (s *serverHandler) HandleTimeout() {
+ 	s.authOnce.Do(func() {
+ 		_ = s.quicConn.CloseWithError(AuthenticationTimeout, "AuthenticationTimeout")
+diff --git a/transport/tuic/v5/frag.go b/transport/tuic/v5/frag.go
+--- a/transport/tuic/v5/frag.go
++++ b/transport/tuic/v5/frag.go
+@@ -2,10 +2,10 @@
+ 
+ import (
+ 	"bytes"
++	"errors"
++	"math"
+ 	"sync"
+ 
+-	"github.com/metacubex/mihomo/common/lru"
+-
+ 	"github.com/metacubex/quic-go"
+ )
+ 
+@@ -16,8 +16,15 @@
+ // "-3" from quic-go's DatagramFrame.MaxDataLen
+ var MaxFragSize = 1200 - PacketOverHead - 3
+ 
++// errNoRoom is for a client that says it takes datagrams so small that nothing,
++// or next to nothing, has room beside the header.
++var errNoRoom = errors.New("tuic: the other side takes too small datagrams")
++
+ func fragWriteNative(quicConn *quic.Conn, packet Packet, buf *bytes.Buffer, fragSize int) (err error) {
+ 	fullPayload := packet.DATA
++	if fragSize <= 0 || len(fullPayload) > fragSize*math.MaxUint8 {
++		return errNoRoom
++	}
+ 	off := 0
+ 	fragID := uint8(0)
+ 	fragCount := uint8((len(fullPayload) + fragSize - 1) / fragSize) // round up
+@@ -48,28 +55,24 @@
+ 	return
+ }
+ 
+-type deFragger struct {
+-	lru  *lru.LruCache[uint16, *packetBag]
+-	once sync.Once
+-}
++// unfinished is how many datagrams can miss pieces at a time. A piece that is
++// lost never comes, and the other side need not send any: a later datagram
++// takes the place then.
++const unfinished = 64
+ 
+-type packetBag struct {
+-	frags []*Packet
+-	count uint8
++// deFragger puts together the datagrams that come in pieces, of all the
++// associations of a connection.
++type deFragger struct {
+ 	mutex sync.Mutex
++	bags  *[unfinished]packetBag // nil until there is a piece
+ }
+ 
+-func newPacketBag() *packetBag {
+-	return new(packetBag)
+-}
+-
+-func (d *deFragger) init() {
+-	if d.lru == nil {
+-		d.lru = lru.New(
+-			lru.WithAge[uint16, *packetBag](10),
+-			lru.WithUpdateAgeOnGet[uint16, *packetBag](),
+-		)
+-	}
++type packetBag struct {
++	assocID uint16
++	pktID   uint16
++	missing int
++	size    int
++	frags   []*Packet
+ }
+ 
+ func (d *deFragger) Feed(m *Packet) *Packet {
+@@ -80,28 +83,30 @@
+ 		// wtf is this?
+ 		return nil
+ 	}
+-	d.once.Do(d.init) // lazy init
+-	bag, _ := d.lru.GetOrStore(m.PKT_ID, newPacketBag)
+-	bag.mutex.Lock()
+-	defer bag.mutex.Unlock()
+-	if int(m.FRAG_TOTAL) != len(bag.frags) {
+-		// new message, clear previous state
+-		bag.frags = make([]*Packet, m.FRAG_TOTAL)
+-		bag.count = 1
+-		bag.frags[m.FRAG_ID] = m
+-		return nil
++	d.mutex.Lock()
++	defer d.mutex.Unlock()
++	if d.bags == nil {
++		d.bags = new([unfinished]packetBag)
+ 	}
+-	if bag.frags[m.FRAG_ID] != nil {
++	bag := &d.bags[(uint32(m.ASSOC_ID)*31+uint32(m.PKT_ID))%unfinished]
++	if bag.missing == 0 || bag.assocID != m.ASSOC_ID || bag.pktID != m.PKT_ID || len(bag.frags) != int(m.FRAG_TOTAL) {
++		*bag = packetBag{assocID: m.ASSOC_ID, pktID: m.PKT_ID, missing: int(m.FRAG_TOTAL), frags: make([]*Packet, m.FRAG_TOTAL)}
++	} else if bag.frags[m.FRAG_ID] != nil {
+ 		return nil
+ 	}
+ 	bag.frags[m.FRAG_ID] = m
+-	bag.count++
+-	if int(bag.count) != len(bag.frags) {
++	bag.missing--
++	bag.size += len(m.DATA)
++	if bag.size > math.MaxUint16 { // more than a datagram can have
++		*bag = packetBag{}
++		return nil
++	}
++	if bag.missing > 0 {
+ 		return nil
+ 	}
+ 
+ 	// all fragments received, assemble
+-	var data []byte
++	data := make([]byte, 0, bag.size)
+ 	for _, frag := range bag.frags {
+ 		data = append(data, frag.DATA...)
+ 	}
+@@ -110,7 +115,6 @@
+ 	p.DATA = data
+ 	p.FRAG_ID = 0
+ 	p.FRAG_TOTAL = 1
+-	bag.frags = nil
+-	d.lru.Delete(m.PKT_ID)
++	*bag = packetBag{}
+ 	return &p
+ }
+diff --git a/transport/tuic/v5/protocol.go b/transport/tuic/v5/protocol.go
+--- a/transport/tuic/v5/protocol.go
++++ b/transport/tuic/v5/protocol.go
+@@ -271,14 +271,28 @@
+ 	if err != nil {
+ 		return
+ 	}
+-	c.DATA = make([]byte, c.SIZE)
+-	_, err = io.ReadFull(reader, c.DATA)
+-	if err != nil {
+-		return
+-	}
++	c.DATA, err = readData(reader, int(c.SIZE))
+ 	return
+ }
+ 
++// readData makes room for the data as it comes. A few bytes are enough to say
++// that there will be 64 KB, on each of thousands of streams.
++func readData(reader io.Reader, size int) (data []byte, err error) {
++	room := 2048
++	for len(data) < size {
++		if room > size {
++			room = size
++		}
++		read := len(data)
++		data = append(data, make([]byte, room-read)...)
++		if _, err = io.ReadFull(reader, data[read:]); err != nil {
++			return nil, err
++		}
++		room *= 4
++	}
++	return data, nil
++}
++
+ func ReadPacket(reader BufferedReader) (c Packet, err error) {
+ 	head, err := ReadCommandHead(reader)
+ 	if err != nil {
+@@ -500,17 +514,19 @@
+ 		if err != nil {
+ 			return
+ 		}
+-		c.ADDR = make([]byte, addrLen+1)
++		c.ADDR = make([]byte, int(addrLen)+1) // in one byte, 255+1 would be 0
+ 		c.ADDR[0] = addrLen
+ 		_, err = io.ReadFull(reader, c.ADDR[1:])
+ 		if err != nil {
+ 			return
+ 		}
+-	}
+-
+-	if c.TYPE == AtypNone {
++	case AtypNone:
++		return
++	default:
++		err = fmt.Errorf("unknown address type: %d", c.TYPE)
+ 		return
+ 	}
++
+ 	err = binary.Read(reader, binary.BigEndian, &c.PORT)
+ 	if err != nil {
+ 		return
+diff --git a/transport/tuic/v5/server.go b/transport/tuic/v5/server.go
+--- a/transport/tuic/v5/server.go
++++ b/transport/tuic/v5/server.go
+@@ -46,13 +46,18 @@
+ 	authUUID atomic.TypedValue[string]
+ 	authOnce sync.Once
+ 
+-	udpInputMap xsync.Map[uint16, *serverUDPInput]
++	udpInputMap xsync.Map[uint16, *atomic.Bool] // whether the association is closed
++	deFragger
+ }
+ 
+ func (s *serverHandler) AuthOk() bool {
+ 	return s.authOk.Load()
+ }
+ 
++func (s *serverHandler) AuthDone() <-chan struct{} {
++	return s.authCh
++}
++
+ func (s *serverHandler) HandleTimeout() {
+ 	s.authOnce.Do(func() {
+ 		_ = s.quicConn.CloseWithError(AuthenticationTimeout, "AuthenticationTimeout")
+@@ -91,18 +96,16 @@
+ 	if !s.authOk.Load() {
+ 		return
+ 	}
+-	var assocId uint16
+-
+-	assocId = packet.ASSOC_ID
+-
+-	input, _ := s.udpInputMap.LoadOrStoreFn(assocId, func() *serverUDPInput { return &serverUDPInput{} })
+-	if input.writeClosed.Load() {
+-		return nil
+-	}
+-	packetPtr := input.Feed(packet)
++	packetPtr := s.deFragger.Feed(packet)
+ 	if packetPtr == nil {
+ 		return
+ 	}
++	assocId := packet.ASSOC_ID
++
++	writeClosed, _ := s.udpInputMap.LoadOrStoreFn(assocId, func() *atomic.Bool { return &atomic.Bool{} })
++	if writeClosed.Load() {
++		return nil
++	}
+ 
+ 	pc := &quicStreamPacketConn{
+ 		connId:                assocId,
+@@ -112,7 +115,7 @@
+ 		maxUdpRelayPacketSize: s.MaxUdpRelayPacketSize,
+ 		deferQuicConnFn:       nil,
+ 		closeDeferFn:          nil,
+-		writeClosed:           &input.writeClosed,
++		writeClosed:           writeClosed,
+ 	}
+ 
+ 	return s.HandleUdpFn(packetPtr.ADDR.SocksAddr(), &serverUDPPacket{
+@@ -175,6 +178,10 @@
+ 			close(s.authCh)
+ 		})
+ 	case PacketType:
++		<-s.authCh // the datagram may be a large one
++		if !s.authOk.Load() {
++			return
++		}
+ 		var packet Packet
+ 		packet, err = ReadPacketWithHead(commandHead, reader)
+ 		if err != nil {
+@@ -187,18 +194,13 @@
+ 		if err != nil {
+ 			return
+ 		}
+-		if input, loaded := s.udpInputMap.LoadAndDelete(disassociate.ASSOC_ID); loaded {
+-			input.writeClosed.Store(true)
++		if writeClosed, loaded := s.udpInputMap.LoadAndDelete(disassociate.ASSOC_ID); loaded {
++			writeClosed.Store(true)
+ 		}
+ 	}
+ 	return
+ }
+ 
+-type serverUDPInput struct {
+-	writeClosed atomic.Bool
+-	deFragger
+-}
+-
+ type serverUDPPacket struct {
+ 	pc     *quicStreamPacketConn
+ 	packet *Packet
+diff --git a/transport/shadowquic/packet.go b/transport/shadowquic/packet.go
+--- a/transport/shadowquic/packet.go
++++ b/transport/shadowquic/packet.go
+@@ -50,8 +50,11 @@
+ 	}
+ 	go a.readControl()
+ 	go func() {
+-		<-parent.ctx.Done()
+-		_ = a.Close()
++		select {
++		case <-parent.ctx.Done():
++			_ = a.Close()
++		case <-a.closed:
++		}
+ 	}()
+ 	return a
+ }
+diff --git a/transport/shadowquic/protocol.go b/transport/shadowquic/protocol.go
+--- a/transport/shadowquic/protocol.go
++++ b/transport/shadowquic/protocol.go
+@@ -155,6 +155,24 @@
+ 	return err
+ }
+ 
++// readPayload makes room for a payload as it comes. Two bytes are enough to say
++// that there will be 64 KB, on each of thousands of streams.
++func readPayload(r io.Reader, size int) (payload []byte, err error) {
++	room := 2048
++	for len(payload) < size {
++		if room > size {
++			room = size
++		}
++		read := len(payload)
++		payload = append(payload, make([]byte, room-read)...)
++		if _, err = io.ReadFull(r, payload[read:]); err != nil {
++			return nil, err
++		}
++		room *= 4
++	}
++	return payload, nil
++}
++
+ func ReadUint16(r io.Reader) (uint16, error) {
+ 	var buf [2]byte
+ 	if _, err := io.ReadFull(r, buf[:]); err != nil {
+diff --git a/transport/shadowquic/state.go b/transport/shadowquic/state.go
+--- a/transport/shadowquic/state.go
++++ b/transport/shadowquic/state.go
+@@ -2,7 +2,6 @@
+ 
+ import (
+ 	"context"
+-	"io"
+ 	"net"
+ 	"sync"
+ 
+@@ -11,7 +10,10 @@
+ 	"github.com/metacubex/jls-quic-go"
+ )
+ 
+-const maxPendingPacketsPerID = 32
++const (
++	maxPendingPacketsPerID = 32
++	maxPendingIDs          = 64
++)
+ 
+ type udpMode uint8
+ 
+@@ -35,12 +37,19 @@
+ 	nextID     uint16
+ 	activeSend map[uint16]struct{}
+ 	recv       map[uint16]*recvSlot
++	pending    []pendingPackets
+ }
+ 
+ type recvSlot struct {
+-	ready   chan struct{}
+-	target  *recvTarget
+-	pending [][]byte
++	ready  chan struct{}
++	target *recvTarget
++}
++
++// pendingPackets wait for the address that their ID stands for. It comes in a
++// stream, which datagrams can overtake.
++type pendingPackets struct {
++	id      uint16
++	packets [][]byte
+ }
+ 
+ type recvTarget struct {
+@@ -124,8 +133,8 @@
+ 		if err != nil {
+ 			return
+ 		}
+-		payload := make([]byte, int(length))
+-		if _, err = io.ReadFull(stream, payload); err != nil {
++		payload, err := readPayload(stream, int(length))
++		if err != nil {
+ 			return
+ 		}
+ 		target.assoc.deliver(receivedPacket{
+@@ -149,16 +158,33 @@
+ 		})
+ 		return
+ 	}
+-	if slot == nil {
+-		slot = &recvSlot{ready: make(chan struct{})}
+-		s.recv[id] = slot
++	defer s.mu.Unlock()
++	for i := range s.pending {
++		if waiting := &s.pending[i]; waiting.id == id {
++			if len(waiting.packets) < maxPendingPacketsPerID {
++				waiting.packets = append(waiting.packets, payload)
++			}
++			return
++		}
+ 	}
+-	if len(slot.pending) < maxPendingPacketsPerID {
+-		packet := make([]byte, len(payload))
+-		copy(packet, payload)
+-		slot.pending = append(slot.pending, packet)
++	// The address of the oldest may never come: a packet may be late for an
++	// association that is closed already.
++	if len(s.pending) == maxPendingIDs {
++		s.takePending(s.pending[0].id)
++	}
++	s.pending = append(s.pending, pendingPackets{id: id, packets: [][]byte{payload}})
++}
++
++func (s *connState) takePending(id uint16) [][]byte {
++	for i, waiting := range s.pending {
++		if waiting.id == id {
++			copy(s.pending[i:], s.pending[i+1:])
++			s.pending[len(s.pending)-1] = pendingPackets{}
++			s.pending = s.pending[:len(s.pending)-1]
++			return waiting.packets
++		}
+ 	}
+-	s.mu.Unlock()
++	return nil
+ }
+ 
+ func (s *connState) waitRecvTarget(id uint16) (*recvTarget, error) {
+@@ -189,6 +215,7 @@
+ 	netAddr := AddrToNetAddr(addr)
+ 
+ 	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	slot := s.recv[id]
+ 	if slot == nil {
+ 		slot = &recvSlot{ready: make(chan struct{})}
+@@ -196,14 +223,11 @@
+ 	}
+ 	wasPending := slot.target == nil
+ 	slot.target = &recvTarget{assoc: assoc, addr: addr, net: netAddr}
+-	pending := slot.pending
+-	slot.pending = nil
+ 	if wasPending {
+ 		close(slot.ready)
+ 	}
+-	s.mu.Unlock()
+-
+-	for _, packet := range pending {
++	// Those that come from now on follow these.
++	for _, packet := range s.takePending(id) {
+ 		assoc.deliver(receivedPacket{
+ 			data:      packet,
+ 			addr:      netAddr,
+diff --git a/transport/shadowquic/state_test.go b/transport/shadowquic/state_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/shadowquic/state_test.go
+@@ -0,0 +1,38 @@
++package shadowquic
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/transport/socks5"
++)
++
++// Datagrams overtake the address that their ID stands for. They wait for it, but
++// those whose address never comes must not take all memory.
++func TestPacketsWaitForTheirAddress(t *testing.T) {
++	state := &connState{recv: make(map[uint16]*recvSlot)}
++	for id := 0; id < 1<<16; id++ {
++		for i := byte(0); i < 3; i++ {
++			state.feedDatagram(uint16(id), []byte{i})
++		}
++	}
++	if len(state.pending) > maxPendingIDs || cap(state.pending) > 2*maxPendingIDs || len(state.recv) != 0 {
++		t.Fatalf("packets of %d addresses wait, and %d are known", len(state.pending), len(state.recv))
++	}
++	addr := socks5.ParseAddr("192.0.2.1:53")
++	for id, want := range map[uint16]int{1<<16 - 1: 3, 1<<16 - maxPendingIDs: 3, 0: 0} {
++		assoc := &association{input: make(chan receivedPacket, packetInputQueue), closed: make(chan struct{})}
++		state.storeRecv(id, assoc, addr)
++		state.feedDatagram(id, []byte{byte(want)})
++		if len(assoc.input) != want+1 {
++			t.Fatalf("address %d gets %d packets, not %d", id, len(assoc.input), want+1)
++		}
++		for i := 0; i <= want; i++ {
++			if packet := <-assoc.input; packet.data[0] != byte(i) {
++				t.Fatalf("packet %d of address %d came as number %d", packet.data[0], id, i)
++			}
++		}
++	}
++	if len(state.pending) != maxPendingIDs-2 {
++		t.Fatalf("packets of %d addresses wait", len(state.pending))
++	}
++}

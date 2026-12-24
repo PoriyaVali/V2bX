@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare verified local TLS and protobuf dependency patches without changing go.mod/go.sum.
+"""Prepare the verified dependency patches in patches/ without changing go.mod/go.sum.
 
 Run from any directory; pass --go when the pinned toolchain is not on PATH.
 The default is offline. Use the returned audit.mod with Go commands run from
@@ -25,7 +25,16 @@ from typing import Any
 
 
 SCHEMA = 1
-METADATA = ("xray-tls-lifecycle.json", "sing-box-tls-lifecycle.json", "gax-proto-path.json")
+METADATA = (
+    "xray-tls-lifecycle.json",
+    "sing-box-tls-lifecycle.json",
+    "gax-proto-path.json",
+    "mihomo-listeners.json",
+    "hysteria-datagrams.json",
+    "metacubex-sing-quic.json",
+    "sing-mux.json",
+    "metacubex-sing-mux.json",
+)
 
 
 class PreparationError(Exception):

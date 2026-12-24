@@ -1,0 +1,298 @@
+diff --git a/h2mux.go b/h2mux.go
+--- a/h2mux.go
++++ b/h2mux.go
+@@ -25,11 +25,12 @@
+ var _ abstractSession = (*h2MuxServerSession)(nil)
+ 
+ type h2MuxServerSession struct {
+-	server  http2.Server
+-	active  atomic.Int32
+-	conn    net.Conn
+-	inbound chan net.Conn
+-	done    chan struct{}
++	server    http2.Server
++	active    atomic.Int32
++	conn      net.Conn
++	inbound   chan net.Conn
++	closeOnce sync.Once
++	done      chan struct{}
+ }
+ 
+ func newH2MuxServer(conn net.Conn) *h2MuxServerSession {
+@@ -56,12 +57,16 @@
+ 	defer s.active.Add(-1)
+ 	writer.WriteHeader(http.StatusOK)
+ 	conn := newHTTP2Wrapper(newHTTPConn(request.Body, writer), writer.(http.Flusher))
+-	s.inbound <- conn
++	select {
++	case s.inbound <- conn:
++	case <-s.done: // nobody accepts it
++	}
+ 	select {
+ 	case <-conn.done:
+ 	case <-s.done:
+ 		_ = conn.Close()
+ 	}
++	conn.settle(writer)
+ }
+ 
+ func (s *h2MuxServerSession) Open() (net.Conn, error) {
+@@ -82,11 +87,11 @@
+ }
+ 
+ func (s *h2MuxServerSession) Close() error {
+-	select {
+-	case <-s.done:
+-	default:
++	// Those who serve the connection and those who accept its streams both
++	// close it, at the same time if need be.
++	s.closeOnce.Do(func() {
+ 		close(s.done)
+-	}
++	})
+ 	return s.conn.Close()
+ }
+ 
+@@ -105,10 +110,10 @@
+ 
+ type h2MuxConnWrapper struct {
+ 	N.ExtendedConn
+-	flusher http.Flusher
+-	access  sync.Mutex
+-	closed  bool
+-	done    chan struct{}
++	flusher   http.Flusher
++	access    sync.Mutex // of the http.ResponseWriter
++	closeOnce sync.Once
++	done      chan struct{}
+ }
+ 
+ func newHTTP2Wrapper(conn net.Conn, flusher http.Flusher) *h2MuxConnWrapper {
+@@ -122,7 +127,7 @@
+ func (w *h2MuxConnWrapper) Write(p []byte) (n int, err error) {
+ 	w.access.Lock()
+ 	defer w.access.Unlock()
+-	if w.closed {
++	if w.isClosed() {
+ 		return 0, net.ErrClosed
+ 	}
+ 	n, err = w.ExtendedConn.Write(p)
+@@ -135,7 +140,8 @@
+ func (w *h2MuxConnWrapper) WriteBuffer(buffer *buf.Buffer) error {
+ 	w.access.Lock()
+ 	defer w.access.Unlock()
+-	if w.closed {
++	if w.isClosed() {
++		buffer.Release()
+ 		return net.ErrClosed
+ 	}
+ 	err := w.ExtendedConn.WriteBuffer(buffer)
+@@ -145,16 +151,34 @@
+ 	return err
+ }
+ 
+-func (w *h2MuxConnWrapper) Close() error {
+-	w.access.Lock()
++func (w *h2MuxConnWrapper) isClosed() bool {
+ 	select {
+ 	case <-w.done:
++		return true
+ 	default:
++		return false
++	}
++}
++
++// Close does not wait for a writer, which may wait for a client that does not
++// read: settle ends that.
++func (w *h2MuxConnWrapper) Close() error {
++	w.closeOnce.Do(func() {
+ 		close(w.done)
++	})
++	return w.ExtendedConn.Close()
++}
++
++// settle returns once nobody uses the writer any more, which is over when
++// ServeHTTP returns. The stream is reset if somebody waits to write.
++func (w *h2MuxConnWrapper) settle(writer http.ResponseWriter) {
++	if !w.access.TryLock() {
++		if stream, loaded := writer.(interface{ SetWriteDeadline(time.Time) error }); loaded {
++			_ = stream.SetWriteDeadline(time.Unix(1, 0))
++		}
++		w.access.Lock()
+ 	}
+-	w.closed = true
+ 	w.access.Unlock()
+-	return w.ExtendedConn.Close()
+ }
+ 
+ func (w *h2MuxConnWrapper) Upstream() any {
+@@ -181,6 +205,8 @@
+ 		},
+ 	}
+ 	session.transport.ConnPool = session
++	session.access.Lock() // it may be over, and MarkDead called, before it is set
++	defer session.access.Unlock()
+ 	clientConn, err := session.transport.NewClientConn(conn)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/h2mux_conn.go b/h2mux_conn.go
+--- a/h2mux_conn.go
++++ b/h2mux_conn.go
+@@ -42,7 +42,7 @@
+ }
+ 
+ func (c *httpConn) Read(b []byte) (n int, err error) {
+-	if c.reader == nil {
++	if c.create != nil { // setup runs elsewhere
+ 		<-c.create
+ 		if c.err != nil {
+ 			return 0, c.err
+@@ -58,8 +58,9 @@
+ }
+ 
+ func (c *httpConn) Close() error {
+-	if c.cancel != nil {
+-		c.cancel()
++	if c.create != nil {
++		c.cancel() // which ends the request, and what there is of an answer
++		return common.Close(c.writer)
+ 	}
+ 	return common.Close(c.reader, c.writer)
+ }
+diff --git a/h2mux_test.go b/h2mux_test.go
+new file mode 100644
+--- /dev/null
++++ b/h2mux_test.go
+@@ -0,0 +1,132 @@
++package mux
++
++import (
++	"io"
++	"net"
++	"runtime"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++func h2MuxPair(t *testing.T) (*h2MuxClientSession, *h2MuxServerSession) {
++	t.Helper()
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	near, err := net.Dial("tcp", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	far, err := listener.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	server := newH2MuxServer(far)
++	client, err := newH2MuxClient(near)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return client, server
++}
++
++// Streams come while the connection is ended from several sides. Those that
++// came too late waited for good to be accepted, and when two closed the
++// connection at the same time the process ended.
++func TestH2MuxStreamsEndWithTheirConnection(t *testing.T) {
++	for i := 0; i < 100; i++ {
++		client, server := h2MuxPair(t)
++		var group sync.WaitGroup
++		run := func(f func()) {
++			group.Add(1)
++			go func() {
++				defer group.Done()
++				f()
++			}()
++		}
++		run(func() {
++			for j := 0; j < 10; j++ {
++				if conn, err := server.Accept(); err == nil {
++					_ = conn.Close()
++				}
++			}
++		})
++		for j := 0; j < 50; j++ {
++			run(func() {
++				if conn, err := client.Open(); err == nil {
++					_, _ = conn.Write([]byte("hello"))
++				}
++			})
++		}
++		time.Sleep(time.Duration(i%10) * 200 * time.Microsecond)
++		for j := 0; j < 4; j++ {
++			run(func() { _ = server.Close() })
++		}
++		run(func() { _ = client.Close() })
++		group.Wait()
++	}
++	var left int
++	for i := 0; i < 50; i++ {
++		stacks := make([]byte, 64<<20)
++		if left = strings.Count(string(stacks[:runtime.Stack(stacks, true)]), "h2MuxServerSession).ServeHTTP("); left == 0 {
++			return
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	t.Fatalf("%d streams are left of connections that have ended", left)
++}
++
++// Close returned once the client had taken what was being written, if it ever
++// did.
++func TestH2MuxCloseDoesNotWaitForTheClient(t *testing.T) {
++	client, server := h2MuxPair(t)
++	defer client.Close()
++	defer server.Close()
++	open := func() (near net.Conn, far net.Conn) {
++		near, err := client.Open()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err = near.Write([]byte("hello")); err != nil {
++			t.Fatal(err)
++		}
++		if far, err = server.Accept(); err != nil {
++			t.Fatal(err)
++		}
++		return near, far
++	}
++	stalled, far := open()
++	written := make(chan error, 1)
++	go func() {
++		var err error
++		for data := make([]byte, 32<<10); err == nil; {
++			_, err = far.Write(data)
++		}
++		written <- err
++	}()
++	time.Sleep(200 * time.Millisecond) // which fills the window of the client
++	closed := make(chan error, 1)
++	go func() { closed <- far.Close() }()
++	for _, returned := range []chan error{closed, written} {
++		select {
++		case <-returned:
++		case <-time.After(3 * time.Second):
++			t.Fatal("it waits for a client that takes nothing")
++		}
++	}
++	if n, err := io.Copy(io.Discard, stalled); err == nil {
++		t.Fatalf("the client takes the first %d bytes for all there is", n)
++	}
++	// The other streams of the connection go on.
++	near, far := open()
++	if _, err := far.Write([]byte("and you")); err != nil {
++		t.Fatal(err)
++	}
++	_ = far.Close()
++	if answer, err := io.ReadAll(near); err != nil || string(answer) != "and you" {
++		t.Fatalf("got %q, %v", answer, err)
++	}
++}

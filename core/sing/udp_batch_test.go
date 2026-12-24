@@ -5,6 +5,8 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -88,6 +90,55 @@ func TestSing_AUserAtTheSpeedLimitHoldsUpNobodysUDP(t *testing.T) {
 	served("while a user sends too fast")
 	b.DelUsers([]panel.UserInfo{limited}, "ss", info)
 	served("after that user is gone")
+}
+
+// 🔴 A UDP session that the node refuses, to an address of a private network
+// for example, left a goroutine and the state of its connection behind, for as
+// long as the process ran.
+func TestSing_RefusedUDPLeavesNothingBehind(t *testing.T) {
+	b, info, port := ssNode(t, false)
+	user := panel.UserInfo{Id: 7, Uuid: "3b1f6c1e-5d7a-4c55-9b0e-6f2d7e8a9c10"}
+	b.AddUsers(&vCore.AddUsersParams{Tag: "ss", Users: []panel.UserInfo{user}, NodeInfo: info})
+	limiter.AddLimiter("ss", &conf.LimitConfig{}, []panel.UserInfo{user}, map[int]int{})
+	t.Cleanup(func() { limiter.DeleteLimiter("ss") })
+	node := "127.0.0.1:" + strconv.Itoa(port)
+	m, _ := shadowaead.New("aes-128-gcm", nil, user.Uuid)
+	refused := M.ParseSocksaddr("10.1.2.3:53")
+	const sessions = 100
+	before := runtime.NumGoroutine()
+	for range sessions {
+		raw, err := net.Dial("udp", node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.DialPacketConn(raw).WriteTo([]byte("hello"), refused); err != nil {
+			t.Fatal(err)
+		}
+		raw.Close()
+		// the same over TCP
+		stream, err := net.Dial("tcp", node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := m.DialEarlyConn(stream, M.Socksaddr{Fqdn: uot.MagicAddress})
+		over := uot.NewLazyConn(conn, uot.Request{IsConnect: true, Destination: refused})
+		if _, err := over.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+		stream.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := stream.Read(make([]byte, 1)); err == nil || os.IsTimeout(err) {
+			t.Fatal("not refused: ", err)
+		}
+		stream.Close()
+	}
+	left := 0
+	for range 50 {
+		if left = runtime.NumGoroutine() - before; left < sessions/10 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Errorf("%d goroutines are left of %d refused sessions", left, 2*sessions)
 }
 
 // The batches of a stream are what sing-box's own code writes and reads one

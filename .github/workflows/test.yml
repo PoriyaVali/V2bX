@@ -150,7 +150,10 @@ jobs:
             github.com/xtls/xray-core/proxy/shadowsocks_2022 \
             github.com/xtls/xray-core/proxy/vmess \
             github.com/metacubex/sing/common/canceler \
-            github.com/metacubex/sing-vmess
+            github.com/metacubex/sing-vmess \
+            github.com/sagernet/sing-mux \
+            github.com/metacubex/sing-mux \
+            github.com/metacubex/mihomo/transport/shadowquic
           # Upstream's tests with 100,000 users take minutes under the detector.
           go test -race -count=3 -timeout 2m github.com/xtls/xray-core/proxy/vmess/aead -skip Massive
           go test -race -count=3 -timeout 2m -tags "with_grpc" github.com/sagernet/sing-box/transport/v2raygrpc
@@ -209,6 +212,9 @@ jobs:
         env:
           GOEXPERIMENT: jsonv2
         run: |
+          go test -count=1 -timeout 10m \
+            -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor mdns trusttunnel mihomo" \
+            ./core/...
           go test -count=1 -timeout 20m \
             -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor mdns trusttunnel mihomo" \
             ./cmd -run '^(TestIrboardServedNodes(OnEveryCore|RefuseBlockedDatagrams|BillCutOffAndLimit|LetAStalledUserGo)|TestEveryCoreResolvesThroughTheForwarder)$'

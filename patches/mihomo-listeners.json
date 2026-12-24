@@ -1,0 +1,86 @@
+{
+  "module": "github.com/PoriyaVali/mihomo",
+  "module_path": "github.com/metacubex/mihomo",
+  "version": "v1.19.32-dm5.0.20261030192231-3de39671cc05",
+  "module_sum": "h1:4O5d7B4kXPGt34uK8f7Wrxzi25xNm0pGvUusvuBaU/c=",
+  "go_mod_sum": "h1:JmJlJVMk6w66wxd9usKYsDhcdZ5sXTOIuiJj8y4vOTo=",
+  "patch": "mihomo-listeners.patch",
+  "patch_sha256": "94ad7eec3d4197b56e65306896636b545e6546d83e8e5b0c676f1caf1740ead6",
+  "files": [
+    {
+      "path": "adapter/inbound/util.go",
+      "base_sha256": "8ec3e3a9b0cdbc2ad0175f94f2674584e99a35171b64adb95012d8d5478021c2",
+      "patched_sha256": "9a3091bcd2477b9c31034cc670bd9193a3fd716356f790dc36acb70cac00366d"
+    },
+    {
+      "path": "listener/shadowquic/server.go",
+      "base_sha256": "78333477e670f17710c1c2caf6399d937c9ec8136fa48c82adecb14967c5f07c",
+      "patched_sha256": "1d432325f2d7df63409004b54ea36cec6593fc55122dc8e73012b53bf95b85b2"
+    },
+    {
+      "path": "listener/tuic/server.go",
+      "base_sha256": "672b404b3ad26f63e74e7841cb1ff10f4b0cf31ed9db430c6d9651b1eb45450d",
+      "patched_sha256": "cf224d1d8103d91062d578611fad6609b5bdb8c418af5186be242976e4d3648d"
+    },
+    {
+      "path": "transport/snell/snell.go",
+      "base_sha256": "e10e2bd5af5adcd1b06547c2c98027853956f63f01be425387c2dad6636f00c6",
+      "patched_sha256": "b3fa903a3f832e0832a8aa826f5ce503828df7186ad939f39c9779dc7f129500"
+    },
+    {
+      "path": "transport/tuic/server.go",
+      "base_sha256": "654527792b81c122e35c5b5f12853055256599e88a935e6cf38edc22263b91bf",
+      "patched_sha256": "298a72d6e25a79ee510db0916593f82ce0c63b35ecf0074717e451ca55d13089"
+    },
+    {
+      "path": "transport/tuic/types/type.go",
+      "base_sha256": "7d78a9cc0810e83aa8757a87cc3355c40ebb7d0e9a7333fc05f36ff6c3c82a01",
+      "patched_sha256": "207c2f53b37005d437c36f25aae9b375c16eb6963e27bd329d80c0558768e498"
+    },
+    {
+      "path": "transport/tuic/v4/protocol.go",
+      "base_sha256": "9878287c25ecf245ed37a495d5a45d382ef7f19a00eb6b95dc3430f3d4636759",
+      "patched_sha256": "8fb0589a082c27e135c9180000baeb956f718b05b62d89b1b94b68d14c42d444"
+    },
+    {
+      "path": "transport/tuic/v4/server.go",
+      "base_sha256": "5af59791db3d81154bdd7056e8e8674e01ef89ee7a752a7f0532d7d410f65639",
+      "patched_sha256": "421d125eb2e6d91e9d0f4ba7a7867ed87024c01936c04da2257879130cfd21f6"
+    },
+    {
+      "path": "transport/tuic/v5/frag.go",
+      "base_sha256": "78a202d1707900c04a90fb9b183eaf897d4283f753ee09933108e126748b01e0",
+      "patched_sha256": "91992a653cbedc0a3f1b479b2fceb469e5be1cf64725db67d5eea189c6bc2461"
+    },
+    {
+      "path": "transport/tuic/v5/protocol.go",
+      "base_sha256": "8878b419ae27f98b3b47d9cff019291fa2895d60bb19a5f7c585609e1d682e4c",
+      "patched_sha256": "966c2c2920541464e2a965c4f45be95c69f951a63c4da6cde87223df33e7be5b"
+    },
+    {
+      "path": "transport/tuic/v5/server.go",
+      "base_sha256": "c3a42fe35eec3330a45ab1e09237cc90fbbd5cd4edcb846f944e54777c3957c1",
+      "patched_sha256": "71e0c551f13cb54dc54f5e45991131d2ecd7f73044c15f971547e00dc3bacfcf"
+    },
+    {
+      "path": "transport/shadowquic/packet.go",
+      "base_sha256": "f06d5033e2b702be926464012c5b4ea096e35fb1170537b73bcf939847c37d55",
+      "patched_sha256": "48189f7504d835f8813c76517a82d59214d75b5d767320852aa5c2a836bedc27"
+    },
+    {
+      "path": "transport/shadowquic/protocol.go",
+      "base_sha256": "69dd870eaaae0e9c8bde0d537827d4712d4da68d2d95ad8c51788f04a8cd6548",
+      "patched_sha256": "da7ee25028248d7c5323387c4bcfb860dade1aefc69900f317633057b7c7af23"
+    },
+    {
+      "path": "transport/shadowquic/state.go",
+      "base_sha256": "d8eabac10c060208e71a518c4040f369b56158c9b12211699a264cdee22cf6ac",
+      "patched_sha256": "30593c7f775fc47280198b8ed1cb61addb5697d268a3f298894c64ad88c93d6b"
+    },
+    {
+      "path": "transport/shadowquic/state_test.go",
+      "base_sha256": null,
+      "patched_sha256": "dfb506cd65eac904e28fbc4dc7c2bdefb4a3d2e468fa47e034d40404b2b4f004"
+    }
+  ]
+}

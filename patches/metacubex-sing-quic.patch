@@ -1,0 +1,241 @@
+diff --git a/hysteria2/packet.go b/hysteria2/packet.go
+--- a/hysteria2/packet.go
++++ b/hysteria2/packet.go
+@@ -18,7 +18,6 @@
+ 	"github.com/metacubex/sing-quic/hysteria2/internal/protocol"
+ 	"github.com/metacubex/sing/common"
+ 	"github.com/metacubex/sing/common/buf"
+-	"github.com/metacubex/sing/common/cache"
+ 	M "github.com/metacubex/sing/common/metadata"
+ 	N "github.com/metacubex/sing/common/network"
+ 	"github.com/metacubex/sing/common/pipe"
+@@ -84,11 +83,17 @@
+ 	return 8 + int(quicvarint.Len(uint64(len(m.destination)))) + len(m.destination)
+ }
+ 
++// fragUDPMessage returns the message in fragments of at most maxPacketSize
++// bytes, or nothing if it takes more than there can be. The other side says how
++// large a datagram it takes.
+ func fragUDPMessage(message *udpMessage, maxPacketSize int) []*udpMessage {
+ 	udpMTU := maxPacketSize - message.headerSize()
+ 	if message.data.Len() <= udpMTU {
+ 		return []*udpMessage{message}
+ 	}
++	if udpMTU <= 0 || message.data.Len() > udpMTU*math.MaxUint8 {
++		return nil
++	}
+ 	var fragments []*udpMessage
+ 	originPacket := message.data.Bytes()
+ 	for remaining := len(originPacket); remaining > 0; remaining -= udpMTU {
+@@ -137,7 +142,7 @@
+ 		cancel:       cancel,
+ 		quicConn:     quicConn,
+ 		data:         make(chan *udpMessage, 64),
+-		defragger:    newUDPDefragger(),
++		defragger:    new(udpDefragger),
+ 		onDestroy:    onDestroy,
+ 		udpMTU:       udpMTU,
+ 		readDeadline: pipe.MakeDeadline(),
+@@ -327,26 +332,29 @@
+ 	return protocol.MaxUDPSize
+ }
+ 
++// unfinished is how many messages can miss fragments at a time. One that is
++// lost never comes, and the other side need not send any: a later message takes
++// the place then.
++const unfinished = 64
++
++// udpDefragger joins the messages that come in fragments, of all the sessions
++// of a connection.
+ type udpDefragger struct {
+-	packetMap *cache.LruCache[uint16, *packetItem]
++	access sync.Mutex
++	items  *[unfinished]packetItem // nil until there is a fragment
+ }
+ 
+-func newUDPDefragger() *udpDefragger {
+-	return &udpDefragger{
+-		packetMap: cache.New(
+-			cache.WithAge[uint16, *packetItem](10),
+-			cache.WithUpdateAgeOnGet[uint16, *packetItem](),
+-			cache.WithEvict[uint16, *packetItem](func(key uint16, value *packetItem) {
+-				releaseMessages(value.messages)
+-			}),
+-		),
+-	}
++type packetItem struct {
++	sessionID uint32
++	packetID  uint16
++	missing   int
++	size      int
++	messages  []*udpMessage
+ }
+ 
+-type packetItem struct {
+-	access   sync.Mutex
+-	messages []*udpMessage
+-	count    uint8
++func (i *packetItem) clear() {
++	releaseMessages(i.messages)
++	*i = packetItem{}
+ }
+ 
+ func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
+@@ -357,53 +365,40 @@
+ 		m.releaseMessage()
+ 		return nil
+ 	}
+-	item, _ := d.packetMap.LoadOrStore(m.packetID, newPacketItem)
+-	item.access.Lock()
+-	defer item.access.Unlock()
+-	if int(m.fragmentTotal) != len(item.messages) {
+-		releaseMessages(item.messages)
+-		item.messages = make([]*udpMessage, m.fragmentTotal)
+-		item.count = 1
+-		item.messages[m.fragmentID] = m
+-		return nil
++	d.access.Lock()
++	defer d.access.Unlock()
++	if d.items == nil {
++		d.items = new([unfinished]packetItem)
+ 	}
+-	if item.messages[m.fragmentID] != nil {
++	item := &d.items[(m.sessionID*31+uint32(m.packetID))%unfinished]
++	if item.missing == 0 || item.sessionID != m.sessionID || item.packetID != m.packetID || len(item.messages) != int(m.fragmentTotal) {
++		item.clear()
++		item.sessionID, item.packetID, item.missing = m.sessionID, m.packetID, int(m.fragmentTotal)
++		item.messages = make([]*udpMessage, m.fragmentTotal)
++	} else if item.messages[m.fragmentID] != nil {
+ 		m.releaseMessage()
+ 		return nil
+ 	}
+ 	item.messages[m.fragmentID] = m
+-	item.count++
+-	if int(item.count) != len(item.messages) {
++	item.missing--
++	item.size += m.data.Len()
++	if item.size > math.MaxUint16 { // more than a datagram can have
++		item.clear()
++		return nil
++	}
++	if item.missing > 0 {
+ 		return nil
+ 	}
+ 	newMessage := allocMessage()
+-	newMessage.sessionID = m.sessionID
+-	newMessage.packetID = m.packetID
++	newMessage.sessionID = item.sessionID
++	newMessage.packetID = item.packetID
+ 	newMessage.destination = item.messages[0].destination
+-	var finalLength int
++	newMessage.data = buf.NewSize(item.size)
+ 	for _, message := range item.messages {
+-		finalLength += message.data.Len()
+-	}
+-	if finalLength > 0 {
+-		newMessage.data = buf.NewSize(finalLength)
+-		for _, message := range item.messages {
+-			newMessage.data.Write(message.data.Bytes())
+-			message.releaseMessage()
+-		}
+-		item.messages = nil
+-		return newMessage
+-	} else {
+-		newMessage.releaseMessage()
+-		for _, message := range item.messages {
+-			message.releaseMessage()
+-		}
++		newMessage.data.Write(message.data.Bytes())
+ 	}
+-	item.messages = nil
+-	return nil
+-}
+-
+-func newPacketItem() *packetItem {
+-	return new(packetItem)
++	item.clear()
++	return newMessage
+ }
+ 
+ func decodeUDPMessage(message *udpMessage, data []byte) error {
+diff --git a/hysteria2/service.go b/hysteria2/service.go
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -8,6 +8,7 @@
+ 	"os"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/metacubex/http"
+@@ -86,7 +87,8 @@
+ 	quicConfig.DisablePathMTUDiscovery = !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin")
+ 	quicConfig.EnableDatagrams = !options.UDPDisabled
+ 	if quicConfig.MaxIncomingStreams == 0 {
+-		quicConfig.MaxIncomingStreams = 1 << 60
++		// Each costs the server a goroutine and buffers.
++		quicConfig.MaxIncomingStreams = 4096
+ 	}
+ 	if quicConfig.InitialStreamReceiveWindow == 0 {
+ 		quicConfig.InitialStreamReceiveWindow = DefaultStreamReceiveWindow
+@@ -253,15 +255,19 @@
+ 	connAccess    sync.Mutex
+ 	connDone      chan struct{}
+ 	connErr       error
+-	authenticated bool
++	authAccess    sync.Mutex
++	authenticated atomic.Bool // set once authUser is
+ 	authUser      U
+ 	udpAccess     sync.RWMutex
+ 	udpConnMap    map[uint32]*udpPacketConn
++	defragger     udpDefragger
+ }
+ 
+ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+-		if s.authenticated {
++		s.authAccess.Lock() // requests are served at the same time
++		if s.authenticated.Load() {
++			s.authAccess.Unlock()
+ 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+ 				UDPEnabled: !s.udpDisabled,
+ 				Rx:         s.receiveBPS,
+@@ -273,11 +279,13 @@
+ 		request := protocol.AuthRequestFromHeader(r.Header)
+ 		user, loaded := s.userMap[request.Auth]
+ 		if !loaded {
++			s.authAccess.Unlock()
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+ 		}
+ 		s.authUser = user
+-		s.authenticated = true
++		s.authenticated.Store(true)
++		s.authAccess.Unlock()
+ 		var rxAuto bool
+ 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
+ 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
+@@ -319,7 +327,7 @@
+ }
+ 
+ func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+-	if !s.authenticated || err != nil {
++	if !s.authenticated.Load() || err != nil {
+ 		return false, nil
+ 	}
+ 	if frameType != protocol.FrameTypeTCPRequest {
+diff --git a/hysteria2/service_packet.go b/hysteria2/service_packet.go
+--- a/hysteria2/service_packet.go
++++ b/hysteria2/service_packet.go
+@@ -35,6 +35,10 @@
+ }
+ 
+ func (s *serverSession[U]) handleUDPMessage(message *udpMessage) {
++	message = s.defragger.feed(message) // no session for one that never comes
++	if message == nil {
++		return
++	}
+ 	sessionID := message.sessionID
+ 	s.udpAccess.RLock()
+ 	udpConn, loaded := s.udpConnMap[sessionID]

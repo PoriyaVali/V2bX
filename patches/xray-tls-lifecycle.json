@@ -6,7 +6,7 @@
   "module_sum": "h1:Nf3LbPxI8F7SXIR93DuZfvn5pUz1fjF8R31bEN4t3xU=",
   "go_mod_sum": "h1:obbr2WDmr/cpQ/YLe1k0HTULnFXCO0rTWIeSrHoFk3o=",
   "patch": "xray-tls-lifecycle.patch",
-  "patch_sha256": "fdf0a773d4e7058142df414eb5351efa41f85b040f46e0ae6eff8ad025fe17fd",
+  "patch_sha256": "7824f6e2f388f03b26a27d3d5a5a61dc914d4a524f646fb6cd65395e99587f73",
   "files": [
     {
       "path": "transport/internet/tls/config.go",
@@ -182,6 +182,11 @@
       "path": "transport/internet/splithttp/upload_queue_test.go",
       "base_sha256": "fc18adf8f83145f5e3bbf1eaff6066a3936b5b97456c96af2922e8cc6c71d379",
       "patched_sha256": "28314d23e5e304ff8a2bb8938490c06f2c83bbfef480e4ec18336e799dc887b9"
+    },
+    {
+      "path": "common/mux/server.go",
+      "base_sha256": "ef266f706396308839c9001cc822345ab3a9a306db4f5f698c9624804e60b9cc",
+      "patched_sha256": "dacd14433ecd772562db6100dbb5594ba420cf5910738762b89eec0564bca5bc"
     }
   ]
 }

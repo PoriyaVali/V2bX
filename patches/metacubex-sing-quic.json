@@ -1,0 +1,26 @@
+{
+  "module": "github.com/metacubex/sing-quic",
+  "module_path": "github.com/metacubex/sing-quic",
+  "version": "v0.0.0-20260904234848-1c242664697a",
+  "module_sum": "h1:qZzQwtWDrPU1LXoMow0/iLHY3mb7uauS/mho8hYcenE=",
+  "go_mod_sum": "h1:6ayFGfzzBE85csgQkM3gf4neFq6s0losHlPRSxY+nuk=",
+  "patch": "metacubex-sing-quic.patch",
+  "patch_sha256": "1f81b5b50c21a9e8e985d13c98f5cc88bb64c78972170cae31acc72602af3584",
+  "files": [
+    {
+      "path": "hysteria2/packet.go",
+      "base_sha256": "0afdc290cb475746301c5dd83f9e4881500b4bfb9fe3bfb954a4f7a83a75cdad",
+      "patched_sha256": "7f32a18bfc117799134c4df85aba75cf3ca148d533062f8c011f971db1b10484"
+    },
+    {
+      "path": "hysteria2/service.go",
+      "base_sha256": "e5a5ef6e04d69abe581eb90bebf7591a0b59e29a5af6d851bb80e157f1e0b889",
+      "patched_sha256": "07c3f234122b570ac48942d3c38ce83fec71d00a36ddc887e73157c1bbeb487e"
+    },
+    {
+      "path": "hysteria2/service_packet.go",
+      "base_sha256": "b936a5b120541ad5dbc082d76a829792472e23a5803a95d2936c9948d2e6056e",
+      "patched_sha256": "321ecdf82e8ff08a6afa21df5635b645f4d50871dc1891b5d251b6439ffd9123"
+    }
+  ]
+}
