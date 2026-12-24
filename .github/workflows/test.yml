@@ -145,7 +145,8 @@ jobs:
             github.com/xtls/xray-core/proxy/shadowsocks \
             github.com/xtls/xray-core/proxy/shadowsocks_2022 \
             github.com/xtls/xray-core/proxy/vmess \
-            github.com/metacubex/sing/common/canceler
+            github.com/metacubex/sing/common/canceler \
+            github.com/metacubex/sing-vmess
           # Upstream's tests with 100,000 users take minutes under the detector.
           go test -race -count=3 -timeout 2m github.com/xtls/xray-core/proxy/vmess/aead -skip Massive
           go test -race -count=3 -timeout 2m -tags "with_grpc" github.com/sagernet/sing-box/transport/v2raygrpc

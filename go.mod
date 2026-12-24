@@ -485,6 +485,10 @@ replace github.com/wyx2685/sing-vmess => ./third_party/sing-vmess
 // activity time two goroutines wrote with no lock. See third_party/README.md.
 replace github.com/metacubex/sing => ./third_party/metacubex-sing
 
+// The mihomo core's VMess users and its mux.cool streams, which carry all UDP of
+// VLESS and VMess, with what sing-vmess has above. See third_party/README.md.
+replace github.com/metacubex/sing-vmess => ./third_party/metacubex-sing-vmess
+
 replace github.com/metacubex/mihomo => github.com/PoriyaVali/mihomo v1.19.32-dm5.0.20261030192231-3de39671cc05
 
 replace github.com/metacubex/smux => github.com/PoriyaVali/mihomo/third_party/smux v0.0.0-20261030192231-3de39671cc05

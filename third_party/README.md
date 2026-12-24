@@ -9,12 +9,13 @@ requiring a dependency upgrade.
 | `sing-anytls` | [`github.com/anytls/sing-anytls@v0.0.11`](https://github.com/anytls/sing-anytls/tree/v0.0.11) | `service.go`: publish an immutable authentication table atomically; acknowledge a new stream (SYNACK) when it opens rather than after the dial; close a stream whose destination cannot be read. `session/session.go`: a control frame's write deadline covers only its own write, and one stuck behind a write that has stopped moving closes the session; data larger than one frame is split, and only its first piece is copied. `session/stream.go`, `session/client.go`: why a stream closed is published atomically, and its hook is there before it can close |
 | `sing-shadowsocks` | [`github.com/sagernet/sing-shadowsocks@v0.2.8`](https://github.com/SagerNet/sing-shadowsocks/tree/v0.2.8) | `shadowaead_2022/service_multi.go`: publish PSK, identity and cipher tables as one immutable generation; change one user without preparing the others again. `shadowaead/users.go`, `attempt.go` (new) and `service_multi.go`: find the user of a connection or packet among thousands. `shadowaead/aead.go`, `protocol.go`, `service.go` and `shadowaead_2022/protocol.go`, `service.go`: readers and writers hold a buffer only while there is data in it, refuse a chunk longer than the protocol allows, and pad with zeros |
 | `sing-quic` | [`github.com/sagernet/sing-quic@v0.6.5`](https://github.com/SagerNet/sing-quic/tree/v0.6.5) | `tuic/service.go`: publish paired user/password tables atomically and admit one authentication stream per session; close the connection of a user who is removed. `hysteria/service.go`: replace the user table atomically; close the connection of a user who is removed. `hysteria2/service.go`: publish the user/password table atomically, track sessions and close connections on user removal or password rotation, and mark sessions authenticated atomically only after BBR admission checks. `hysteria2/internal/protocol/proxy.go`: send the padding that was made for a response |
-| `sing-vmess` | [`github.com/wyx2685/sing-vmess@v0.0.0-20250723121437-95d5ab59ff92`](https://github.com/wyx2685/sing-vmess/tree/95d5ab59ff92) | `vless/vision_utls.go`: Vision takes the metacubex/utls connections sing-box 1.13's REALITY server makes. `vless/vision.go`: the TLS connection's address is carried as a pointer, not a uintptr; a connection type without input buffers is refused. `vless/service.go` and `service.go`: publish paired user/flow/key tables atomically so concurrent updates cannot race or tear handshakes. `users.go` (new) and `service.go`: find the user of a VMess connection among thousands, and keep the derived keys of users who stay. `chunk_batch.go` (new) and `protocol.go`: the chunks of one write leave together; `chunk_length_stream.go`, `chunk_length_aead.go`: a write that fails gives its lock back; `service.go`, `client.go`: room for that. `vless/vision.go`: a block header cut in two is put together; padding is zeros. `go.mod`, `go.sum`: require metacubex/utls |
+| `sing-vmess` | [`github.com/wyx2685/sing-vmess@v0.0.0-20250723121437-95d5ab59ff92`](https://github.com/wyx2685/sing-vmess/tree/95d5ab59ff92) | `vless/vision_utls.go`: Vision takes the metacubex/utls connections sing-box 1.13's REALITY server makes. `vless/vision.go`: the TLS connection's address is carried as a pointer, not a uintptr; a connection type without input buffers is refused. `vless/service.go` and `service.go`: publish paired user/flow/key tables atomically so concurrent updates cannot race or tear handshakes. `users.go` (new) and `service.go`: find the user of a VMess connection among thousands, and keep the derived keys of users who stay. `chunk_batch.go` (new) and `protocol.go`: the chunks of one write leave together; `chunk_length_stream.go`, `chunk_length_aead.go`: a write that fails gives its lock back; `service.go`, `client.go`: room for that. `mux.go`, `mux_stream.go` (new), `mux_handler.go` (new): the mux.cool server, written anew. `vless/vision.go`: a block header cut in two is put together; padding is zeros. `go.mod`, `go.sum`: require metacubex/utls |
 | `metacubex-sing` | [`github.com/metacubex/sing@v0.5.8`](https://github.com/MetaCubeX/sing/tree/v0.5.8) | `common/canceler/packet_timeout.go`, `common/canceler/packet_wait.go`: a UDP session's activity time and timeout behind a lock, as upstream sing has them |
+| `metacubex-sing-vmess` | [`github.com/metacubex/sing-vmess@v0.2.5`](https://github.com/MetaCubeX/sing-vmess/tree/v0.2.5) | What `sing-vmess` has for the users of a VMess connection, its chunks and mux.cool, in the same files but for the module they import: `users.go`, `chunk_batch.go`, `mux.go`, `mux_stream.go` (all but `mux.go` new), `protocol.go`, `chunk_length_stream.go`, `chunk_length_aead.go`. `service.go`, `client.go` and `mux_handler.go` (new) fit them to mihomo's handlers. `go.mod`: the version of the language |
 
 Original licenses, module manifests and all other upstream files are retained.
 `upstream-manifest.json` records every original file and both its upstream and
-patched SHA256 for all 457 original files. The declared source files, and
+patched SHA256 for all 490 original files. The declared source files, and
 sing-vmess's `go.mod` and `go.sum`, are the only changes to upstream files; the
 added files, most of them regression tests, are recorded separately with their
 hashes.
@@ -122,3 +123,42 @@ instead of 0.87. The chunks on the wire are the same.
 `StreamChunkWriter` and `AEADChunkWriter` kept their lock when a write failed, so
 the next one to write to the broken connection waited forever.
 `chunk_batch_test.go` covers both, for every cipher and option.
+
+## mux.cool, and with it UDP
+
+Xray's clients put several streams into one connection when mux is turned on. All
+clients of VLESS and VMess, sing-box's and mihomo's too, send UDP that way
+(XUDP), each flow in a connection of its own. The server for it has been written
+anew for both cores that use these modules, `sing-vmess` for sing and
+`metacubex-sing-vmess` for mihomo; `shared_test.go` there keeps the two the same.
+
+What was wrong:
+
+- When a client gave up a download, the mihomo core went on taking it to the end:
+  the client threw it away, and the user paid for it.
+- A stream that took the ID of an earlier one left that one behind for good, and
+  every frame for a stream that was over started a goroutine to answer it.
+- Two streams that answered first at the same moment could mix up the response of
+  the protocol below, and pieces of one stream could overtake each other.
+- A write of more than 65535 bytes was sent with the wrong length, or ended in a
+  panic.
+- Closing a stream waited for the client to read. A client that reads nothing held
+  up whoever closed it, which may be the removal of its user.
+- A stream had no read deadlines, so the sing core took its first bytes through
+  one more goroutine and buffer, and moved a timer for each datagram.
+
+Each datagram went to its reader in five steps through a pipe, and came off the
+connection a few bytes at a time. Now a connection is read in pieces of up to
+16 KB and the datagrams are handed on where they stand; a quiet flow holds 2 KB.
+QUIC-like uploads of 400 Mbit/s take this much CPU per GB:
+
+| | before | now |
+| --- | --- | --- |
+| VLESS over TLS, sing | 13.8-16.2 s | 8.6-8.9 s |
+| VMess over WebSocket, sing | 15.4-18.2 s | 9.6-9.7 s |
+| VLESS over TLS, mihomo | 16.4-16.9 s | 11.4-11.7 s |
+| VMess over WebSocket, mihomo | 19.0-19.5 s | 12.3-13.5 s |
+
+`mux_test.go` has a client that writes and reads frame by frame, for all of the
+above, and a fuzz test. `cmd/irboard_mux_test.go` runs an Xray client with mux
+against every core.

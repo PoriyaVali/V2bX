@@ -13,22 +13,16 @@ import (
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
 // echoHandler answers with what it reads, after the user it comes from.
-type echoHandler struct{}
-
-func (echoHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.Socksaddr, destination M.Socksaddr, _ N.CloseHandlerFunc) {
+var echoHandler = testHandler{connection: func(ctx context.Context, conn net.Conn, destination M.Socksaddr) {
 	user, _ := auth.UserFromContext[int](ctx)
 	question := make([]byte, 5)
 	io.ReadFull(conn, question)
 	fmt.Fprintf(conn, "%s from %d to %s", question, user, destination)
 	conn.Close()
-}
-
-func (echoHandler) NewPacketConnectionEx(context.Context, N.PacketConn, M.Socksaddr, M.Socksaddr, N.CloseHandlerFunc) {
-}
+}}
 
 func testID(i int) string {
 	return uuid.NewV5(uuid.Nil, fmt.Sprint("user", i)).String()
@@ -46,7 +40,7 @@ func userOf(t testing.TB, service *Service[int], id string, alterID int, options
 	served := make(chan error, 1)
 	go func() {
 		defer far.Close()
-		served <- service.NewConnection(context.Background(), far, M.Socksaddr{}, nil)
+		served <- serveTestConn(service, far)
 	}()
 	near.SetDeadline(time.Now().Add(5 * time.Second))
 	conn := client.DialEarlyConn(near, M.ParseSocksaddrHostPort("example.com", 443))
@@ -76,7 +70,7 @@ func update(t testing.TB, service *Service[int], users ...int) {
 }
 
 func TestUsersComeAndGo(t *testing.T) {
-	service := NewService[int](echoHandler{})
+	service := NewService[int](echoHandler)
 	check := func(user int, there bool) {
 		t.Helper()
 		found, err := userOf(t, service, testID(user), 0)
@@ -115,7 +109,7 @@ func TestUsersComeAndGo(t *testing.T) {
 }
 
 func TestRemovedUsersAreForgotten(t *testing.T) {
-	service := NewService[int](echoHandler{})
+	service := NewService[int](echoHandler)
 	users := make([]int, 5000)
 	for i := range users {
 		users[i] = i
@@ -156,7 +150,7 @@ func TestRemovedUsersAreForgotten(t *testing.T) {
 }
 
 func TestWhoWasHereIsTriedFirst(t *testing.T) {
-	service := NewService[int](echoHandler{})
+	service := NewService[int](echoHandler)
 	users := make([]int, 100)
 	for i := range users {
 		users[i] = i
@@ -189,7 +183,7 @@ func TestWhoWasHereIsTriedFirst(t *testing.T) {
 func TestTimeOfTheService(t *testing.T) {
 	const offset = time.Hour
 	right := func() time.Time { return time.Now().Add(offset) }
-	service := NewService[int](echoHandler{}, ServiceWithTimeFunc(right))
+	service := NewService[int](echoHandler, ServiceWithTimeFunc(right))
 	update(t, service, 1)
 	if user, err := userOf(t, service, testID(1), 0, ClientWithTimeFunc(right)); user != 1 || err != nil {
 		t.Fatal(user, err)
@@ -200,7 +194,7 @@ func TestTimeOfTheService(t *testing.T) {
 }
 
 func TestLegacyUsers(t *testing.T) {
-	service := NewService[int](echoHandler{})
+	service := NewService[int](echoHandler)
 	if err := service.UpdateUsers([]int{1, 2, 3}, []string{testID(1), testID(2), testID(3)}, []int{0, 1, 4}); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +218,7 @@ func BenchmarkUpdateUsers(b *testing.B) {
 	for i := range users {
 		users[i], ids[i] = i, testID(i)
 	}
-	service := NewService[int](echoHandler{})
+	service := NewService[int](echoHandler)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		// Everyone, then all but one.
@@ -237,7 +231,7 @@ func BenchmarkUpdateUsers(b *testing.B) {
 
 func BenchmarkFind(b *testing.B) {
 	for _, count := range []int{1, 2000, 20000} {
-		service := NewService[int](echoHandler{})
+		service := NewService[int](echoHandler)
 		users := make([]int, count)
 		for i := range users {
 			users[i] = i

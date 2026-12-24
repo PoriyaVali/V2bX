@@ -907,10 +907,13 @@ var errNotAnXrayLink = errors.New("not a protocol Xray clients import")
 // xrayClient starts Xray with the outbound the share link gives, pointed at
 // the test node and pinning its certificate: Xray 26 clients cannot skip
 // verification.
-func xrayClient(link string, port int, pin string) (*xcore.Instance, error) {
+func xrayClient(link string, port int, pin string, with ...func(outbound map[string]any)) (*xcore.Instance, error) {
 	outbound, err := linkOutbound(link, port, pin)
 	if err != nil {
 		return nil, err
+	}
+	for _, change := range with {
+		change(outbound)
 	}
 	raw, err := json.Marshal(map[string]any{"log": map[string]any{"loglevel": "none"}, "outbounds": []any{outbound}})
 	if err != nil {

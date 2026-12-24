@@ -1,25 +1,14 @@
 package vmess
 
 import (
-	"context"
 	"net"
 	"sync"
 	"testing"
 	"time"
-
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
-type noopVMessHandler struct{}
-
-func (noopVMessHandler) NewConnectionEx(context.Context, net.Conn, M.Socksaddr, M.Socksaddr, N.CloseHandlerFunc) {
-}
-func (noopVMessHandler) NewPacketConnectionEx(context.Context, N.PacketConn, M.Socksaddr, M.Socksaddr, N.CloseHandlerFunc) {
-}
-
 func TestVMessConcurrentUpdateUsersAndNewConnection(t *testing.T) {
-	svc := NewService[int](noopVMessHandler{})
+	svc := NewService[int](testHandler{})
 	const (
 		u1 = "11111111-1111-1111-1111-111111111111"
 		u2 = "22222222-2222-2222-2222-222222222222"
@@ -66,7 +55,7 @@ func TestVMessConcurrentUpdateUsersAndNewConnection(t *testing.T) {
 					_, _ = c2.Write(make([]byte, 80))
 					_ = c2.Close()
 				}()
-				_ = svc.NewConnection(context.Background(), c1, M.Socksaddr{}, nil)
+				_ = serveTestConn(svc, c1)
 				_ = c1.Close()
 			}
 		}()
