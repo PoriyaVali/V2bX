@@ -156,14 +156,16 @@ func TestSing_UserChangesDoNotMisattributeTraffic(t *testing.T) {
 }
 
 // The listener sets TCP_NOTSENT_LOWAT on every connection it accepts, so it
-// covers every protocol - anytls and mux included, whose streams share one
-// connection.
+// covers every protocol. Connections that carry several requests at a time are
+// kept shorter.
 func TestGetInboundOptions_NotSentLowat(t *testing.T) {
 	ss := &panel.ShadowsocksNode{Cipher: "aes-128-gcm"}
 	info := &panel.NodeInfo{Type: "shadowsocks", Shadowsocks: ss, Common: &ss.CommonNode}
+	multiplex := false
 	lowat := func(n int) int {
 		so := conf.NewSingOptions()
 		so.TCPNotSentLowat = n
+		so.Multiplex.Enabled = multiplex
 		in, err := getInboundOptions("t", info, &conf.Options{ListenIP: "127.0.0.1", SingOptions: so})
 		if err != nil {
 			t.Fatal(err)
@@ -176,7 +178,14 @@ func TestGetInboundOptions_NotSentLowat(t *testing.T) {
 	if got := lowat(-1); got != 0 {
 		t.Errorf("negative must leave the system default, got %d", got)
 	}
-	if got := lowat(65536); got != 65536 {
-		t.Errorf("explicit value = %d, want 65536", got)
+	if got := lowat(40000); got != 40000 {
+		t.Errorf("explicit value = %d, want 40000", got)
+	}
+	multiplex = true
+	if got := lowat(0); got != conf.DefaultSharedTCPNotSentLowat {
+		t.Errorf("default with multiplexed sessions = %d, want %d", got, conf.DefaultSharedTCPNotSentLowat)
+	}
+	if got := lowat(40000); got != 40000 {
+		t.Errorf("explicit value with multiplexed sessions = %d, want 40000", got)
 	}
 }

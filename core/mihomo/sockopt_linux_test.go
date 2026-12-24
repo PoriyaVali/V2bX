@@ -18,6 +18,7 @@ import (
 func TestNodeConnectionsAreTuned(t *testing.T) {
 	c, _, _ := fixture(t, "socks5", []panel.UserInfo{subscriber})
 	sockets := newSocketFactory()
+	sockets.notSent = conf.DefaultSharedTCPNotSentLowat
 	defer sockets.Close()
 	l, err := sockets.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -39,8 +40,12 @@ func TestNodeConnectionsAreTuned(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		notSent := conf.DefaultTCPNotSentLowat
+		if conn != dialed {
+			notSent = sockets.notSent
+		}
 		_ = raw.Control(func(fd uintptr) {
-			for name, option := range map[string][2]int{"TCP_KEEPIDLE": {unix.TCP_KEEPIDLE, conf.DefaultTCPKeepAliveIdle}, "TCP_KEEPINTVL": {unix.TCP_KEEPINTVL, conf.DefaultTCPKeepAliveInterval}, "TCP_NOTSENT_LOWAT": {unix.TCP_NOTSENT_LOWAT, conf.DefaultTCPNotSentLowat}} {
+			for name, option := range map[string][2]int{"TCP_KEEPIDLE": {unix.TCP_KEEPIDLE, conf.DefaultTCPKeepAliveIdle}, "TCP_KEEPINTVL": {unix.TCP_KEEPINTVL, conf.DefaultTCPKeepAliveInterval}, "TCP_NOTSENT_LOWAT": {unix.TCP_NOTSENT_LOWAT, notSent}} {
 				if got, err := unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, option[0]); err != nil || got != option[1] {
 					t.Errorf("connection %s: %s is %d (%v), want %d", side, name, got, err, option[1])
 				}

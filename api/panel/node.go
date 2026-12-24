@@ -55,6 +55,28 @@ type NodeInfo struct {
 	Common      *CommonNode
 }
 
+// SharesConnections reports whether one TCP connection of a subscriber carries
+// several of its requests at a time: the transports over HTTP/2, and the
+// protocols that open their streams inside one session.
+func (n *NodeInfo) SharesConnections() bool {
+	switch n.Type {
+	case "trusttunnel", "mieru", "sudoku":
+		return true
+	}
+	var network string
+	switch {
+	case n.VAllss != nil:
+		network = n.VAllss.Network
+	case n.Trojan != nil:
+		network = n.Trojan.Network
+	}
+	switch network {
+	case "grpc", "xhttp", "splithttp":
+		return true
+	}
+	return false
+}
+
 // MihomoNode carries server-side settings for managed protocol nodes.
 // Client private keys and outgoing proxy settings are not server credentials.
 type MihomoNode struct {

@@ -93,7 +93,8 @@ type XrayOptions struct {
 	// "" = bbr, "none" = the system default. The same setting sing nodes have.
 	TCPCongestion string `json:"TCPCongestion"`
 	// TCPNotSentLowat caps the bytes queued unsent on a subscriber's
-	// connection: 0 = DefaultTCPNotSentLowat, negative = the system default.
+	// connection: 0 = DefaultTCPNotSentLowat, or DefaultSharedTCPNotSentLowat on
+	// one that carries several requests at a time; negative = the system default.
 	TCPNotSentLowat int `json:"TCPNotSentLowat"`
 	// TCP keepalive on subscribers' connections, in seconds: 0 = the defaults
 	// sing nodes use (DefaultTCPKeepAliveIdle / DefaultTCPKeepAliveInterval),
@@ -164,12 +165,20 @@ func (o *XrayOptions) KeepAlive() (idle, interval int32) {
 		int32(secondsOr(o.TCPKeepAliveInterval, DefaultTCPKeepAliveInterval).Seconds())
 }
 
-// DefaultTCPNotSentLowat keeps at most 16 KiB queued unsent per subscriber
-// connection, so a small reply is not queued behind megabytes of a download
-// sharing the connection - an HTTP/2 page, a multiplexed session. Measured on
-// an accepted connection drained at 2 MiB/s: such a reply waited a median
-// 1.44 s without it and 47 ms with it, and bulk throughput was unchanged.
-const DefaultTCPNotSentLowat = 16384
+// How much may queue unsent on a subscriber's connection, so that a small reply
+// does not wait behind megabytes of a download on the same connection: less on
+// one that carries several requests at a time (gRPC, HTTP/2, a multiplexed
+// session), where every request waits behind all the others.
+//
+// Less is not simply better: a node wakes up for each half of it. Measured over
+// an emulated link of 10 Mbit/s and 60 ms, a small answer next to a download on
+// one gRPC connection waited a median 950 ms without a limit, 190 ms with 64 KiB
+// and 147 ms with 16 KiB, while a download over WebSocket cost the node 1.2, 1.6
+// and 2.1 s of CPU per GB, and Vision the same.
+const (
+	DefaultTCPNotSentLowat       = 64 << 10
+	DefaultSharedTCPNotSentLowat = 16 << 10
+)
 
 // TCPCongestionName resolves TCPCongestion: "bbr" unless the node chose
 // another algorithm, or "" for the system default.
@@ -178,19 +187,22 @@ func (o *XrayOptions) TCPCongestionName() string {
 }
 
 // NotSentLowat resolves TCPNotSentLowat: the bytes to set, or 0 to leave the
-// system default.
-func (o *XrayOptions) NotSentLowat() int {
-	return notSentLowat(o.TCPNotSentLowat)
+// system default. A connection is shared if it carries several requests of its
+// subscriber at a time.
+func (o *XrayOptions) NotSentLowat(shared bool) int {
+	return notSentLowat(o.TCPNotSentLowat, shared)
 }
 
-func notSentLowat(configured int) int {
+func notSentLowat(configured int, shared bool) int {
 	switch {
 	case configured < 0:
 		return 0
-	case configured == 0:
-		return DefaultTCPNotSentLowat
+	case configured > 0:
+		return configured
+	case shared:
+		return DefaultSharedTCPNotSentLowat
 	}
-	return configured
+	return DefaultTCPNotSentLowat
 }
 
 type FallBackConfigForXray struct {

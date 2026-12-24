@@ -34,7 +34,7 @@ func (c *Xray) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 	c.users.mapLock.Lock()
 	c.nodeReportMinTrafficBytes[tag] = config.ReportMinTraffic * 1024
 	c.users.mapLock.Unlock()
-	if n := config.XrayOptions.NotSentLowat(); n > 0 && sockopt.NotSentLowat() {
+	if n := config.XrayOptions.NotSentLowat(info.SharesConnections()); n > 0 && sockopt.NotSentLowat() {
 		c.dispatcher.NotSentLowat.Store(tag, n)
 	} else {
 		c.dispatcher.NotSentLowat.Delete(tag)

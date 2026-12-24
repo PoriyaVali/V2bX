@@ -118,6 +118,9 @@ func (*fixedStore) SetAuthenticator(auth.Authenticator) {
 
 func (n *node) buildServer(users map[string]*user) (*managedServer, error) {
 	sock := newSocketFactory()
+	if n.info.SharesConnections() {
+		sock.notSent = conf.DefaultSharedTCPNotSentLowat
+	}
 	s := &managedServer{sockets: sock}
 	ip := n.options.ListenIP
 	if ip == "" {
@@ -441,13 +444,16 @@ func transportOptions(network string, raw json.RawMessage) (path, service string
 type socketFactory struct {
 	certPath, keyPath string
 	certificate       *tlscert.Loader
+	notSent           int // what may queue unsent on a subscriber's connection
 	mu                sync.Mutex
 	closed            bool
 	items             map[ioCloser]struct{}
 }
 type ioCloser interface{ Close() error }
 
-func newSocketFactory() *socketFactory { return &socketFactory{items: map[ioCloser]struct{}{}} }
+func newSocketFactory() *socketFactory {
+	return &socketFactory{notSent: conf.DefaultTCPNotSentLowat, items: map[ioCloser]struct{}{}}
+}
 func (s *socketFactory) add(c ioCloser) bool {
 	s.mu.Lock()
 	if s.closed {
@@ -478,8 +484,8 @@ func (s *socketFactory) Close() {
 // TCPCongestionName in conf.
 var keepAlive = net.KeepAliveConfig{Enable: true, Idle: conf.DefaultTCPKeepAliveIdle * time.Second, Interval: conf.DefaultTCPKeepAliveInterval * time.Second, Count: 8}
 
-func tuneTCP(c net.Conn) {
-	sockopt.SetNotSentLowat(c, conf.DefaultTCPNotSentLowat)
+func tuneTCP(c net.Conn, notSent int) {
+	sockopt.SetNotSentLowat(c, notSent)
 	sockopt.SetCongestion(c, "bbr")
 }
 
@@ -521,7 +527,7 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 	if e != nil {
 		return nil, e
 	}
-	tuneTCP(c)
+	tuneTCP(c, l.owner.notSent)
 	t := &trackedConn{Conn: c, owner: l.owner}
 	if !l.owner.add(t) {
 		return nil, net.ErrClosed

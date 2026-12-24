@@ -11,6 +11,7 @@ import (
 	"github.com/PoriyaVali/V2bX/common/counter"
 	"github.com/PoriyaVali/V2bX/common/format"
 	"github.com/PoriyaVali/V2bX/common/rate"
+	"github.com/PoriyaVali/V2bX/conf"
 	"github.com/PoriyaVali/V2bX/limiter"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/sagernet/sing/common/buf"
@@ -218,7 +219,7 @@ func (n *node) dialTCP(ctx context.Context, ips []netip.Addr, port uint16) (net.
 	if e != nil {
 		return nil, e
 	}
-	tuneTCP(conn)
+	tuneTCP(conn, conf.DefaultTCPNotSentLowat)
 	return conn, nil
 }
 

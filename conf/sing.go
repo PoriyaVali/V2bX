@@ -75,14 +75,16 @@ type SingOptions struct {
 	// the system default. See TCPCongestionName.
 	TCPCongestion string `json:"TCPCongestion"`
 	// TCPNotSentLowat caps the bytes queued unsent on a subscriber's
-	// connection: 0 = DefaultTCPNotSentLowat, negative = the system default.
+	// connection: 0 = DefaultTCPNotSentLowat, or DefaultSharedTCPNotSentLowat on
+	// one that carries several requests at a time; negative = the system default.
 	TCPNotSentLowat int `json:"TCPNotSentLowat"`
 }
 
 // NotSentLowat resolves TCPNotSentLowat: the bytes to set, or 0 to leave the
-// system default.
-func (o *SingOptions) NotSentLowat() int {
-	return notSentLowat(o.TCPNotSentLowat)
+// system default. A connection is shared if it carries several requests of its
+// subscriber at a time.
+func (o *SingOptions) NotSentLowat(shared bool) int {
+	return notSentLowat(o.TCPNotSentLowat, shared || o.Multiplex != nil && o.Multiplex.Enabled)
 }
 
 // DecoyEnabled reports whether the decoy should run. Pointer + nil check rather

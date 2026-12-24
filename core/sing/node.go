@@ -84,9 +84,8 @@ func getInboundOptions(tag string, info *panel.NodeInfo, c *conf.Options) (optio
 		UDPTimeout:           option.UDPTimeoutCompat(c.SingOptions.UDPIdle()),
 		TCPCongestion:        c.SingOptions.TCPCongestionName(),
 		// Set by the listener on every connection it accepts, whatever the
-		// protocol above - including anytls and mux, whose streams share one
-		// connection and so gain the most. See conf.DefaultTCPNotSentLowat.
-		TCPNotSentLowat: c.SingOptions.NotSentLowat(),
+		// protocol above. See conf.DefaultTCPNotSentLowat.
+		TCPNotSentLowat: c.SingOptions.NotSentLowat(info.SharesConnections()),
 		// No InboundOptions: sing-box 1.13 removed the legacy sniff and
 		// domain_strategy fields and ignores them. Sniffing is a route rule
 		// now, added for every inbound when the box is built (addSniffRule).
