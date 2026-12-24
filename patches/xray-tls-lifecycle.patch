@@ -3301,3 +3301,1321 @@ diff --git a/transport/internet/grpc/hub.go b/transport/internet/grpc/hub.go
  			errors.LogInfoInner(ctx, err, "Listener for gRPC ended")
  		}
  	}()
+diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -10,7 +10,6 @@
+ 	"io"
+ 	"net/http"
+ 	"runtime"
+-	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -24,7 +23,6 @@
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+ 	http_proto "github.com/xtls/xray-core/common/protocol/http"
+-	"github.com/xtls/xray-core/common/signal/done"
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
+ 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion/bbr"
+@@ -46,11 +44,10 @@
+ 
+ type httpSession struct {
+ 	uploadQueue *uploadQueue
+-	// for as long as the GET request is not opened by the client, this will be
+-	// open ("undone"), and the session may be expired within a certain TTL.
+-	// after the client connects, this becomes "done" and the session lives as
+-	// long as the GET request.
+-	isFullyConnected *done.Instance
++	// for as long as the GET request is not opened by the client, the session
++	// may be expired within a certain TTL. after the client connects, this is
++	// stopped and the session lives as long as the GET request.
++	reaper *time.Timer
+ }
+ 
+ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+@@ -70,26 +67,15 @@
+ 	}
+ 
+ 	s := &httpSession{
+-		uploadQueue:      NewUploadQueue(h.ln.config.GetNormalizedScMaxBufferedPosts()),
+-		isFullyConnected: done.New(),
++		uploadQueue: NewUploadQueue(h.ln.config.GetNormalizedScMaxBufferedPosts()),
+ 	}
++	s.reaper = time.AfterFunc(30*time.Second, func() {
++		h.sessions.CompareAndDelete(sessionId, s)
++		s.uploadQueue.Close()
++	})
+ 
+ 	h.sessions.Store(sessionId, s)
+ 
+-	shouldReap := done.New()
+-	go func() {
+-		time.Sleep(30 * time.Second)
+-		shouldReap.Close()
+-	}()
+-	go func() {
+-		select {
+-		case <-shouldReap.Wait():
+-			h.sessions.Delete(sessionId)
+-			s.uploadQueue.Close()
+-		case <-s.isFullyConnected.Wait():
+-		}
+-	}()
+-
+ 	return s
+ }
+ 
+@@ -201,10 +187,9 @@
+ 				writer.WriteHeader(http.StatusBadRequest)
+ 				return
+ 			}
+-			httpSC := &httpServerConn{
+-				Instance:       done.New(),
+-				Reader:         request.Body,
+-				ResponseWriter: writer,
++			httpSC := newHTTPServerConn(writer, request)
++			if stream, ok := writer.(Stream); ok {
++				httpSC.Reader = stream // hands on more at a time
+ 			}
+ 			err = currentSession.uploadQueue.Push(Packet{
+ 				Reader: httpSC,
+@@ -219,15 +204,19 @@
+ 				scStreamUpServerSecs := h.config.GetNormalizedScStreamUpServerSecs()
+ 				hasLegacyRefererCompatMarker := request.Header.Get("Referer") != ""
+ 				if (hasLegacyRefererCompatMarker || obfsPaddingAccepted) && scStreamUpServerSecs.To > 0 {
+-					go func() {
+-						for {
+-							_, err := httpSC.Write(bytes.Repeat([]byte{'X'}, int(h.config.GetNormalizedXPaddingBytes().rand())))
+-							if err != nil {
+-								break
+-							}
+-							time.Sleep(time.Duration(scStreamUpServerSecs.rand()) * time.Second)
++					for err == nil && !httpSC.Done() {
++						if _, err = httpSC.Write(bytes.Repeat([]byte{'X'}, int(h.config.GetNormalizedXPaddingBytes().rand()))); err != nil {
++							break
++						}
++						pause := time.NewTimer(time.Duration(scStreamUpServerSecs.rand()) * time.Second)
++						select {
++						case <-request.Context().Done():
++							err = request.Context().Err()
++						case <-httpSC.Wait():
++						case <-pause.C:
+ 						}
+-					}()
++						pause.Stop()
++					}
+ 				}
+ 				select {
+ 				case <-request.Context().Done():
+@@ -244,6 +233,13 @@
+ 			return
+ 		}
+ 
++		seq, err := strconv.ParseUint(seqStr, 10, 64)
++		if err != nil {
++			errors.LogInfoInner(context.Background(), err, "failed to upload (ParseUint)")
++			writer.WriteHeader(http.StatusInternalServerError)
++			return
++		}
++
+ 		dataPlacement := h.config.GetNormalizedUplinkDataPlacement()
+ 		var headerPayload []byte
+ 		if dataPlacement == PlacementAuto || dataPlacement == PlacementHeader {
+@@ -284,63 +280,45 @@
+ 			}
+ 		}
+ 
+-		var bodyPayload []byte
+-		if dataPlacement == PlacementAuto || dataPlacement == PlacementBody {
+-			var readErr error
+-			if request.ContentLength > int64(scMaxEachPostBytes) {
+-				errors.LogInfo(context.Background(), "Too large upload. scMaxEachPostBytes is set to ", scMaxEachPostBytes, "but request size exceed it. Adjust scMaxEachPostBytes on the server to be at least as large as client.")
+-				writer.WriteHeader(http.StatusRequestEntityTooLarge)
+-				return
+-			}
+-			if request.ContentLength > 0 {
+-				bodyPayload = make([]byte, request.ContentLength)
+-				_, readErr = io.ReadFull(request.Body, bodyPayload)
+-			} else {
+-				bodyPayload, readErr = buf.ReadAllToBytes(io.LimitReader(request.Body, int64(scMaxEachPostBytes)+1))
+-			}
+-			if readErr != nil {
+-				errors.LogInfoInner(context.Background(), readErr, "failed to read body payload")
+-				writer.WriteHeader(http.StatusBadRequest)
+-				return
+-			}
+-		}
+-
+-		var payload []byte
+-		switch dataPlacement {
+-		case PlacementHeader:
+-			payload = headerPayload
+-		case PlacementCookie:
+-			payload = cookiePayload
+-		case PlacementBody:
+-			payload = bodyPayload
+-		case PlacementAuto:
+-			payload = slices.Concat(headerPayload, cookiePayload, bodyPayload)
++		hasBody := dataPlacement == PlacementAuto || dataPlacement == PlacementBody
++		size := int64(len(headerPayload) + len(cookiePayload))
++		if hasBody {
++			size += max(request.ContentLength, 0)
+ 		}
+-
+-		if len(payload) > scMaxEachPostBytes {
++		tooLarge := func() {
+ 			errors.LogInfo(context.Background(), "Too large upload. scMaxEachPostBytes is set to ", scMaxEachPostBytes, "but request size exceed it. Adjust scMaxEachPostBytes on the server to be at least as large as client.")
+ 			writer.WriteHeader(http.StatusRequestEntityTooLarge)
+-			return
+ 		}
+-
+-		seq, err := strconv.ParseUint(seqStr, 10, 64)
+-		if err != nil {
+-			errors.LogInfoInner(context.Background(), err, "failed to upload (ParseUint)")
+-			writer.WriteHeader(http.StatusInternalServerError)
++		if size > int64(scMaxEachPostBytes) {
++			tooLarge()
+ 			return
+ 		}
+ 
+-		err = currentSession.uploadQueue.Push(Packet{
+-			Payload: payload,
+-			Seq:     seq,
++		var readErr error
++		bodySize := 0
++		err = currentSession.uploadQueue.Receive(request.Context(), seq, size, func() (buf.MultiBuffer, error) {
++			payload := buf.MergeBytes(buf.MergeBytes(nil, headerPayload), cookiePayload)
++			if hasBody {
++				payload, bodySize, readErr = readPost(payload, request, scMaxEachPostBytes)
++			}
++			return payload, readErr
+ 		})
++		if readErr == errPostTooLarge {
++			tooLarge()
++			return
++		}
++		if readErr != nil {
++			errors.LogInfoInner(context.Background(), readErr, "failed to read body payload")
++			writer.WriteHeader(http.StatusBadRequest)
++			return
++		}
+ 		if err != nil {
+ 			errors.LogInfoInner(context.Background(), err, "failed to upload (PushPayload)")
+ 			writer.WriteHeader(http.StatusInternalServerError)
+ 			return
+ 		}
+ 
+-		if len(bodyPayload) == 0 {
++		if bodySize == 0 {
+ 			// Methods without a body are usually cached by default.
+ 			writer.Header().Set("Cache-Control", "no-store")
+ 		}
+@@ -349,9 +327,8 @@
+ 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
+ 		if sessionId != "" {
+ 			// after GET is done, the connection is finished. disable automatic
+-			// session reaping, and handle it in defer
+-			currentSession.isFullyConnected.Close()
+-			defer h.sessions.Delete(sessionId)
++			// session reaping, and handle it when that is closed
++			currentSession.reaper.Stop()
+ 		}
+ 
+ 		// magic header instructs nginx + apache to not buffer response body
+@@ -369,26 +346,34 @@
+ 		writer.WriteHeader(http.StatusOK)
+ 		writer.(http.Flusher).Flush()
+ 
+-		httpSC := &httpServerConn{
+-			Instance:       done.New(),
+-			Reader:         request.Body,
+-			ResponseWriter: writer,
+-		}
+ 		localAddr := h.localAddr
+ 		if la, ok := request.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+ 			localAddr = la
+ 		}
+-		conn := splitConn{
+-			writer:     httpSC,
+-			reader:     httpSC,
++		conn := &serverConn{
+ 			remoteAddr: remoteAddr,
+ 			localAddr:  localAddr,
++			onClose: func() {
++				if currentSession != nil {
++					h.sessions.CompareAndDelete(sessionId, currentSession)
++				}
++			},
+ 		}
+ 		if sessionId != "" { // if not stream-one
+-			conn.reader = currentSession.uploadQueue
++			conn.upload = currentSession.uploadQueue
+ 		}
+ 
+-		h.ln.addConn(stat.Connection(&conn))
++		if stream, ok := writer.(Stream); ok {
++			stream.Keep()
++			conn.answer = stream
++			context.AfterFunc(request.Context(), func() { conn.Close() })
++			h.ln.addConn(stat.Connection(conn))
++			return
++		}
++
++		httpSC := newHTTPServerConn(writer, request)
++		conn.answer = httpSC
++		h.ln.addConn(stat.Connection(conn))
+ 
+ 		// "A ResponseWriter may not be used after [Handler.ServeHTTP] has returned."
+ 		select {
+@@ -403,35 +388,42 @@
+ 	}
+ }
+ 
+-type httpServerConn struct {
+-	sync.Mutex
+-	*done.Instance
+-	io.Reader // no need to Close request.Body
+-	http.ResponseWriter
+-}
+-
+-func (c *httpServerConn) Write(b []byte) (int, error) {
+-	c.Lock()
+-	defer c.Unlock()
+-	if c.Done() {
+-		return 0, io.ErrClosedPipe
+-	}
+-	n, err := c.ResponseWriter.Write(b)
+-	if err == nil {
+-		c.ResponseWriter.(http.Flusher).Flush()
++var errPostTooLarge = errors.New("post is too large")
++
++// readPost adds a post's body to payload, which may have limit bytes in all, and
++// tells how long the body was.
++func readPost(payload buf.MultiBuffer, post *http.Request, limit int) (buf.MultiBuffer, int, error) {
++	begun := int(payload.Len())
++	for size := begun; ; {
++		if n := len(payload); n == 0 || payload[n-1].IsFull() {
++			// Most posts are short, and the others 1 MB.
++			next := int64(buf.Size)
++			if left := post.ContentLength - int64(size-begun); left > 0 {
++				next = min(left, 32<<10)
++			}
++			payload = append(payload, buf.NewWithSize(int32(next)))
++		}
++		last := payload[len(payload)-1]
++		n, err := last.ReadFrom(post.Body)
++		if size += int(n); size > limit {
++			err = errPostTooLarge
++		}
++		if err == io.EOF {
++			if last.IsEmpty() {
++				last.Release()
++				payload = payload[:len(payload)-1]
++			}
++			return payload, size - begun, nil
++		}
++		if err != nil {
++			return payload, size - begun, err
++		}
+ 	}
+-	return n, err
+-}
+-
+-func (c *httpServerConn) Close() error {
+-	c.Lock()
+-	defer c.Unlock()
+-	return c.Instance.Close()
+ }
+ 
+ type Listener struct {
+ 	sync.Mutex
+-	server     http.Server
++	server     Server
+ 	h3server   *http3.Server
+ 	listener   net.Listener
+ 	h3listener http3.QUICListener
+@@ -553,26 +545,36 @@
+ 
+ 	// tcp/unix (h1/h2)
+ 	if l.listener != nil {
+-		if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
+-			if tlsConfig := config.GetTLSConfig(); tlsConfig != nil {
+-				l.listener = gotls.NewListener(l.listener, tlsConfig)
+-			}
+-		}
+-		if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
+-			l.listener = goreality.NewListener(l.listener, config.GetREALITYConfig())
+-		}
+-
+ 		handler.localAddr = l.listener.Addr()
+ 
+ 		// server can handle both plaintext HTTP/1.1 and h2c
+ 		protocols := new(http.Protocols)
+ 		protocols.SetHTTP1(true)
+ 		protocols.SetUnencryptedHTTP2(true)
+-		l.server = http.Server{
++		options := ServerOptions{HTTP: &http.Server{
+ 			Handler:           handler,
+ 			ReadHeaderTimeout: time.Second * 4,
+ 			MaxHeaderBytes:    l.config.GetNormalizedServerMaxHeaderBytes(),
+ 			Protocols:         protocols,
++		}}
++		if tls.ConfigFromStreamSettings(streamSettings) != nil {
++			options.TLS = tlsConfig
++		}
++		if NewServer != nil {
++			l.server = NewServer(options)
++		} else {
++			l.server = options.HTTP
++			if options.TLS != nil {
++				l.listener = gotls.NewListener(l.listener, options.TLS)
++			}
++		}
++		if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
++			if s, ok := l.server.(interface {
++				BelowREALITY(net.Listener) net.Listener
++			}); ok {
++				l.listener = s.BelowREALITY(l.listener)
++			}
++			l.listener = goreality.NewListener(l.listener, config.GetREALITYConfig())
+ 		}
+ 		go func() {
+ 			if err := l.server.Serve(l.listener); err != nil {
+@@ -600,7 +602,11 @@
+ 	if ln.h3server != nil {
+ 		return ln.h3server.Close()
+ 	} else if ln.listener != nil {
+-		return ln.listener.Close()
++		// Requests on the connections that are open would still be served, by an
++		// inbound that is gone.
++		err := ln.listener.Close()
++		ln.server.Close()
++		return err
+ 	}
+ 	return errors.New("listener does not have an HTTP/3 server or a net.listener")
+ }
+diff --git a/transport/internet/splithttp/server.go b/transport/internet/splithttp/server.go
+new file mode 100644
+--- /dev/null
++++ b/transport/internet/splithttp/server.go
+@@ -0,0 +1,178 @@
++package splithttp
++
++import (
++	gotls "crypto/tls"
++	"io"
++	"net/http"
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/signal/done"
++)
++
++// Server serves the requests that come in on a listener's connections.
++type Server interface {
++	Serve(net.Listener) error
++	Close() error
++}
++
++// ServerOptions are what a Server is made from.
++type ServerOptions struct {
++	// HTTP is how net/http would serve them.
++	HTTP *http.Server
++	// TLS is nil without TLS, and with REALITY, which the listener does.
++	TLS *gotls.Config
++}
++
++// NewServer makes the servers in place of net/http, if it is set. Their
++// ResponseWriters may be Streams, or else a buf.Writer, which flushes.
++var NewServer func(ServerOptions) Server
++
++// Stream is a request, from which is read, along with its answer. It ends when it
++// is closed or the client gives it up, and the context of its request with it.
++type Stream interface {
++	net.Conn
++	buf.Reader
++	buf.Writer
++	// Keep has it go on after its handler has returned, until it is closed.
++	Keep()
++}
++
++// serverConn is a connection that answers one request. What is read is that
++// request, or else what the others of its session bring.
++type serverConn struct {
++	answer interface {
++		io.ReadWriteCloser
++		buf.Reader
++		buf.Writer
++	}
++	upload     *uploadQueue // nil for stream-one
++	remoteAddr net.Addr
++	localAddr  net.Addr
++	onClose    func()
++}
++
++func (c *serverConn) Read(b []byte) (int, error) {
++	if c.upload != nil {
++		return c.upload.Read(b)
++	}
++	return c.answer.Read(b)
++}
++
++func (c *serverConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	if c.upload != nil {
++		return c.upload.ReadMultiBuffer()
++	}
++	return c.answer.ReadMultiBuffer()
++}
++
++func (c *serverConn) Write(b []byte) (int, error) { return c.answer.Write(b) }
++
++func (c *serverConn) WriteMultiBuffer(mb buf.MultiBuffer) error { return c.answer.WriteMultiBuffer(mb) }
++
++func (c *serverConn) Close() error {
++	c.onClose()
++	if c.upload != nil {
++		c.upload.Close()
++	}
++	return c.answer.Close()
++}
++
++func (c *serverConn) LocalAddr() net.Addr  { return c.localAddr }
++func (c *serverConn) RemoteAddr() net.Addr { return c.remoteAddr }
++
++// NetConn is the connection that the answer goes out on, along with others.
++func (c *serverConn) NetConn() net.Conn {
++	answer := any(c.answer)
++	if waiting, ok := answer.(*httpServerConn); ok {
++		answer = waiting.ResponseWriter
++	}
++	if s, ok := answer.(interface{ NetConn() net.Conn }); ok {
++		return s.NetConn()
++	}
++	return nil
++}
++
++func (c *serverConn) SetDeadline(t time.Time) error {
++	_ = c.SetWriteDeadline(t)
++	return c.SetReadDeadline(t)
++}
++
++// SetReadDeadline is for stream-one. The requests of a session come in when they
++// do, over other connections, which take their time to begin.
++func (c *serverConn) SetReadDeadline(t time.Time) error {
++	if s, ok := c.answer.(Stream); ok && c.upload == nil {
++		return s.SetReadDeadline(t)
++	}
++	return nil
++}
++
++func (c *serverConn) SetWriteDeadline(t time.Time) error {
++	if s, ok := c.answer.(Stream); ok {
++		return s.SetWriteDeadline(t)
++	}
++	return nil
++}
++
++// httpServerConn is a request whose handler waits until it is closed.
++type httpServerConn struct {
++	sync.Mutex
++	*done.Instance
++	io.Reader // no need to Close request.Body
++	http.ResponseWriter
++}
++
++func newHTTPServerConn(writer http.ResponseWriter, request *http.Request) *httpServerConn {
++	// Over HTTP/1, net/http would take the first 256 KB of the request, and wait
++	// for them, before it begins with the answer.
++	_ = http.NewResponseController(writer).EnableFullDuplex()
++	return &httpServerConn{Instance: done.New(), Reader: request.Body, ResponseWriter: writer}
++}
++
++func (c *httpServerConn) ReadMultiBuffer() (buf.MultiBuffer, error) { return readMultiBuffer(c.Reader) }
++
++func (c *httpServerConn) Write(b []byte) (int, error) {
++	c.Lock()
++	defer c.Unlock()
++	if c.Done() {
++		return 0, io.ErrClosedPipe
++	}
++	n, err := c.ResponseWriter.Write(b)
++	if err == nil {
++		c.ResponseWriter.(http.Flusher).Flush()
++	}
++	return n, err
++}
++
++// WriteMultiBuffer flushes once, for all of mb.
++func (c *httpServerConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	c.Lock()
++	defer c.Unlock()
++	if c.Done() {
++		buf.ReleaseMulti(mb)
++		return io.ErrClosedPipe
++	}
++	if w, ok := c.ResponseWriter.(buf.Writer); ok {
++		return w.WriteMultiBuffer(mb)
++	}
++	defer buf.ReleaseMulti(mb)
++	for _, b := range mb {
++		if _, err := c.ResponseWriter.Write(b.Bytes()); err != nil {
++			return err
++		}
++	}
++	c.ResponseWriter.(http.Flusher).Flush()
++	return nil
++}
++
++func (c *httpServerConn) Close() error {
++	// Whoever writes to a client that takes nothing holds the lock.
++	if !c.TryLock() {
++		_ = http.NewResponseController(c.ResponseWriter).SetWriteDeadline(time.Now())
++		c.Lock()
++	}
++	defer c.Unlock()
++	return c.Instance.Close()
++}
+diff --git a/transport/internet/splithttp/splithttp_test.go b/transport/internet/splithttp/splithttp_test.go
+--- a/transport/internet/splithttp/splithttp_test.go
++++ b/transport/internet/splithttp/splithttp_test.go
+@@ -8,6 +8,7 @@
+ 	"io"
+ 	"net/http"
+ 	"runtime"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -135,7 +136,7 @@
+ 
+ 	start := time.Now()
+ 
+-	ct, ctHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
++	ct, ctHash := cert.MustGenerate(nil, cert.DNSNames("localhost"))
+ 
+ 	streamSettings := &internet.MemoryStreamConfig{
+ 		ProtocolName: "splithttp",
+@@ -233,7 +234,7 @@
+ 
+ 	start := time.Now()
+ 
+-	ct, ctHash := cert.MustGenerate(nil, cert.CommonName("localhost"))
++	ct, ctHash := cert.MustGenerate(nil, cert.DNSNames("localhost"))
+ 
+ 	streamSettings := &internet.MemoryStreamConfig{
+ 		ProtocolName: "splithttp",
+@@ -248,7 +249,7 @@
+ 		},
+ 	}
+ 
+-	serverClosed := false
++	var serverClosed atomic.Bool
+ 	listen, err := ListenXH(context.Background(), net.LocalHostIP, listenPort, streamSettings, func(conn stat.Connection) {
+ 		go func() {
+ 			defer conn.Close()
+@@ -264,7 +265,7 @@
+ 				common.Must2(conn.Write(b.Bytes()))
+ 			}
+ 
+-			serverClosed = true
++			serverClosed.Store(true)
+ 		}()
+ 	})
+ 	common.Must(err)
+@@ -298,7 +299,7 @@
+ 
+ 	conn.Close()
+ 	time.Sleep(100 * time.Millisecond)
+-	if !serverClosed {
++	if !serverClosed.Load() {
+ 		t.Error("server did not get closed")
+ 	}
+ 
+diff --git a/transport/internet/splithttp/upload_queue.go b/transport/internet/splithttp/upload_queue.go
+--- a/transport/internet/splithttp/upload_queue.go
++++ b/transport/internet/splithttp/upload_queue.go
+@@ -1,143 +1,282 @@
+ package splithttp
+ 
+-// upload_queue is a specialized priorityqueue + channel to reorder generic
+-// packets by a sequence number
++// upload_queue puts the posts of a session in order, for whoever reads them as
++// one stream
+ 
+ import (
+-	"container/heap"
++	"context"
+ 	"io"
+-	"sync/atomic"
++	"sync"
++	"time"
+ 
++	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+-	"github.com/xtls/xray-core/common/signal/done"
+ )
+ 
++const (
++	// A client goes on to its next post without waiting for the answer to the
++	// last. If all were received at once, those for a destination that takes
++	// less than the client sends would pile up here by the hundred. So while
++	// maxQueued bytes wait for the destination, a post is received only when it
++	// is the next, or after postPatience: a CDN gives up on an origin that does
++	// not read.
++	maxQueued    = 2 << 20
++	postPatience = 10 * time.Second
++
++	// maxChunk is how much is handed on at a time.
++	maxChunk = 64 << 10
++)
++
++// Packet is a post, or with a Reader the request that brings all of the upload.
+ type Packet struct {
+-	Reader  *httpServerConn
+-	Payload []byte
++	Reader  io.ReadCloser
++	Payload buf.MultiBuffer
+ 	Seq     uint64
+ }
+ 
+ type uploadQueue struct {
+-	reader        atomic.Pointer[httpServerConn]
+-	pushedPackets chan Packet
+-	heap          uploadHeap
+-	nextSeq       uint64
+-	maxPackets    int
+-	closed        *done.Instance
++	maxPackets int
++
++	mu       sync.Mutex
++	readable sync.Cond // whoever reads waits for the next post
++	hungry   bool      // somebody does
++	closed   bool
++	reader   io.ReadCloser
++	nextSeq  uint64           // of the post to be read after rest
++	posts    map[uint64]*post // admitted, from nextSeq on
++	received int              // how many of posts are
++	rest     buf.MultiBuffer  // of the post before nextSeq
++	queued   int64            // bytes of posts and rest
++	room     chan struct{}    // is closed when a post may be admitted that was not before; nil if none waits
++}
++
++type post struct {
++	payload  buf.MultiBuffer
++	received bool
+ }
+ 
+ func NewUploadQueue(maxPackets int) *uploadQueue {
+-	return &uploadQueue{
+-		pushedPackets: make(chan Packet, maxPackets),
+-		heap:          uploadHeap{},
+-		nextSeq:       0,
+-		closed:        done.New(),
+-		maxPackets:    maxPackets,
+-	}
++	h := &uploadQueue{maxPackets: maxPackets, posts: make(map[uint64]*post)}
++	h.readable.L = &h.mu
++	return h
+ }
+ 
++// Push queues what was received already.
+ func (h *uploadQueue) Push(p Packet) error {
+-	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
+-		return errors.New("h.reader already exists")
++	if p.Reader == nil {
++		return h.Receive(context.Background(), p.Seq, int64(p.Payload.Len()), func() (buf.MultiBuffer, error) { return p.Payload, nil })
+ 	}
+-	select {
+-	case h.pushedPackets <- p: // no panic
+-		if h.closed.Done() {
+-			return errors.New("packet queue closed")
+-		}
+-		return nil
+-	case <-h.closed.Wait():
+-		return errors.New("packet queue closed")
+-	}
+-}
+-
+-func (h *uploadQueue) Close() error {
+-	h.closed.Close()
+-	if reader := h.reader.Load(); reader != nil {
+-		return reader.Close()
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if err := h.over(); err != nil {
++		return err
+ 	}
++	h.reader = p.Reader
++	h.wakeAll()
+ 	return nil
+ }
+ 
+-func (h *uploadQueue) Read(b []byte) (int, error) {
+-	if reader := h.reader.Load(); reader != nil {
+-		return reader.Read(b)
++// Receive has read bring a post of size bytes, or more, when it is time to, and
++// queues it. A post that was received before is not read again.
++func (h *uploadQueue) Receive(ctx context.Context, seq uint64, size int64, read func() (buf.MultiBuffer, error)) error {
++	p, err := h.admit(ctx, seq, size)
++	if p == nil {
++		return err
+ 	}
+-
+-	if h.closed.Done() {
+-		return 0, io.EOF
++	payload, err := read()
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if err == nil {
++		err = h.over()
++	}
++	if err != nil {
++		buf.ReleaseMulti(payload)
++		h.queued -= size
++		delete(h.posts, seq)
++		h.wakePosts()
++		return err
+ 	}
++	p.payload, p.received = payload, true
++	h.received++
++	h.queued += int64(payload.Len()) - size
++	h.readable.Broadcast()
++	return nil
++}
+ 
+-	if len(h.heap) == 0 {
++// admit returns when it is time to receive a post, and nil if it was received
++// before.
++func (h *uploadQueue) admit(ctx context.Context, seq uint64, size int64) (*post, error) {
++	var patience *time.Timer
++	for late := false; ; {
++		h.mu.Lock()
++		if err := h.over(); err != nil {
++			h.mu.Unlock()
++			return nil, err
++		}
++		p := h.posts[seq]
++		if seq < h.nextSeq || p != nil && p.received {
++			h.mu.Unlock()
++			return nil, nil
++		}
++		// If the next post is lost, the others have to come in until there are
++		// too many of them, see wait.
++		if p == nil && (seq == h.nextSeq || h.hungry && len(h.posts) <= h.maxPackets ||
++			(late || h.queued < maxQueued) && len(h.posts) < h.maxPackets) {
++			p = &post{}
++			h.posts[seq] = p
++			h.queued += size
++			h.mu.Unlock()
++			return p, nil
++		}
++		if h.room == nil {
++			h.room = make(chan struct{})
++		}
++		room := h.room
++		h.mu.Unlock()
++		if patience == nil {
++			patience = time.NewTimer(postPatience)
++			defer patience.Stop()
++		}
+ 		select {
+-		case p := <-h.pushedPackets:
+-			if p.Reader != nil {
+-				return p.Reader.Read(b)
+-			}
+-			heap.Push(&h.heap, p)
+-		case <-h.closed.Wait():
+-			return 0, io.EOF
++		case <-room:
++		case <-patience.C:
++			late = true
++		case <-ctx.Done():
++			return nil, ctx.Err()
+ 		}
+ 	}
++}
+ 
+-	for len(h.heap) > 0 {
+-		packet := heap.Pop(&h.heap).(Packet)
+-		n := 0
++// over says why no post is received any more. The caller holds mu.
++func (h *uploadQueue) over() error {
++	if h.closed {
++		return errors.New("packet queue closed")
++	}
++	if h.reader != nil {
++		return errors.New("h.reader already exists")
++	}
++	return nil
++}
+ 
+-		if packet.Seq == h.nextSeq {
+-			copy(b, packet.Payload)
+-			n = min(len(b), len(packet.Payload))
++func (h *uploadQueue) wakePosts() {
++	if h.room != nil {
++		close(h.room)
++		h.room = nil
++	}
++}
+ 
+-			if n < len(packet.Payload) {
+-				// partial read
+-				packet.Payload = packet.Payload[n:]
+-				heap.Push(&h.heap, packet)
+-			} else {
+-				h.nextSeq = packet.Seq + 1
+-			}
++func (h *uploadQueue) wakeAll() {
++	h.readable.Broadcast()
++	h.wakePosts()
++}
+ 
+-			return n, nil
++func (h *uploadQueue) Close() error {
++	h.mu.Lock()
++	reader := h.reader
++	h.closed = true
++	for seq, p := range h.posts {
++		if p.received {
++			p.payload = buf.ReleaseMulti(p.payload)
++			delete(h.posts, seq)
+ 		}
++	}
++	h.rest = buf.ReleaseMulti(h.rest)
++	h.wakeAll()
++	h.mu.Unlock()
++	if reader != nil {
++		return reader.Close()
++	}
++	return nil
++}
+ 
+-		// misordered packet
+-		if packet.Seq > h.nextSeq {
+-			if len(h.heap) > h.maxPackets {
+-				// the "reassembly buffer" is too large, and we want to
+-				// constrain memory usage somehow. let's tear down the
+-				// connection, and hope the application retries.
+-				return 0, errors.New("packet queue is too large")
+-			}
+-			heap.Push(&h.heap, packet)
+-			select {
+-			case p := <-h.pushedPackets:
+-				heap.Push(&h.heap, p)
+-			case <-h.closed.Wait():
+-				return 0, io.EOF
+-			}
++// wait returns when there is something in rest, or a reader that has it all.
++// The caller holds mu.
++func (h *uploadQueue) wait() (io.Reader, error) {
++	for {
++		if h.closed {
++			return nil, io.EOF
++		}
++		if h.reader != nil {
++			return h.reader, nil
++		}
++		if !h.rest.IsEmpty() {
++			return nil, nil
++		}
++		if p := h.posts[h.nextSeq]; p != nil && p.received {
++			delete(h.posts, h.nextSeq)
++			h.nextSeq++
++			h.received--
++			h.rest = p.payload
++			h.wakePosts()
++			continue
+ 		}
++		if h.received > h.maxPackets {
++			// the "reassembly buffer" is too large, and we want to
++			// constrain memory usage somehow. let's tear down the
++			// connection, and hope the application retries.
++			return nil, errors.New("packet queue is too large")
++		}
++		h.hungry = true
++		h.wakePosts()
++		h.readable.Wait()
++		h.hungry = false
+ 	}
+-
+-	return 0, nil
+ }
+ 
+-// heap code directly taken from https://pkg.go.dev/container/heap
+-type uploadHeap []Packet
++func (h *uploadQueue) Read(b []byte) (int, error) {
++	h.mu.Lock()
++	reader, err := h.wait()
++	if err != nil || reader != nil {
++		h.mu.Unlock()
++		if err != nil {
++			return 0, err
++		}
++		return reader.Read(b)
++	}
++	defer h.mu.Unlock()
++	rest, n := buf.SplitBytes(h.rest, b)
++	h.took(rest, n)
++	return n, nil
++}
+ 
+-func (h uploadHeap) Len() int           { return len(h) }
+-func (h uploadHeap) Less(i, j int) bool { return h[i].Seq < h[j].Seq }
+-func (h uploadHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
++func (h *uploadQueue) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	h.mu.Lock()
++	reader, err := h.wait()
++	if err != nil || reader != nil {
++		h.mu.Unlock()
++		if err != nil {
++			return nil, err
++		}
++		return readMultiBuffer(reader)
++	}
++	defer h.mu.Unlock()
++	n, size := 1, h.rest[0].Len()
++	for n < len(h.rest) && size+h.rest[n].Len() <= maxChunk {
++		size += h.rest[n].Len()
++		n++
++	}
++	mb := h.rest[:n:n]
++	h.took(h.rest[n:], int(size))
++	return mb, nil
++}
+ 
+-func (h *uploadHeap) Push(x any) {
+-	// Push and Pop use pointer receivers because they modify the slice's length,
+-	// not just its contents.
+-	*h = append(*h, x.(Packet))
++// took says that size bytes of rest were read.
++func (h *uploadQueue) took(rest buf.MultiBuffer, size int) {
++	full := h.queued >= maxQueued
++	h.rest = rest
++	h.queued -= int64(size)
++	if full && h.queued < maxQueued {
++		h.wakePosts()
++	}
+ }
+ 
+-func (h *uploadHeap) Pop() any {
+-	old := *h
+-	n := len(old)
+-	x := old[n-1]
+-	*h = old[0 : n-1]
+-	return x
++func readMultiBuffer(reader io.Reader) (buf.MultiBuffer, error) {
++	if r, ok := reader.(buf.Reader); ok {
++		return r.ReadMultiBuffer()
++	}
++	b, err := buf.ReadBuffer(reader)
++	if b == nil {
++		return nil, err
++	}
++	return buf.MultiBuffer{b}, err
+ }
+diff --git a/transport/internet/splithttp/upload_queue_test.go b/transport/internet/splithttp/upload_queue_test.go
+--- a/transport/internet/splithttp/upload_queue_test.go
++++ b/transport/internet/splithttp/upload_queue_test.go
+@@ -1,22 +1,293 @@
+ package splithttp_test
+ 
+ import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"math/rand/v2"
++	"sync"
++	"sync/atomic"
+ 	"testing"
++	"testing/synctest"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
+ 	. "github.com/xtls/xray-core/transport/internet/splithttp"
+ )
+ 
+ func Test_regression_readzero(t *testing.T) {
+ 	q := NewUploadQueue(10)
+ 	q.Push(Packet{
+-		Payload: []byte("x"),
++		Payload: buf.MergeBytes(nil, []byte("x")),
+ 		Seq:     0,
+ 	})
+-	buf := make([]byte, 20)
+-	n, err := q.Read(buf)
++	n, err := q.Read(make([]byte, 20))
+ 	common.Must(err)
+ 	if n != 1 {
+ 		t.Error("n=", n)
+ 	}
+ }
++
++func post(seq uint64, data []byte) Packet {
++	return Packet{Payload: buf.MergeBytes(nil, data), Seq: seq}
++}
++
++func TestUploadQueueOrdersPosts(t *testing.T) {
++	data := make([]byte, 4<<20)
++	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
++	for _, multi := range []bool{false, true} {
++		q := NewUploadQueue(1000) // none of them is so late
++		var posts sync.WaitGroup
++		posts.Go(func() {
++			underWay := make(chan struct{}, 20)
++			for seq, rest := uint64(0), data; len(rest) > 0; seq++ {
++				size := min(len(rest), []int{0, 1, 8192, 8193, 100000, rand.IntN(300000)}[rand.IntN(6)])
++				part := rest[:size]
++				rest = rest[size:]
++				for range 1 + rand.IntN(5)/4 { // some come twice
++					underWay <- struct{}{}
++					posts.Go(func() {
++						defer func() { <-underWay }()
++						time.Sleep(time.Duration(rand.IntN(2000)) * time.Microsecond)
++						if err := q.Push(post(seq, part)); err != nil {
++							t.Error(seq, err)
++						}
++					})
++				}
++			}
++		})
++		got := make([]byte, 0, len(data))
++		for len(got) < len(data) {
++			if multi {
++				mb, err := q.ReadMultiBuffer()
++				if err != nil || mb.IsEmpty() || mb.Len() > 64<<10 {
++					t.Fatal("after", len(got), "read", mb.Len(), err)
++				}
++				for _, b := range mb {
++					got = append(got, b.Bytes()...)
++				}
++				buf.ReleaseMulti(mb)
++			} else {
++				b := make([]byte, 1+rand.IntN(20000))
++				n, err := q.Read(b)
++				if err != nil || n == 0 {
++					t.Fatal("after", len(got), "read", n, err)
++				}
++				got = append(got, b[:n]...)
++			}
++		}
++		if !bytes.Equal(got, data) {
++			t.Error("something else was read")
++		}
++		posts.Wait()
++	}
++}
++
++// uploads are posts that wait to be received, and how many were.
++type uploads struct {
++	sync.WaitGroup
++	received atomic.Int64
++	failed   atomic.Int64
++}
++
++const postSize = 1_000_000
++
++func (u *uploads) send(ctx context.Context, q interface {
++	Receive(context.Context, uint64, int64, func() (buf.MultiBuffer, error)) error
++}, first, end uint64) {
++	for seq := first; seq < end; seq++ {
++		u.Go(func() {
++			if err := q.Receive(ctx, seq, postSize, func() (buf.MultiBuffer, error) {
++				u.received.Add(1)
++				return buf.MergeBytes(nil, make([]byte, postSize)), nil
++			}); err != nil {
++				u.failed.Add(1)
++			}
++		})
++	}
++	synctest.Wait()
++}
++
++func (u *uploads) expect(t *testing.T, when string, want int64) {
++	t.Helper()
++	synctest.Wait()
++	if n := u.received.Load(); n != want {
++		t.Errorf("%s: received %d, not %d", when, n, want)
++	}
++}
++
++// A client goes on to the next post when it has sent one, so it has to be
++// stopped when the destination does not take them.
++func TestUploadQueueReceivesNoMoreThanIsRead(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		const patience = 10 * time.Second
++		q := NewUploadQueue(30)
++		ctx, cancel := context.WithCancel(t.Context())
++		begun := time.Now()
++		var u uploads
++		u.send(ctx, q, 0, 1)
++		u.send(ctx, q, 1, 2)
++		u.send(ctx, q, 2, 3)
++		u.expect(t, "at first", 3) // 2 MB are not yet too much
++		u.send(ctx, q, 3, 25)
++		u.expect(t, "when nobody reads", 3)
++		readPost := func() {
++			for left := postSize; left > 0; {
++				mb, err := q.ReadMultiBuffer()
++				if err != nil {
++					t.Fatal(err)
++				}
++				left -= int(mb.Len())
++				buf.ReleaseMulti(mb)
++			}
++		}
++		for read := int64(1); read <= 8; read++ {
++			readPost()
++			synctest.Wait()
++			// It is left to chance which ones come in, except for the next.
++			if n := u.received.Load(); n < read+1 || n > read+3+1 {
++				t.Errorf("after %d posts were read, %d were received", read, n)
++			}
++		}
++		if took := time.Since(begun); took != 0 {
++			t.Error("somebody waited", took)
++		}
++		time.Sleep(patience)
++		u.expect(t, "after a while", 25)
++		u.send(ctx, q, 100, 110)
++		u.expect(t, "and then", 25)
++		cancel()
++		u.Wait()
++		if n := u.failed.Load(); n != 10 {
++			t.Error("given up:", n)
++		}
++		for range 25 - 8 {
++			readPost()
++		}
++		_ = q.Close()
++	})
++}
++
++func TestUploadQueueGivesUpOnAPostThatIsLost(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		const limit = 5
++		q := NewUploadQueue(limit)
++		var failure error
++		go func() { _, failure = q.Read(make([]byte, 1)) }()
++		var u uploads
++		u.send(t.Context(), q, 1, 1+limit)
++		u.expect(t, "while the reader waits", limit)
++		if failure != nil {
++			t.Error("the next post could still come:", failure)
++		}
++		u.send(t.Context(), q, 1+limit, 2*limit)
++		u.expect(t, "after that", limit+1)
++		if failure == nil || failure == io.EOF {
++			t.Error("a post was lost:", failure)
++		}
++		_ = q.Close()
++		u.Wait()
++		if n := u.failed.Load(); n != limit-2 {
++			t.Error("not told of the end:", n)
++		}
++	})
++}
++
++// A post that comes again is received if the first attempt failed, and is not
++// even looked at if it did not.
++func TestUploadQueueReceivesAPostOnce(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(30)
++		broken, fail := errors.New("broken"), make(chan struct{})
++		var first, second error
++		done := false
++		go func() {
++			first = q.Receive(t.Context(), 0, 5, func() (buf.MultiBuffer, error) {
++				<-fail
++				return buf.MergeBytes(nil, []byte("he")), broken
++			})
++		}()
++		synctest.Wait()
++		go func() {
++			second = q.Push(post(0, []byte("hello")))
++			done = true
++		}()
++		synctest.Wait()
++		if done {
++			t.Error("the same post is received twice at a time")
++		}
++		close(fail)
++		synctest.Wait()
++		if first != broken || second != nil || !done {
++			t.Error(first, second, done)
++		}
++		again := func() {
++			if err := q.Receive(t.Context(), 0, 5, func() (buf.MultiBuffer, error) {
++				t.Error("received again")
++				return nil, nil
++			}); err != nil {
++				t.Error(err)
++			}
++		}
++		again()
++		b := make([]byte, 10)
++		if n, err := q.Read(b); err != nil || string(b[:n]) != "hello" {
++			t.Error(string(b[:n]), err)
++		}
++		again()
++		_ = q.Close()
++	})
++}
++
++func TestUploadQueueEnds(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(30)
++		var u uploads
++		u.send(t.Context(), q, 1, 10)
++		read := make(chan error, 1)
++		go func() {
++			_, err := q.ReadMultiBuffer()
++			read <- err
++		}()
++		synctest.Wait()
++		_ = q.Close()
++		if err := <-read; err != io.EOF {
++			t.Error("the reader is told", err)
++		}
++		u.Wait()
++		if err := q.Push(post(0, []byte("late"))); err == nil {
++			t.Error("a post is taken after the end")
++		}
++		if _, err := q.Read(make([]byte, 1)); err != io.EOF {
++			t.Error("whoever reads after the end is told", err)
++		}
++	})
++}
++
++func TestUploadQueueHasOneReader(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(30)
++		got := make([]byte, 5)
++		go func() { _, _ = io.ReadFull(q, got) }()
++		synctest.Wait()
++		r, w := io.Pipe()
++		common.Must(q.Push(Packet{Reader: r}))
++		if q.Push(Packet{Reader: r}) == nil || q.Push(post(0, []byte("x"))) == nil {
++			t.Error("something else was accepted along with it")
++		}
++		_, _ = w.Write([]byte("hello"))
++		synctest.Wait()
++		if string(got) != "hello" {
++			t.Errorf("read %q", got)
++		}
++		_ = q.Close()
++		if _, err := w.Write([]byte("x")); err != io.ErrClosedPipe {
++			t.Error("the request goes on:", err)
++		}
++		if q.Push(Packet{Reader: r}) == nil {
++			t.Error("accepted after the end")
++		}
++	})
++}

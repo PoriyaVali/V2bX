@@ -35,7 +35,7 @@ import (
 
 const (
 	headerLen    = 9
-	maxFrameSize = 16 << 10 // in either direction; what a peer accepts without being asked
+	maxFrameSize = 16 << 10 // what a peer accepts without being asked
 	// MaxData is the largest piece in which a stream is sent. It leaves room
 	// for a frame's header in the TLS record: a frame of 16 KB needs a second
 	// record for its last nine bytes, with a system call and often a packet of
@@ -45,16 +45,20 @@ const (
 	// together. What is larger is read past it.
 	readAhead = 1 << 10
 
-	// A client may send startWindow on a stream before it hears more, and up to
-	// maxWindow once whoever reads the stream keeps up with it.
-	startWindow = 256 << 10
+	// A client that is trusted may send startWindow on a stream before it hears
+	// more, and up to maxWindow once whoever reads the stream keeps up with it.
+	startWindow = 1 << 20
 	maxWindow   = 4 << 20
 	// Over all streams it may send connWindow, which is renewed as soon as
 	// data arrives: were it renewed when data is read, a few uploads to slow
-	// servers would hold up all the others of the connection. It stops being
-	// renewed only while Server.MaxBuffered are waiting to be read.
+	// servers would hold up all the others of the connection. That goes on until
+	// Server.MaxBuffered are waiting to be read.
 	connWindow      = 8 << 20
 	defaultBuffered = 8 << 20
+	// While crowded bytes wait to be read, a stream begins with narrowWindow,
+	// and keeps no more until it is read.
+	crowded      = 2 << 20
+	narrowWindow = 256 << 10
 
 	// maxControl is how much a client may have us answer (pings, settings,
 	// resets) without reading any of it. It holds the answers to all that the
@@ -76,22 +80,58 @@ type Server struct {
 	// Handle answers one request, on a goroutine of its own. The stream is
 	// closed when it returns.
 	Handle func(*Stream)
+	// Greeting is by default the one of Go's own web server. It holds until
+	// Stream.Trust says that the client is known, from when on the connection
+	// gets what the fields below say.
+	Greeting Greeting
 	// MaxStreams is how many a connection may have open at a time, by default
 	// 1000.
 	MaxStreams int
-	// MaxHeaderBytes bounds the headers of a request, by default 16 KB.
+	// MaxHeaderBytes bounds the headers of a request as in net/http, by default
+	// at 16 KB.
 	MaxHeaderBytes int
 	// MaxBuffered is how much of what a connection sends may wait to be read
-	// before all of its streams have to stop, by default 8 MB.
+	// before all of its streams are held up by that, by default 8 MB.
 	MaxBuffered int64
 	// IdleTimeout ends a connection that has had no request open for as long,
 	// or that has not taken anything we send for as long. By default it is a
-	// minute; Stream.SetIdleTimeout changes it for one connection.
+	// minute; Stream.Trust changes it for one connection.
 	IdleTimeout time.Duration
 	// PingAfter is how long a client may be silent before it is asked whether
 	// it is still there, and PingTimeout how long it then has to say something,
 	// by default 20 seconds. Without PingAfter nobody is asked.
 	PingAfter, PingTimeout time.Duration
+	// Fallback serves a connection that does not begin the way HTTP/2 does, and
+	// reads all of it. Without a Fallback such a connection ends.
+	Fallback func(net.Conn)
+}
+
+// Greeting is the first that a server says, to anybody who connects. A node had
+// better say what many others do.
+type Greeting struct {
+	Settings []http2.Setting
+	Window   uint32 // is added to the 65,535 bytes that a connection begins with
+}
+
+const (
+	settingNoRFC7540Priorities http2.SettingID = 9 // RFC 9218
+
+	initialWindow = 65535 // until a greeting says something else
+
+	// What net/http adds to its MaxHeaderBytes, because HTTP/2 counts more.
+	fieldsOverhead = 10 * 32
+)
+
+// NetHTTP is the greeting of Go's web server with this http.Server.MaxHeaderBytes.
+func NetHTTP(maxHeaderBytes int) Greeting {
+	return Greeting{Window: 1<<20 - initialWindow, Settings: []http2.Setting{
+		{ID: http2.SettingMaxFrameSize, Val: 1 << 20},
+		{ID: http2.SettingMaxConcurrentStreams, Val: 250},
+		{ID: http2.SettingMaxHeaderListSize, Val: uint32(maxHeaderBytes + fieldsOverhead)},
+		{ID: http2.SettingHeaderTableSize, Val: 4096},
+		{ID: http2.SettingInitialWindowSize, Val: 1 << 20},
+		{ID: settingNoRFC7540Priorities, Val: 1},
+	}}
 }
 
 // Conn is one HTTP/2 connection.
@@ -101,21 +141,25 @@ type Conn struct {
 	in     io.Reader     // reads from net
 	framer *http2.Framer // for reading
 
-	mu          sync.Mutex
-	err         error // once the connection is over
-	streams     map[uint32]*Stream
-	lastID      uint32    // the highest the client has opened
-	running     int       // handlers that have not returned
-	sendWindow  int64     // what the client takes yet, over all streams
-	peerWindow  int64     // what it takes on a new stream
-	blocked     []*Stream // waiting for sendWindow, first come first served
-	recvWindow  int64     // what the client may send yet
-	buffered    int64     // received and not read yet
-	maxBuffered int64
-	idle        *time.Timer
-	idleFor     time.Duration
-	leaving     bool // the client will not open any more
-	closing     bool // nor may it
+	mu         sync.Mutex
+	err        error // once the connection is over
+	trusted    bool
+	streams    map[uint32]*Stream
+	lastID     uint32    // the highest the client has opened
+	running    int       // handlers that have not returned
+	sendWindow int64     // what the client takes yet, over all streams
+	peerWindow int64     // what it takes on a new stream
+	blocked    []*Stream // waiting for sendWindow, first come first served
+	recvWindow int64     // what the client may send yet
+	buffered   int64     // received and not read yet
+	limits     limits
+	newWindow  int64 // what the client may send on a new stream yet
+	lowerTo    int64 // is newWindow once the client has acknowledged all we told it, or 0
+	unheard    int   // how often it has not yet
+	idle       *time.Timer
+	idleFor    time.Duration
+	leaving    bool // the client will not open any more
+	closing    bool // nor may it
 
 	batch     *Batch
 	plain     bool         // without TLS, whose records frames should fit
@@ -145,21 +189,63 @@ type Conn struct {
 	handlers sync.WaitGroup
 }
 
-// Serve serves c, on which HTTP/2 was negotiated, until it ends, and returns
-// when every handler has. A deadline on c bounds the client's first words, and
-// is lifted by them.
+// limits are what a client may do.
+type limits struct {
+	streams   int
+	frame     uint32
+	newWindow int64 // unless too much waits to be read
+	window    int64 // over all streams
+	total     int64 // of window, and of what waits to be read
+}
+
+// limits are those of a client that is trusted.
+func (s *Server) limits() limits {
+	l := limits{streams: s.MaxStreams, frame: maxFrameSize, newWindow: startWindow, window: connWindow, total: s.MaxBuffered}
+	if l.streams <= 0 {
+		l.streams = 1000
+	}
+	if l.total <= 0 {
+		l.total = defaultBuffered
+	}
+	l.total += l.window
+	return l
+}
+
+// strangers are allowed what they are told, and l where that leaves it open.
+func (g Greeting) strangers(l limits) limits {
+	l.frame, l.newWindow, l.window = maxFrameSize, initialWindow, initialWindow+int64(g.Window)
+	l.total = l.window
+	for _, setting := range g.Settings {
+		switch setting.ID {
+		case http2.SettingMaxFrameSize:
+			l.frame = setting.Val
+		case http2.SettingInitialWindowSize:
+			l.newWindow = int64(setting.Val)
+		case http2.SettingMaxConcurrentStreams:
+			l.streams = int(setting.Val)
+		}
+	}
+	return l
+}
+
+var usual = NetHTTP(http.DefaultMaxHeaderBytes)
+
+// Serve serves c until it ends, and returns when every handler has. A deadline
+// on c bounds the client's first words, and is lifted by them.
 func (s *Server) Serve(c net.Conn) {
+	greeting := s.Greeting
+	if greeting.Settings == nil {
+		greeting = usual
+	}
 	conn := &Conn{
-		server: s, net: c, in: c, batch: batchBelow(c),
-		streams: map[uint32]*Stream{}, sendWindow: 65535, peerWindow: 65535, recvWindow: connWindow,
+		server: s, net: c, in: c, batch: batchBelow(c), limits: greeting.strangers(s.limits()),
+		streams: map[uint32]*Stream{}, sendWindow: initialWindow, peerWindow: initialWindow,
 		idleFor: s.IdleTimeout, allowance: tolerance, allowedAt: time.Now(),
 	}
 	if conn.idleFor <= 0 {
 		conn.idleFor = time.Minute
 	}
-	if conn.maxBuffered = s.MaxBuffered; conn.maxBuffered <= 0 {
-		conn.maxBuffered = defaultBuffered
-	}
+	conn.recvWindow, conn.newWindow = conn.limits.window, conn.limits.newWindow
 	if conn.batch == nil {
 		// TLS reads a record at a time. Without it, a frame's header would be a
 		// system call of its own, and so would its content: two for every
@@ -167,8 +253,18 @@ func (s *Server) Serve(c net.Conn) {
 		conn.batch, conn.plain = NewBatch(c), true
 		conn.net, conn.in = conn.batch, bufio.NewReaderSize(c, readAhead)
 	}
+	if s.Fallback != nil {
+		// Whoever does not speak HTTP/2 would not know what to make of our own
+		// first words, so they wait for the client's.
+		begun, err := conn.readPreface()
+		if errors.Is(err, errNotHTTP2) {
+			s.Fallback(&resumed{Conn: conn.net, begun: begun, in: conn.in})
+		}
+		if err != nil {
+			return
+		}
+	}
 	conn.framer = http2.NewFramer(nil, conn.in)
-	conn.framer.SetMaxReadFrameSize(maxFrameSize)
 	conn.framer.SetReuseFrames()
 	conn.framer.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	conn.framer.MaxHeaderListSize = uint32(s.maxHeaderBytes())
@@ -181,7 +277,7 @@ func (s *Server) Serve(c net.Conn) {
 		conn.pinger = time.AfterFunc(s.PingAfter, conn.ping)
 	}
 	conn.mu.Unlock()
-	err := conn.serve()
+	err := conn.serve(greeting)
 	var broken http2.ConnectionError
 	if errors.As(err, &broken) {
 		conn.mu.Lock()
@@ -198,43 +294,31 @@ func (s *Server) Serve(c net.Conn) {
 	conn.handlers.Wait()
 }
 
-func (s *Server) maxStreams() int {
-	if s.MaxStreams <= 0 {
-		return 1000
-	}
-	return s.MaxStreams
-}
-
 func (s *Server) maxHeaderBytes() int {
 	if s.MaxHeaderBytes <= 0 {
-		return 16 << 10
+		return 16<<10 + fieldsOverhead
 	}
-	return s.MaxHeaderBytes
+	return s.MaxHeaderBytes + fieldsOverhead
 }
 
-func (c *Conn) serve() error {
-	settings := []http2.Setting{
-		{ID: http2.SettingMaxConcurrentStreams, Val: uint32(c.server.maxStreams())},
-		{ID: http2.SettingInitialWindowSize, Val: startWindow},
-		{ID: http2.SettingMaxHeaderListSize, Val: uint32(c.server.maxHeaderBytes())},
+func (c *Conn) serve(greeting Greeting) error {
+	hello := c.tell(nil, greeting.Settings...)
+	if greeting.Window > 0 {
+		hello = appendUint32Frame(hello, http2.FrameWindowUpdate, 0, greeting.Window)
 	}
-	hello := appendHeader(nil, 6*len(settings), http2.FrameSettings, 0, 0)
-	for _, setting := range settings {
-		hello = binary.BigEndian.AppendUint16(hello, uint16(setting.ID))
-		hello = binary.BigEndian.AppendUint32(hello, setting.Val)
-	}
-	hello = appendUint32Frame(hello, http2.FrameWindowUpdate, 0, connWindow-65535)
 	if _, err := c.net.Write(hello); err != nil {
 		return err
 	}
-	preface := make([]byte, len(http2.ClientPreface))
-	if _, err := io.ReadFull(c.in, preface); err != nil {
-		return err
-	}
-	if string(preface) != http2.ClientPreface {
-		return http2.ConnectionError(http2.ErrCodeProtocol)
+	// What this allows holds for data even after the client was told otherwise:
+	// it may have begun with it. Nothing else needs to be that long.
+	largest, longest := c.limits.frame, uint32(max(2*c.server.maxHeaderBytes(), maxFrameSize))
+	if c.server.Fallback == nil {
+		if _, err := c.readPreface(); err != nil {
+			return err
+		}
 	}
 	for greeted := false; ; {
+		c.framer.SetMaxReadFrameSize(largest)
 		header, err := c.framer.ReadFrameHeader()
 		if err == nil {
 			if c.server.PingAfter > 0 {
@@ -249,17 +333,20 @@ func (c *Conn) serve() error {
 			}
 			if header.Type == http2.FrameData {
 				err = c.readData(header)
+			} else if header.Length > longest {
+				return http2.ConnectionError(http2.ErrCodeEnhanceYourCalm)
 			} else {
+				c.framer.SetMaxReadFrameSize(longest)
 				var frame http2.Frame
 				if frame, err = c.framer.ReadFrameForHeader(header); err == nil {
 					err = c.handle(frame)
 				}
 			}
-		} else if errors.Is(err, http2.ErrFrameTooLarge) {
-			err = http2.ConnectionError(http2.ErrCodeFrameSize)
 		}
 		if err == nil {
 			continue
+		} else if errors.Is(err, http2.ErrFrameTooLarge) {
+			return http2.ConnectionError(http2.ErrCodeFrameSize)
 		}
 		var refused http2.StreamError
 		if !errors.As(err, &refused) {
@@ -270,6 +357,23 @@ func (c *Conn) serve() error {
 		}
 	}
 }
+
+// readPreface reads how HTTP/2 begins, or until something is different, which is
+// an error along with what was read.
+func (c *Conn) readPreface() ([]byte, error) {
+	b := make([]byte, len(http2.ClientPreface))
+	for n := 0; n < len(b); {
+		more, err := c.in.Read(b[n:])
+		if n += more; string(b[:n]) != http2.ClientPreface[:n] {
+			return b[:n], errNotHTTP2
+		} else if err != nil {
+			return b[:n], err
+		}
+	}
+	return b, nil
+}
+
+const errNotHTTP2 = http2.ConnectionError(http2.ErrCodeProtocol)
 
 // refuse ends a stream because of what the client did on it.
 func (c *Conn) refuse(id uint32, code http2.ErrCode) error {
@@ -320,6 +424,8 @@ func (c *Conn) handle(frame http2.Frame) error {
 				return err
 			}
 			c.queue(appendHeader(nil, 0, http2.FrameSettings, http2.FlagSettingsAck, 0), false)
+		} else {
+			c.queue(c.acknowledged(), false)
 		}
 		return c.tolerate()
 	case *http2.PingFrame:
@@ -448,7 +554,7 @@ func (c *Conn) readHeaders(f *http2.MetaHeadersFrame) error {
 	c.lastID = id
 	// A handler may take a moment to notice that its stream is over; the
 	// client has no way of knowing that it still runs.
-	if limit := c.server.maxStreams(); len(c.streams) >= limit || c.running >= 2*limit || c.closing {
+	if limit := c.limits.streams; len(c.streams) >= limit || c.running >= 2*limit || c.closing {
 		c.mu.Unlock()
 		return http2.StreamError{StreamID: id, Code: http2.ErrCodeRefusedStream}
 	}
@@ -476,6 +582,9 @@ func (c *Conn) run(s *Stream, truncated bool) {
 		c.mu.Lock()
 		kept := s.kept && reason == nil
 		c.mu.Unlock()
+		if reason != nil {
+			_ = s.reset(http2.ErrCodeInternal)
+		}
 		if !kept {
 			_ = s.Close()
 			s.retire()
@@ -493,11 +602,13 @@ func (c *Conn) rest() {
 	if len(c.streams) > 0 || c.running > 0 || c.err != nil {
 		return
 	}
+	patience := c.idleFor
 	if c.leaving {
-		c.idle.Reset(0)
-	} else {
-		c.idle.Reset(c.idleFor)
+		// The client is about to close the connection. Were we faster, what it
+		// sends until then would have the connection reset.
+		patience = min(patience, time.Second)
 	}
+	c.idle.Reset(patience)
 }
 
 func (c *Conn) expire() {
@@ -620,6 +731,9 @@ func (c *Conn) readData(header http2.FrameHeader) error {
 	}
 	c.recvWindow -= length
 	s := c.streams[id]
+	// Go's client may have taken some of a window before it heard that we lower
+	// it, and use that later.
+	late := c.limits.newWindow - c.newWindow
 	code := http2.ErrCodeNo
 	switch {
 	case s == nil && (id > c.lastID || id%2 == 0):
@@ -627,15 +741,13 @@ func (c *Conn) readData(header http2.FrameHeader) error {
 		return http2.ConnectionError(http2.ErrCodeProtocol)
 	case s == nil, s.gotEnd:
 		code = http2.ErrCodeStreamClosed
-	case length > s.recvWindow:
+	case length > s.recvWindow+late:
 		code = http2.ErrCodeFlowControl
 	case s.declared >= 0 && (s.total+int64(size) > s.declared || end && s.total+int64(size) < s.declared):
 		code = http2.ErrCodeProtocol // not as long as its content-length says
 	default:
 		s.recvWindow -= length
 		s.total += int64(size)
-		s.buffered += int64(size)
-		c.buffered += int64(size)
 	}
 	renewal := c.renew(nil)
 	c.mu.Unlock()
@@ -651,21 +763,27 @@ func (c *Conn) readData(header http2.FrameHeader) error {
 		c.scolded = id
 		return http2.StreamError{StreamID: id, Code: code}
 	}
-	var chunk *buf.Buffer
-	if size > 0 {
-		chunk = buf.NewSize(max(size, 1<<10))
-		if _, err := chunk.ReadFullFrom(c.in, size); err != nil {
+	for size > 0 {
+		n := min(size, maxFrameSize)
+		chunk := buf.NewSize(max(n, 1<<10))
+		if _, err := chunk.ReadFullFrom(c.in, n); err != nil {
 			chunk.Release()
 			return err
 		}
-	}
-	if err := c.discard(padding); err != nil {
-		if chunk != nil {
-			chunk.Release()
+		size -= n
+		c.mu.Lock()
+		s.buffered += int64(n)
+		c.buffered += int64(n)
+		c.mu.Unlock()
+		if size == 0 && padding == 0 {
+			return s.received(chunk, end)
 		}
+		_ = s.received(chunk, false)
+	}
+	if err := c.discard(padding); err != nil || !end {
 		return err
 	}
-	return s.received(chunk, end)
+	return s.received(nil, true)
 }
 
 func (c *Conn) discard(size int) error {
@@ -693,10 +811,104 @@ func (c *Conn) release(size int) []byte {
 	return c.renew(nil)
 }
 
+// trust gives the client what it may do from now on.
+func (c *Conn) trust() {
+	c.mu.Lock()
+	if c.trusted || c.err != nil {
+		c.mu.Unlock()
+		return
+	}
+	before := c.limits
+	c.trusted, c.limits = true, c.server.limits()
+	var changes []http2.Setting
+	if before.frame != c.limits.frame {
+		// While a large frame is under way nothing else is: with those of
+		// net/http, everything on the connection would wait for one upload.
+		changes = append(changes, http2.Setting{ID: http2.SettingMaxFrameSize, Val: c.limits.frame})
+	}
+	if before.streams != c.limits.streams {
+		changes = append(changes, http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: uint32(c.limits.streams)})
+	}
+	var frames []byte
+	if len(changes) > 0 {
+		frames = c.tell(frames, changes...)
+	}
+	frames = c.renew(frames)
+	c.mu.Unlock()
+	c.queue(frames, false)
+}
+
+// tell appends settings to b, which the client is going to acknowledge. The
+// caller holds mu, or is the first to do anything on the connection.
+func (c *Conn) tell(b []byte, settings ...http2.Setting) []byte {
+	c.unheard++
+	b = appendHeader(b, 6*len(settings), http2.FrameSettings, 0, 0)
+	for _, setting := range settings {
+		b = binary.BigEndian.AppendUint16(b, uint16(setting.ID))
+		b = binary.BigEndian.AppendUint32(b, setting.Val)
+	}
+	return b
+}
+
+// adapt changes how much new streams may bring at once: all that they are
+// allowed, unless too much waits to be read. The caller holds mu.
+func (c *Conn) adapt(frames []byte) []byte {
+	window := c.newWindow
+	if c.buffered >= crowded {
+		window = min(window, narrowWindow)
+	} else if c.buffered <= crowded/4 {
+		window = c.limits.newWindow
+	}
+	if window == c.newWindow || c.lowerTo != 0 {
+		return frames
+	}
+	frames = c.tell(frames, http2.Setting{ID: http2.SettingInitialWindowSize, Val: uint32(window)})
+	if window < c.newWindow {
+		c.lowerTo = window
+		return frames
+	}
+	return c.setNewWindow(frames, window) // the client may use it before we hear that it does
+}
+
+// acknowledged returns what the client is to be told now that it has followed
+// some of our settings.
+func (c *Conn) acknowledged() (frames []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.unheard = max(0, c.unheard-1); c.unheard > 0 || c.lowerTo == 0 {
+		return nil
+	}
+	frames = c.setNewWindow(frames, c.lowerTo)
+	c.lowerTo = 0
+	return c.adapt(frames)
+}
+
+// setNewWindow changes newWindow, and with it what may come on all streams that
+// are open. The caller holds mu.
+func (c *Conn) setNewWindow(frames []byte, window int64) []byte {
+	change := window - c.newWindow
+	c.newWindow = window
+	for _, s := range c.streams {
+		s.recvWindow += change
+		switch {
+		case s.gotEnd:
+		case change > 0:
+			s.limit = max(s.limit, window)
+		case s.buffered > 0:
+			s.limit = min(s.limit, narrowWindow)
+		default:
+			// No reading of it is going to renew what was just withdrawn.
+			frames = s.renew(frames)
+		}
+	}
+	return frames
+}
+
 // renew lets the client go on sending on the connection. The caller holds mu.
 func (c *Conn) renew(frames []byte) []byte {
-	due := connWindow - c.recvWindow
-	if due < connWindow/4 || c.buffered >= c.maxBuffered {
+	frames = c.adapt(frames)
+	due := min(c.limits.window, c.limits.total-c.buffered) - c.recvWindow
+	if due < c.limits.window/4 {
 		return frames
 	}
 	c.recvWindow += due
@@ -803,10 +1015,15 @@ func (e ending) append(b []byte) []byte {
 	if s.ended {
 		return b
 	}
-	if s.answered {
-		b = s.conn.headers(b, s.id, 0, true, s.trailer)
-	} else {
+	switch {
+	case !s.answered && s.status == 0: // there is nothing to be complete
+		return appendUint32Frame(b, http2.FrameRSTStream, s.id, uint32(http2.ErrCodeCancel))
+	case !s.answered:
 		b = s.conn.headers(b, s.id, s.status, true, s.header, s.trailer)
+	case len(s.trailer) > 0:
+		b = s.conn.headers(b, s.id, 0, true, s.trailer)
+	default:
+		b = appendHeader(b, 0, http2.FrameData, http2.FlagDataEndStream, s.id)
 	}
 	s.answered, s.ended = true, true
 	if e.reset {

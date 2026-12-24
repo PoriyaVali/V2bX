@@ -11,18 +11,16 @@ package grpctunnel
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/PoriyaVali/V2bX/common/h2tunnel"
+	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
 
@@ -30,7 +28,7 @@ const (
 	// A client has handshakeTimeout for TLS, and again to begin with HTTP/2.
 	handshakeTimeout = 10 * time.Second
 	// A connection without a call ends after idleStranger, or after idleUser
-	// when one of its calls was given something to read.
+	// when one of its calls went on, see trustAfter.
 	idleStranger = 75 * time.Second
 	idleUser     = 10 * time.Minute
 
@@ -39,6 +37,9 @@ const (
 	maxStreams  = 1 << 16
 	maxBuffered = 64 << 20
 )
+
+// greeting is that of google.golang.org/grpc, whose refusals strangers get.
+var greeting = h2tunnel.Greeting{Settings: []http2.Setting{{ID: http2.SettingMaxFrameSize, Val: 16 << 10}}}
 
 // Server serves the connections of one node.
 type Server struct {
@@ -53,43 +54,19 @@ type Server struct {
 	// PingAfter and PingTimeout are as in h2tunnel.Server.
 	PingAfter, PingTimeout time.Duration
 
-	mu     sync.Mutex
-	closed bool
-	open   map[io.Closer]struct{} // listeners and connections
+	acceptor h2tunnel.Acceptor
 }
 
 // Serve serves what l accepts until either is closed.
 func (s *Server) Serve(l net.Listener) error {
-	if !s.track(l) {
-		return net.ErrClosed
-	}
-	defer s.close(l)
 	h2 := &h2tunnel.Server{
-		Handle: s.handle, MaxStreams: maxStreams, MaxBuffered: maxBuffered, IdleTimeout: idleStranger,
+		Handle: s.handle, Greeting: greeting, MaxStreams: maxStreams, MaxBuffered: maxBuffered, IdleTimeout: idleStranger,
 		PingAfter: s.PingAfter, PingTimeout: s.PingTimeout,
 	}
-	var delay time.Duration
-	for {
-		c, err := l.Accept()
-		if err == nil {
-			delay = 0
-			go s.serve(h2, c)
-			continue
-		}
-		var temporary interface{ Temporary() bool }
-		if errors.Is(err, net.ErrClosed) || s.isClosed() || !errors.As(err, &temporary) || !temporary.Temporary() {
-			return err
-		}
-		delay = min(max(2*delay, 5*time.Millisecond), time.Second)
-		time.Sleep(delay)
-	}
+	return s.acceptor.Serve(l, func(c net.Conn) { s.serve(h2, c) })
 }
 
 func (s *Server) serve(h2 *h2tunnel.Server, c net.Conn) {
-	if !s.track(c) {
-		return
-	}
-	defer s.close(c)
 	conn := c
 	if s.Handshake != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
@@ -105,46 +82,7 @@ func (s *Server) serve(h2 *h2tunnel.Server, c net.Conn) {
 }
 
 // Close closes the listeners and all connections.
-func (s *Server) Close() error {
-	s.mu.Lock()
-	open := s.open
-	s.closed, s.open = true, nil
-	s.mu.Unlock()
-	for c := range open {
-		_ = c.Close()
-	}
-	return nil
-}
-
-func (s *Server) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed
-}
-
-// track has Close close c as well, or does so at once if it was called before.
-func (s *Server) track(c io.Closer) bool {
-	s.mu.Lock()
-	closed := s.closed
-	if !closed {
-		if s.open == nil {
-			s.open = map[io.Closer]struct{}{}
-		}
-		s.open[c] = struct{}{}
-	}
-	s.mu.Unlock()
-	if closed {
-		_ = c.Close()
-	}
-	return !closed
-}
-
-func (s *Server) close(c io.Closer) {
-	s.mu.Lock()
-	delete(s.open, c)
-	s.mu.Unlock()
-	_ = c.Close()
-}
+func (s *Server) Close() error { return s.acceptor.Close() }
 
 // Status codes of gRPC.
 const (

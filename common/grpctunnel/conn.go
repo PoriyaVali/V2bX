@@ -21,6 +21,9 @@ const (
 	// maxHeader is the longest beginning of a message: whether it is compressed
 	// and its length, the field's tag, and the field's length.
 	maxHeader = 5 + 1 + binary.MaxVarintLen32
+	// trustAfter is more than anybody reads to find out that a client is not one
+	// of theirs.
+	trustAfter = 32 << 10
 )
 
 // Conn is the connection that a call carries.
@@ -30,6 +33,7 @@ type Conn struct {
 	rmu    sync.Mutex
 	reader messageReader
 	rest   *buf.Buffer // received, for the next read
+	taken  int         // read, up to trustAfter
 
 	wmu     sync.Mutex // a message is written whole
 	known   bool       // something was written
@@ -95,6 +99,11 @@ func (c *Conn) next(wait bool) (*buf.Buffer, error) {
 			return nil, err
 		}
 		if !chunk.IsEmpty() {
+			if c.taken < trustAfter {
+				if c.taken += chunk.Len(); c.taken >= trustAfter {
+					c.stream.Trust(idleUser)
+				}
+			}
 			return chunk, nil
 		}
 		chunk.Release()
@@ -130,7 +139,7 @@ func (c *Conn) WriteParts(parts ...[]byte) error {
 	clear(c.parts)
 	if err == nil && !c.known {
 		c.known = true
-		c.stream.SetIdleTimeout(idleUser)
+		c.stream.Trust(idleUser)
 	}
 	return cutOff(err)
 }

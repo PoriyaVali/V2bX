@@ -6,7 +6,7 @@
   "module_sum": "h1:Nf3LbPxI8F7SXIR93DuZfvn5pUz1fjF8R31bEN4t3xU=",
   "go_mod_sum": "h1:obbr2WDmr/cpQ/YLe1k0HTULnFXCO0rTWIeSrHoFk3o=",
   "patch": "xray-tls-lifecycle.patch",
-  "patch_sha256": "ca55c634e995fb033000cc475ebde4ccafbc56d7f42e900250bf62d05be545a1",
+  "patch_sha256": "fdf0a773d4e7058142df414eb5351efa41f85b040f46e0ae6eff8ad025fe17fd",
   "files": [
     {
       "path": "transport/internet/tls/config.go",
@@ -157,6 +157,31 @@
       "path": "transport/internet/grpc/hub.go",
       "base_sha256": "34cd35306263b715e12a92a5bbbd16969d2ecac1cafe21db648565db83379d3f",
       "patched_sha256": "8934daaacac4dba842ca344fe867de332f1036dc041e457c47f323fc126c0888"
+    },
+    {
+      "path": "transport/internet/splithttp/hub.go",
+      "base_sha256": "eb192e10da867bef456697474dd6c25ba145177edcba739446ea70e8e80f2bf0",
+      "patched_sha256": "baf2263de708ba9220471e398058a08e38a84d73a9abc7d69eaf25aedff49657"
+    },
+    {
+      "path": "transport/internet/splithttp/server.go",
+      "base_sha256": null,
+      "patched_sha256": "1ba7bac2a0553d9db705a0171cf3baf8da2a553457f4dddcf90786ed19b1474d"
+    },
+    {
+      "path": "transport/internet/splithttp/splithttp_test.go",
+      "base_sha256": "47860c55c2c28826b938979cae0b6d69063d0ecf363109f8f964e055bd4731af",
+      "patched_sha256": "0b3a787550ec6f932645d3f0521d576f3be3c1b997db96427d2e0a09e4fe36b0"
+    },
+    {
+      "path": "transport/internet/splithttp/upload_queue.go",
+      "base_sha256": "261c7d1c523b53f94c7948dd42f8ed68300e425dcebdc196979c63d8372916b3",
+      "patched_sha256": "20ed1935d5370aa7cc3391c69838c67cf037c9906c946d619d182624d453e08b"
+    },
+    {
+      "path": "transport/internet/splithttp/upload_queue_test.go",
+      "base_sha256": "fc18adf8f83145f5e3bbf1eaff6066a3936b5b97456c96af2922e8cc6c71d379",
+      "patched_sha256": "28314d23e5e304ff8a2bb8938490c06f2c83bbfef480e4ec18336e799dc887b9"
     }
   ]
 }

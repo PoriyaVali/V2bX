@@ -154,7 +154,7 @@ func TestKeptStreamsEndWithAPanic(t *testing.T) {
 		panic("the handler's")
 	}}))
 	c.open(1, false)
-	if code := c.reset(1); code != http2.ErrCodeCancel {
+	if code := c.reset(1); code != http2.ErrCodeInternal {
 		t.Error(code)
 	}
 }

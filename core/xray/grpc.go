@@ -7,6 +7,7 @@ import (
 
 	"github.com/PoriyaVali/V2bX/common/grpctunnel"
 	"github.com/PoriyaVali/V2bX/common/h2tunnel"
+	singbuf "github.com/sagernet/sing/common/buf"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/protocol/http"
 	"github.com/xtls/xray-core/transport/internet/grpc"
@@ -60,13 +61,21 @@ func (c *grpcConn) RemoteAddr() net.Addr { return c.remote }
 // NetConn is where the dispatcher finds the socket to tune.
 func (c *grpcConn) NetConn() net.Conn { return c.Carrier() }
 
+func (c *grpcConn) ReadMultiBuffer() (buf.MultiBuffer, error) { return readMulti(c) }
+
+func (c *grpcConn) WriteMultiBuffer(mb buf.MultiBuffer) error { return writeMulti(mb, c.WriteParts) }
+
 // maxMulti is about what Xray reads from a destination at once.
 const maxMulti = 64 << 10
 
-func (c *grpcConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+type chunkReader interface {
+	ReadChunk(wait bool) (*singbuf.Buffer, error)
+}
+
+func readMulti(r chunkReader) (buf.MultiBuffer, error) {
 	mb := make(buf.MultiBuffer, 0, maxMulti/buf.Size)
 	for size := 0; size < maxMulti; {
-		chunk, err := c.ReadChunk(size == 0)
+		chunk, err := r.ReadChunk(size == 0)
 		if err != nil && size == 0 {
 			return nil, err
 		}
@@ -80,24 +89,25 @@ func (c *grpcConn) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	return mb, nil
 }
 
-func (c *grpcConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+// writeMulti has write take up to maxMulti at a time.
+func writeMulti(mb buf.MultiBuffer, write func(parts ...[]byte) error) error {
 	defer buf.ReleaseMulti(mb)
 	var some [maxMulti / buf.Size][]byte
 	parts, size := some[:0], 0
 	for _, b := range mb {
-		if len(parts) == len(some) || len(parts) > 0 && size+int(b.Len()) > maxMulti {
-			if err := c.WriteParts(parts...); err != nil {
-				return err
+		for p := b.Bytes(); len(p) > 0; {
+			n := min(len(p), maxMulti-size)
+			parts, size, p = append(parts, p[:n]), size+n, p[n:]
+			if size == maxMulti || len(parts) == len(some) {
+				if err := write(parts...); err != nil {
+					return err
+				}
+				parts, size = some[:0], 0
 			}
-			parts, size = parts[:0], 0
-		}
-		if b.Len() > maxMulti {
-			if _, err := c.Write(b.Bytes()); err != nil {
-				return err
-			}
-		} else if !b.IsEmpty() {
-			parts, size = append(parts, b.Bytes()), size+int(b.Len())
 		}
 	}
-	return c.WriteParts(parts...)
+	if size == 0 {
+		return nil
+	}
+	return write(parts...)
 }

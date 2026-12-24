@@ -1,6 +1,7 @@
 package h2tunnel
 
 import (
+	"context"
 	"io"
 	"maps"
 	"net"
@@ -39,9 +40,12 @@ type Stream struct {
 	buffered   int64
 	declared   int64 // content-length, or -1
 	total      int64 // received so far
+	bodyless   bool  // nothing follows the request
 
 	kept    bool // open until it is closed, not until Handle returns
 	retired bool // no longer among conn.running
+	ctx     context.Context
+	cancel  context.CancelFunc
 
 	// over says that err is set, to whoever holds conn.wmu: nothing may be
 	// sent on the stream any more.
@@ -67,7 +71,7 @@ var _ net.Conn = (*Stream)(nil)
 func newStream(c *Conn, f *http2.MetaHeadersFrame) (*Stream, error) {
 	s := &Stream{
 		conn: c, id: f.StreamID, gotEnd: f.StreamEnded(), sendWindow: c.peerWindow,
-		recvWindow: startWindow, limit: startWindow, declared: -1,
+		recvWindow: c.newWindow, limit: c.newWindow, declared: -1,
 		Header: make(http.Header, len(f.RegularFields())),
 	}
 	s.writable.L, s.readable.L = &c.mu, &s.rmu
@@ -114,7 +118,7 @@ func newStream(c *Conn, f *http2.MetaHeadersFrame) (*Stream, error) {
 		s.Authority = s.Header.Get("Host") // of a request that was HTTP/1.1 before
 	}
 	if s.gotEnd {
-		s.finished = io.EOF
+		s.bodyless, s.finished = true, io.EOF
 	}
 	return s, nil
 }
@@ -182,7 +186,7 @@ func (s *Stream) settle() {
 func (s *Stream) kill(err error) bool {
 	c := s.conn
 	c.mu.Lock()
-	first := s.err == nil
+	first, cancel := s.err == nil, s.cancel
 	if first {
 		s.err = err
 		s.over.Store(true)
@@ -197,6 +201,9 @@ func (s *Stream) kill(err error) bool {
 	c.mu.Unlock()
 	if !first {
 		return false
+	}
+	if cancel != nil {
+		cancel()
 	}
 	s.rmu.Lock()
 	chunks := s.chunks
@@ -214,6 +221,20 @@ func (s *Stream) kill(err error) bool {
 	}
 	s.drop(dropped)
 	return true
+}
+
+// Context ends with the stream: when it is closed, when the client gives it up,
+// or with the connection.
+func (s *Stream) Context() context.Context {
+	s.conn.mu.Lock()
+	defer s.conn.mu.Unlock()
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+		if s.err != nil {
+			s.cancel()
+		}
+	}
+	return s.ctx
 }
 
 // Prepare says that the request is answered with status and header as soon as
@@ -249,7 +270,20 @@ func (s *Stream) retire() {
 // Close ends the stream. A client that has not heard its end, or not said its
 // own, hears that it was cut off, unless Prepare said what the end is. Close
 // does not wait for the client.
-func (s *Stream) Close() error {
+func (s *Stream) Close() error { return s.close(s.status != 0) }
+
+// End is Close for an answer that is complete: that is what the client hears.
+func (s *Stream) End() error { return s.close(true) }
+
+// reset ends the stream with an error.
+func (s *Stream) reset(code http2.ErrCode) error {
+	if s.kill(net.ErrClosed) {
+		s.conn.queue(appendUint32Frame(nil, http2.FrameRSTStream, s.id, uint32(code)), false)
+	}
+	return nil
+}
+
+func (s *Stream) close(complete bool) error {
 	c := s.conn
 	c.mu.Lock()
 	over, sentEnd, gotEnd, kept := s.err != nil, s.sentEnd, s.gotEnd, s.kept
@@ -257,33 +291,32 @@ func (s *Stream) Close() error {
 	if kept {
 		defer s.retire()
 	}
-	if s.status != 0 && !sentEnd && !over {
+	if complete && !sentEnd && !over {
 		// Before the stream is over, or the client could be told so first, if it
 		// is still sending.
 		c.conclude(ending{s, !gotEnd})
 		s.kill(net.ErrClosed)
 		return nil
 	}
-	if !s.kill(net.ErrClosed) || sentEnd && gotEnd {
+	switch {
+	case sentEnd && gotEnd:
+		s.kill(net.ErrClosed)
 		return nil
+	case sentEnd:
+		return s.reset(http2.ErrCodeNo) // the rest of the question is not needed
 	}
-	code := http2.ErrCodeCancel
-	if sentEnd {
-		code = http2.ErrCodeNo // the answer was complete, the rest of the question is not needed
-	}
-	c.queue(appendUint32Frame(nil, http2.FrameRSTStream, s.id, uint32(code)), false)
-	return nil
+	return s.reset(http2.ErrCodeCancel)
 }
 
 // Respond answers the request. With end the answer has no body; without, what
 // is written to the stream follows.
 func (s *Stream) Respond(status int, header http.Header, end bool) error {
-	fields := make([]hpack.HeaderField, 0, len(header))
-	for _, name := range slices.Sorted(maps.Keys(header)) {
-		for _, value := range header[name] {
-			fields = append(fields, hpack.HeaderField{Name: strings.ToLower(name), Value: value})
-		}
-	}
+	return s.respond(status, header, end, nil)
+}
+
+// respond is Respond with more fields after those of header.
+func (s *Stream) respond(status int, header http.Header, end bool, last []hpack.HeaderField) error {
+	fields := fieldsOf(header, last)
 	c := s.conn
 	c.wmu.Lock()
 	if s.over.Load() || s.answered {
@@ -301,6 +334,17 @@ func (s *Stream) Respond(status int, header http.Header, end bool) error {
 	return err
 }
 
+// fieldsOf are the fields of header in order, and then last.
+func fieldsOf(header http.Header, last []hpack.HeaderField) []hpack.HeaderField {
+	fields := make([]hpack.HeaderField, 0, len(header)+len(last))
+	for _, name := range slices.Sorted(maps.Keys(header)) {
+		for _, value := range header[name] {
+			fields = append(fields, hpack.HeaderField{Name: strings.ToLower(name), Value: value})
+		}
+	}
+	return append(fields, last...)
+}
+
 // sent notes that the client has been told the end.
 func (s *Stream) sent() {
 	c := s.conn
@@ -313,7 +357,10 @@ func (s *Stream) sent() {
 func (s *Stream) Write(p []byte) (n int, err error) { return s.WriteParts(p) }
 
 // WriteParts writes the parts as if they were one.
-func (s *Stream) WriteParts(parts ...[]byte) (n int, err error) {
+func (s *Stream) WriteParts(parts ...[]byte) (n int, err error) { return s.writeParts(0, parts) }
+
+// writeParts is WriteParts with flags for the last frame.
+func (s *Stream) writeParts(flags http2.Flags, parts [][]byte) (n int, err error) {
 	left := 0
 	for _, part := range parts {
 		left += len(part)
@@ -324,11 +371,14 @@ func (s *Stream) WriteParts(parts ...[]byte) (n int, err error) {
 		if err != nil {
 			return n, err
 		}
-		if err = s.writeData(&rest, size, 0); err != nil {
+		var last http2.Flags
+		if left -= size; left == 0 {
+			last = flags
+		}
+		if err = s.writeData(&rest, size, last); err != nil {
 			return n, err
 		}
 		n += size
-		left -= size
 	}
 	return n, nil
 }
@@ -408,7 +458,7 @@ func (s *Stream) reserve(size int) (int, error) {
 }
 
 // writeData sends the next size bytes of rest, for which the windows were
-// reserved. Flags are for a frame without data.
+// reserved. The last frame, which may have no data, gets the flags.
 func (s *Stream) writeData(rest *pieces, size int, flags http2.Flags) error {
 	c, left := s.conn, size
 	var b []byte
@@ -424,12 +474,14 @@ func (s *Stream) writeData(rest *pieces, size int, flags http2.Flags) error {
 	next := func() []byte {
 		out := b[:0]
 		for {
-			n := min(left, MaxData)
-			out = appendHeader(out, n, http2.FrameData, flags, s.id)
+			n, last := min(left, MaxData), http2.Flags(0)
+			if left -= n; left == 0 {
+				last = flags
+			}
+			out = appendHeader(out, n, http2.FrameData, last, s.id)
 			if n > 0 {
 				out = out[:len(out)+n]
 				rest.take(out[len(out)-n:])
-				left -= n
 			}
 			if left == 0 || !c.plain {
 				return out
@@ -568,8 +620,8 @@ func (s *Stream) renew(frames []byte) []byte {
 	}
 	if s.buffered < s.limit/8 {
 		s.limit = min(2*s.limit, maxWindow)
-	} else if s.buffered > s.limit/2 {
-		s.limit = max(s.limit/2, startWindow)
+	} else if s.buffered > s.limit/2 && s.limit > narrowWindow {
+		s.limit = max(s.limit/2, narrowWindow)
 	}
 	due := s.limit - s.recvWindow - s.buffered
 	if due <= 0 {
@@ -585,14 +637,16 @@ func (s *Stream) RemoteAddr() net.Addr { return s.conn.net.RemoteAddr() }
 // Conn is what the stream's connection was accepted as.
 func (s *Stream) Conn() net.Conn { return s.conn.net }
 
-// SetIdleTimeout changes Server.IdleTimeout for the stream's connection.
-func (s *Stream) SetIdleTimeout(d time.Duration) {
+// Trust says that the client is known. Its connection gets this timeout in place
+// of Server.IdleTimeout, and other limits than those of Server.Greeting.
+func (s *Stream) Trust(idle time.Duration) {
 	c := s.conn
 	c.mu.Lock()
-	changed := c.idleFor != d
-	c.idleFor = d
+	changed := c.idleFor != idle || !c.trusted
+	c.idleFor = idle
 	c.mu.Unlock()
 	if changed {
+		c.trust()
 		c.wmu.Lock()
 		c.extendAt = time.Time{}
 		c.unlockWrite()

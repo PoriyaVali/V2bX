@@ -173,12 +173,17 @@ type windows struct {
 	changed sync.Cond
 	left    map[uint32]int64
 	largest map[uint32]int64
-	start   int64
+	start   int64 // of a new stream, as the server says
+	known   int64 // and as it knows that we know, see follow
+	unheard int   // settings that were not acknowledged
+	streams int   // that are allowed
+	frame   int
+	reset   map[uint32]http2.ErrCode
 	ended   bool
 }
 
 func (c *client) windows() *windows {
-	w := &windows{left: map[uint32]int64{0: 65535}, largest: map[uint32]int64{}, start: 65535}
+	w := &windows{left: map[uint32]int64{0: 65535}, largest: map[uint32]int64{}, start: 65535, known: 65535, reset: map[uint32]http2.ErrCode{}}
 	w.changed.L = w
 	go func() {
 		for {
@@ -186,9 +191,21 @@ func (c *client) windows() *windows {
 			w.Lock()
 			switch f := f.(type) {
 			case *http2.SettingsFrame:
+				if f.IsAck() {
+					break
+				}
+				w.unheard++
 				if v, ok := f.Value(http2.SettingInitialWindowSize); ok {
 					w.start = int64(v)
 				}
+				if v, ok := f.Value(http2.SettingMaxConcurrentStreams); ok {
+					w.streams = int(v)
+				}
+				if v, ok := f.Value(http2.SettingMaxFrameSize); ok {
+					w.frame = int(v)
+				}
+			case *http2.RSTStreamFrame:
+				w.reset[f.StreamID] = f.ErrCode
 			case *http2.WindowUpdateFrame:
 				w.left[f.StreamID] += int64(f.Increment)
 				w.largest[f.StreamID] = max(w.largest[f.StreamID], w.left[f.StreamID])
@@ -311,6 +328,7 @@ func carryEverything(t *testing.T, tr *http2.Transport) {
 func TestStuckUploadsDoNotHoldUpTheOthers(t *testing.T) {
 	release := make(chan struct{})
 	address := serve(t, &Server{Handle: func(s *Stream) {
+		s.Trust(time.Minute)
 		if s.Path == "/stuck" {
 			<-release
 			return
@@ -346,13 +364,18 @@ func TestStuckUploadsDoNotHoldUpTheOthers(t *testing.T) {
 // What a client may send on the connection has to come back when the uploads
 // that used it up are given up, even though nobody reads them.
 func TestConnectionWindowReturnsWithTheStreams(t *testing.T) {
-	c := dial(t, serve(t, &Server{Handle: func(s *Stream) { <-s.closed(t) }}))
+	c := dial(t, serve(t, &Server{Handle: func(s *Stream) {
+		s.Trust(time.Minute)
+		<-s.closed(t)
+	}}))
+	c.open(1, false)
 	w := c.windows()
-	if !w.take(0, 65536, 5*time.Second) { // it greets with more
-		t.Fatal("no greeting")
+	if !w.take(0, 2<<20, 5*time.Second) {
+		t.Fatal("a trusted connection may send no more")
 	}
+	w.left[0] += 2 << 20
 	data := make([]byte, 16384)
-	id, sent := uint32(1), 65536
+	id, sent := uint32(3), 0
 	for w.take(0, int64(len(data)), 200*time.Millisecond) {
 		w.Lock()
 		w.left[0] += int64(len(data))
@@ -504,7 +527,7 @@ func TestClientsLearnHowAStreamEnded(t *testing.T) {
 		t.Error("an answer that was complete ended with", code)
 	}
 	post(5, "/panic", false)
-	if code := c.reset(5); code != http2.ErrCodeCancel {
+	if code := c.reset(5); code != http2.ErrCodeInternal {
 		t.Error("a handler that failed ended with", code)
 	}
 	post(7, "/answered", false)
@@ -682,7 +705,7 @@ func TestAnswersNobodyReadsAreBounded(t *testing.T) {
 func TestQuietConnectionsEnd(t *testing.T) {
 	address := serve(t, &Server{IdleTimeout: 100 * time.Millisecond, Handle: func(s *Stream) {
 		if s.Path == "/longer" {
-			s.SetIdleTimeout(500 * time.Millisecond)
+			s.Trust(500 * time.Millisecond)
 		}
 		time.Sleep(300 * time.Millisecond)
 		_ = s.Respond(http.StatusOK, nil, true)
@@ -727,7 +750,7 @@ func TestClientsThatTakeNothingAreGivenUp(t *testing.T) {
 		_, err := s.Write(make([]byte, 1000))
 		failed <- err
 	}}).Serve(right)
-	go func() { _, _ = io.CopyN(io.Discard, left, 9+18+13) }()
+	go func() { _, _ = io.CopyN(io.Discard, left, int64(9+6*len(usual.Settings)+13)) }()
 	_, _ = io.WriteString(left, http2.ClientPreface)
 	c := &client{t: t, Conn: left, Framer: http2.NewFramer(left, nil)}
 	c.encoder = hpack.NewEncoder(&c.block)
@@ -794,7 +817,8 @@ func TestMalformedRequestsAreRefused(t *testing.T) {
 
 func TestMoreStreamsThanAllowedAreRefused(t *testing.T) {
 	release := make(chan struct{})
-	c := dial(t, serve(t, &Server{MaxStreams: 3, Handle: func(s *Stream) {
+	greeting := Greeting{Settings: []http2.Setting{{ID: http2.SettingMaxConcurrentStreams, Val: 3}}}
+	c := dial(t, serve(t, &Server{Greeting: greeting, Handle: func(s *Stream) {
 		<-release
 		_ = s.Respond(http.StatusOK, nil, true)
 	}}))
@@ -944,10 +968,25 @@ func TestH2Spec(t *testing.T) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = w.Write(make([]byte, 5))
 	})
-	for name, wrap := range map[string]func(net.Conn) net.Conn{"plain": onItself, "in records": inRecords} {
-		t.Run(name, func(t *testing.T) {
-			_, port, _ := net.SplitHostPort(serve(t, &Server{Handle: func(s *Stream) { s.ServeHTTP(mux) }}, wrap))
+	small := Greeting{Settings: []http2.Setting{{ID: http2.SettingMaxFrameSize, Val: maxFrameSize}}}
+	for _, test := range []struct {
+		name     string
+		wrap     func(net.Conn) net.Conn
+		greeting Greeting
+		failure  string
+	}{
+		{"plain", onItself, small, ""},
+		{"in records", inRecords, small, ""},
+		// h2spec takes it for granted that a frame of 20 KB is too large.
+		{"as net/http", inRecords, usual, "Sends a large size HEADERS frame that exceeds the SETTINGS_MAX_FRAME_SIZE"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			_, port, _ := net.SplitHostPort(serve(t, &Server{Greeting: test.greeting, Handle: func(s *Stream) { s.ServeHTTP(mux) }}, test.wrap))
 			out, err := exec.Command(path, "-h", "127.0.0.1", "-p", port, "--strict", "-o", "3").CombinedOutput()
+			if test.failure != "" && strings.Contains(string(out), ", 1 failed") && strings.Contains(string(out), test.failure+"\n") {
+				return
+			}
 			if err != nil {
 				t.Fatalf("%v\n%s", err, out)
 			}

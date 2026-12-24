@@ -201,6 +201,10 @@ func xrayXHTTP(t *testing.T, n xhttpTestNode, xhttpSettings string) error {
 	return throughXray(t, n, `"network":"xhttp","xhttpSettings":`+xhttpSettings, echoThrough)
 }
 
+// clientStarts is held while Xray makes a client: it writes to variables of the
+// whole process.
+var clientStarts sync.Mutex
+
 // throughXray does something over a connection to the echo server that an Xray
 // client opens through the node.
 func throughXray(t *testing.T, n xhttpTestNode, stream string, do func(net.Conn) error) error {
@@ -224,7 +228,9 @@ func throughXray(t *testing.T, n xhttpTestNode, stream string, do func(net.Conn)
 	if err != nil {
 		return fmt.Errorf("client config: %w", err)
 	}
+	clientStarts.Lock()
 	inst, err := core.New(pb)
+	clientStarts.Unlock()
 	if err != nil {
 		return err
 	}

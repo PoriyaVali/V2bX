@@ -273,6 +273,35 @@ func answers(t *testing.T, address string, fields ...string) (all []string) {
 	}
 }
 
+// greeted is what a server says before it was asked anything.
+func greeted(t *testing.T, address string) string {
+	t.Helper()
+	c, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	framer := http2.NewFramer(c, c)
+	_, _ = io.WriteString(c, http2.ClientPreface)
+	_ = framer.WriteSettings()
+	_ = framer.WritePing(false, [8]byte{})
+	var all []string
+	for {
+		f, err := framer.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ping, ok := f.(*http2.PingFrame); ok && ping.IsAck() {
+			return strings.Join(all, "\n")
+		}
+		all = append(all, f.Header().String())
+		if s, ok := f.(*http2.SettingsFrame); ok {
+			_ = s.ForeachSetting(func(s http2.Setting) error { all = append(all, s.String()); return nil })
+		}
+	}
+}
+
 // What a stranger is told must not tell this server from the one that other
 // nodes run.
 func TestRefusalsAreThoseOfGRPC(t *testing.T) {
@@ -294,6 +323,9 @@ func TestRefusalsAreThoseOfGRPC(t *testing.T) {
 	go func() { _ = names.Serve(l) }()
 	defer names.Stop()
 	address := serve(t, &Server{Paths: []string{"/a/b.Gun Service/Tun", "/a/b.Gun Service/TunMulti"}, Handle: echo})
+	if got, want := greeted(t, address), greeted(t, l.Addr().String()); got != want {
+		t.Errorf("the first words are\n%s\nand those of grpc\n%s", got, want)
+	}
 
 	for _, test := range []struct{ method, path, contentType string }{
 		{"POST", "/a/b.Gun Service/Tun", "application/grpc"}, // is served

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ var vlessTransports = map[string]struct {
 	"httpupgrade": {network: "httpupgrade", settings: `{"path":"/up"}`, stream: `{"network":"httpupgrade","httpupgradeSettings":{"path":"/up"}}`},
 	"grpc":        {network: "grpc", settings: `{"serviceName":"gun"}`, stream: `{"network":"grpc","grpcSettings":{"serviceName":"gun"}}`},
 	"xhttp":       {network: "xhttp", settings: `{"path":"/xh","mode":"auto"}`, stream: `{"network":"xhttp","xhttpSettings":{"path":"/xh","mode":"auto"}}`},
+	"xhttp tls":   {network: "xhttp", tls: true, settings: `{"path":"/xh","mode":"auto"}`, stream: `{"network":"xhttp","xhttpSettings":{"path":"/xh","mode":"auto"},%s}`},
 	"tls":         {network: "tcp", tls: true, stream: `{"network":"tcp",%s}`},
 	"tls vision":  {network: "tcp", tls: true, flow: "xtls-rprx-vision", stream: `{"network":"tcp",%s}`},
 }
@@ -197,9 +199,6 @@ func TestRemovedUsersVLESSConnectionsEnd(t *testing.T) {
 // no other user was added or removed.
 func TestRemovingAUserWhoReadsNothingHoldsNobodyUp(t *testing.T) {
 	for transport := range vlessTransports {
-		if transport == "xhttp" {
-			continue // the transport itself waits
-		}
 		t.Run(transport, func(t *testing.T) {
 			n := vlessNode(t, transport, 0)
 			conn := n.dial(t, flood(t))
@@ -222,6 +221,9 @@ func TestRemovingAUserWhoReadsNothingHoldsNobodyUp(t *testing.T) {
 				t.Fatal("the node waits for a client that reads nothing")
 			}
 			waitLinks(t, n.x, n.tag, 0)
+			if strings.HasPrefix(transport, "xhttp") {
+				nothingLeft(t)
+			}
 		})
 	}
 }

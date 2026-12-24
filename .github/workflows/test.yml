@@ -133,6 +133,7 @@ jobs:
             github.com/sagernet/sing-box/transport/v2raywebsocket \
             github.com/xtls/xray-core/common/singbridge \
             github.com/xtls/xray-core/transport/internet/grpc/encoding \
+            github.com/xtls/xray-core/transport/internet/splithttp \
             github.com/sagernet/sing-box/protocol/anytls \
             github.com/sagernet/sing-box/protocol/tuic \
             github.com/sagernet/sing-quic/tuic \

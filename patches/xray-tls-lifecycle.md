@@ -176,3 +176,39 @@ before.
 It also listens before `Listen` returns. It did so in a goroutine and wrote what
 went wrong to the log, so a gRPC node whose port was taken counted as started
 and served nobody (`TestAGRPCNodeNeedsItsPort` in V2bX).
+
+## XHTTP
+
+`transport/internet/splithttp`, for every node with this transport:
+
+- **Uploads filled the node's memory.** In `packet-up` a client sends posts of up
+  to 1 MB and goes on to the next as soon as one is on its way. The server read
+  each of them whole, and only then waited for its turn. One upload to a server
+  that was slower than its client held 250 MB. `upload_queue.go` now receives a
+  post when it is the next, or while less than 2 MB wait for the destination,
+  or after ten seconds, before a CDN gives up on the node. The posts are read
+  into pooled buffers and handed on in one piece: they were allocated for each
+  post, 2 GB for every GB uploaded, and passed on 8 KB at a time through a heap
+  and a channel.
+- **`stream-up` did not work over HTTP/1.1**, which is what nginx speaks to a node
+  unless told otherwise, and many CDNs. Before net/http sends the header of an
+  answer it takes 256 KB of the request, and waits for them. The handler now
+  asks for both directions at the same time.
+- **A listener that was closed left its connections open.** They went on being
+  served by an inbound that no longer existed. Closing it now closes them.
+- **Closing a connection waited for its client.** `httpServerConn.Close` needed a
+  lock that a blocked write holds, so removing a user in the middle of a download
+  waited until the client took something. The write is given up now.
+- A session kept a goroutine for 30 seconds after it was over, and the padding of
+  `stream-up` one for up to 80.
+- Whoever tunes sockets can find the one below a connection (`NetConn`). V2bX's
+  limit on unsent data never reached XHTTP nodes.
+
+`hub.go` has a variable `NewServer`, like the gRPC transport. V2bX sets it to
+serve HTTP/2 with `common/h2tunnel` (`core/xray/xhttp.go`): net/http's own holds
+100 KB for each connection that does nothing, moves everything through three
+goroutines and sends 8 KB at a time. Requests that come over HTTP/1.1 stay with
+net/http. Unset, net/http serves them all.
+
+The certificates of `splithttp_test.go` name their host as a SAN: this fork
+does not serve others.

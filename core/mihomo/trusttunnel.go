@@ -220,7 +220,7 @@ func (s *trustTunnel) serveH2(stream *h2tunnel.Stream) {
 	case user == "":
 		_ = stream.Respond(http.StatusProxyAuthRequired, http.Header{"Proxy-Authenticate": {proxyRealm}}, true)
 	default:
-		stream.SetIdleTimeout(tunnelIdleUser)
+		stream.Trust(tunnelIdleUser)
 		s.serve(stream, user, stream.Authority)
 	}
 }
