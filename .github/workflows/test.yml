@@ -127,6 +127,8 @@ jobs:
         run: |
           go test -race -count=3 -timeout 2m -tags "with_quic" \
             github.com/sagernet/sing-box/common/listener \
+            github.com/sagernet/sing-box/common/sniff \
+            github.com/sagernet/sing-box/common/userlist \
             github.com/sagernet/sing-box/transport/v2rayhttp \
             github.com/sagernet/sing-box/transport/v2rayhttpupgrade \
             github.com/sagernet/sing-box/transport/v2raygrpclite \

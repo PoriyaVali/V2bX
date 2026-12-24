@@ -6,7 +6,7 @@
   "module_sum": "h1:9fqgzsOwlTtDQ83kSbtcdSNHkctXqOjBpzgWUHOxEiM=",
   "go_mod_sum": "h1:3QuzuhcfVrYNDkKPuPsMd/goaOGSTEUyDBbFlBaGx48=",
   "patch": "sing-box-tls-lifecycle.patch",
-  "patch_sha256": "ae25c83bb628c14b5b45cff07f84554bfe88e6814436a5043d2cc42d38e0b0e6",
+  "patch_sha256": "75206125d69eede352f0234293b8657416f8fb37e3594a29c39db18c35db51f7",
   "files": [
     {
       "path": "common/tls/std_server.go",
@@ -112,6 +112,66 @@
       "path": "transport/v2raywebsocket/writer.go",
       "base_sha256": "42457b80706b85a03b848d9b74bdc41e3c596778729e0ed7e6ea4ef33f065b13",
       "patched_sha256": "f4a9be0cdc30251a35be1e525905114b722dac96fb33a369b34206c1e904eb63"
+    },
+    {
+      "path": "common/ja3/parser.go",
+      "base_sha256": "057b1928c0fcec172e9807236be4274151f9a3fc4d16b2a83ae6cfa1f0712cdc",
+      "patched_sha256": "f5bb84b192a33ed9c85ab6144ff021c98414855ba12a7a65b96b43cc19d7f1b2"
+    },
+    {
+      "path": "common/sniff/http.go",
+      "base_sha256": "1c1a98e1cdd06881c4dfb0cbba186c42fd3c267c69d24163592a8ea2405bfb9c",
+      "patched_sha256": "3ad7ca2059377db657dd1f42139a749a223c2a2670252ee9bc19091ad2042791"
+    },
+    {
+      "path": "common/sniff/quic.go",
+      "base_sha256": "102d454f2b2e50871667c163a77e1eb2ec97987b911536c9868ca22228d5ded2",
+      "patched_sha256": "fc734caa6dd486fed414f51a59c8fe602b3490df6be42e10074fcbd3685172c1"
+    },
+    {
+      "path": "common/sniff/quic_malformed_test.go",
+      "base_sha256": null,
+      "patched_sha256": "63b00c5994dc4e502709469e604e20dc97da525de59b3ef130ac58a02b547563"
+    },
+    {
+      "path": "common/sniff/tls.go",
+      "base_sha256": "65fd43c3a7adbc338efacf0be01f26b1f38d5857d33c4aeedfed1649b291bd99",
+      "patched_sha256": "ace51274e6ee08b5c864a6b192088ce880080ad9287dbf54a16b8668cc1da815"
+    },
+    {
+      "path": "common/sniff/tls_test.go",
+      "base_sha256": null,
+      "patched_sha256": "fd0dd2179402e55021142b8fc308b167fca5854edd25e631e604c6afa65e813c"
+    },
+    {
+      "path": "common/userlist/userlist.go",
+      "base_sha256": "4f6d45c9bea90087a6c6a9f99bbbb130a109f2e5060e7bb23dd0525e2f18c415",
+      "patched_sha256": "1043295273b3585e635e438fd7a892178d031f37e47364560403b358b31ab5ed"
+    },
+    {
+      "path": "common/userlist/userlist_test.go",
+      "base_sha256": "7e2da565032d178a3884ff27878b76d4934f3ae435e65f186cc825aa8aeaa7ab",
+      "patched_sha256": "bf5a0eb05331d4ab290214c719fe440dcba028b8ab6bf156bf52b931de5f7fa5"
+    },
+    {
+      "path": "protocol/hysteria2/hysteria2_user.go",
+      "base_sha256": "29b59cf969db45d90e70e121dc6e750ea234fd28443a203f4c607ca82ee000b0",
+      "patched_sha256": "9b4602792aab56edc1467e13a1405a370fdb1f6ec9a52b880beaa81a3aa2b1a5"
+    },
+    {
+      "path": "protocol/trojan/trojan_user.go",
+      "base_sha256": "978d791f758213fe6c224dce8e7ae2c96e0687d18d045b6ce5518f30c7b1b142",
+      "patched_sha256": "de0153e44893f33beb140346938f78fcc78b440589ef3c73a42c2ed3297b4114"
+    },
+    {
+      "path": "protocol/vless/vless_user.go",
+      "base_sha256": "7887f128c13f33ecac452bc937039ae1b1fe1d16a4fe58761e7dc16d206aad8c",
+      "patched_sha256": "0ae872ff6ac4f5d81abd88de4da9f57a854d1414a44f456069c693dd356ccf48"
+    },
+    {
+      "path": "route/route.go",
+      "base_sha256": "3c3453f207b1b4cad59b50b2a6c0606cfb386c2f9f628bfc871e728f7018d0c3",
+      "patched_sha256": "558d9b8b727d8d05dabe62ac70e02cef58dc8f3d70b6d36aa20f157dc1501be2"
     }
   ]
 }

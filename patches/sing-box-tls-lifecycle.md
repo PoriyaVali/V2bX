@@ -129,6 +129,58 @@ connection, and otherwise the client has a second to take the close frame
 gRPC nodes with `common/grpctunnel` instead of google.golang.org/grpc
 (`core/sing/grpc.go`). Unset, and with `ForceLite`, nothing changes.
 
+## Packets that ended the process
+
+The first packets of each UDP flow, and the first bytes of each connection, are
+looked at to tell what they are: `core/sing` puts a sniff rule in front of every
+route, and `core/mihomo` uses the same functions when the panel has a rule for a
+protocol or domain. A QUIC client hello travels in a packet encrypted with keys
+that follow from the connection ID, which its sender chooses. So whoever may
+send a UDP packet through a node decides about every byte in there, and
+`common/sniff/quic.go` and `common/ja3/parser.go` believed the lengths they
+found:
+
+- A CRYPTO frame that names more data than the packet has sliced past its end.
+  So did a list of TLS versions or signature algorithms that is longer than the
+  extension it is in. One such packet of one subscriber ended the process, and
+  with it every node on it.
+- The pieces of the client hello were put together by looking for the one that
+  begins where the last one ended. An empty piece begins and ends at the same
+  place: the search never got past it, and kept a core busy for good.
+- A piece that was sent again, cut in another place, hid the name.
+
+Lengths are checked now, and the pieces are sorted and joined, whatever overlaps.
+`quic_malformed_test.go` has each of these packets, and a fuzz test.
+`TestSing_CraftedQUICPacketsAreForwarded` in `core/sing` sends them through a
+running node.
+
+`route/route.go` holds packets back until the client hello in them is complete.
+There was no end to that: a client that went on sending unfinished ones had
+all of them kept, in 64 KB each. After eight packets the flow now goes on
+without a name.
+
+## What it costs to look at a connection
+
+- `common/sniff/tls.go` had Go's TLS server read the client hello, and let it
+  run on: it agreed on keys (X25519 and ML-KEM) with a client that was not
+  there, and then found that it had no certificate. The handshake now ends once
+  the hello is read. A connection that carries TLS costs a Shadowsocks node 580
+  us of CPU instead of 780 to 855, and a VMess node 690 instead of 960 to 1025.
+- `common/sniff/http.go` read up to 4 KB of whatever a client sent as the first
+  line of a request, and put all of it in the error saying that it was not one.
+  The error is kept in the connection's metadata for as long as it is open:
+  4 KB for each connection that carries anything but TLS, HTTP or DNS. The first
+  eight bytes now decide whether it can be a request.
+
+`tls_test.go` covers both.
+
+## Removing many users at once
+
+`protocol/{trojan,vless,hysteria2}`: `DelUsers` walked over all connections of
+the node once for each removed user. A node with 5,000 connections that loses
+1,000 of its users went through 5 million entries, holding up its reports and
+the change itself. `userlist.CloseConnections` walks over them once.
+
 ## Shadowsocks and VMess with many users
 
 `protocol/shadowsocks/inbound_multi.go` used the fork's own copy of the AEAD
