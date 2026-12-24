@@ -422,6 +422,10 @@ func (c *rawClientConn) Upstream() any {
 	return c.Conn
 }
 
+func (c *clientConn) RearHeadroom() int {
+	return streamRearHeadroom
+}
+
 type clientConn struct {
 	rawClientConn
 }

@@ -761,8 +761,12 @@
     "version": "v0.0.0-20250723121437-95d5ab59ff92",
     "directory": "sing-vmess",
     "modified_files": [
+      "chunk_length_aead.go",
+      "chunk_length_stream.go",
+      "client.go",
       "go.mod",
       "go.sum",
+      "protocol.go",
       "service.go",
       "vless/service.go",
       "vless/vision.go",
@@ -792,6 +796,14 @@
       {
         "path": "users_test.go",
         "patched_sha256": "605ef72613aef3471a3ad8b0ce789cf471e1c150a703203926e7edeb632f9d5d"
+      },
+      {
+        "path": "chunk_batch.go",
+        "patched_sha256": "9d3461981d18ab74e7fdc1e274795401cfa6537fe288cde8eb33c4b389c80184"
+      },
+      {
+        "path": "chunk_batch_test.go",
+        "patched_sha256": "07f51dcb2d958004290c60973da13400f8af6fb6aa41893289328dc036d8b60f"
       }
     ],
     "files": [
@@ -833,12 +845,12 @@
       {
         "path": "chunk_length_aead.go",
         "upstream_sha256": "c106029ba6bb0a304713b7a7b66b27e792e3717ff114f8963e993b6d0bf18e66",
-        "patched_sha256": "c106029ba6bb0a304713b7a7b66b27e792e3717ff114f8963e993b6d0bf18e66"
+        "patched_sha256": "8632d9d1483c47f6dede8935f97a7446563988e0991cdcc066e432fe271ae4b9"
       },
       {
         "path": "chunk_length_stream.go",
         "upstream_sha256": "de6d2412041e7e75af8a995532dc71fcb0222ae87c080fb121a613411211432a",
-        "patched_sha256": "de6d2412041e7e75af8a995532dc71fcb0222ae87c080fb121a613411211432a"
+        "patched_sha256": "54ccb1cbc97ddd24ab0803357243fcfe1aa8d6e6d78ec9f7b88cc281fb0b9f98"
       },
       {
         "path": "chunk_stream.go",
@@ -853,7 +865,7 @@
       {
         "path": "client.go",
         "upstream_sha256": "509a7bd3e1c7d31aedd1e8d8f3300943f708f67313e484d0919cd951f544bf3a",
-        "patched_sha256": "509a7bd3e1c7d31aedd1e8d8f3300943f708f67313e484d0919cd951f544bf3a"
+        "patched_sha256": "b2eb57a420ca827c348a36bc23d2b83d45a2ef2c897a7467cd91e84b5e64d956"
       },
       {
         "path": "client_option.go",
@@ -908,7 +920,7 @@
       {
         "path": "protocol.go",
         "upstream_sha256": "d2d41075d1f1d4e5e3206395d877138bc665b09a39c1fab42670fee45fae9224",
-        "patched_sha256": "d2d41075d1f1d4e5e3206395d877138bc665b09a39c1fab42670fee45fae9224"
+        "patched_sha256": "252dc39aecd31482ca59734b0a51e35c702af1fb32e3fad5e937198c7995b644"
       },
       {
         "path": "README.md",
@@ -918,7 +930,7 @@
       {
         "path": "service.go",
         "upstream_sha256": "0ddcf3e1f4e22e4ead52a8b5f2f2723e2b0733d1dd421f950aa583f67ceee57d",
-        "patched_sha256": "d2e764f6b27ed170b65ac9209eba1fe8f83d74e0f5ff20fe89a0ae40fb2e24f1"
+        "patched_sha256": "156ec492131317b34275f0583ef969c34f0e3ad67b7e1de8c916d9a68fe555f0"
       },
       {
         "path": "service_option.go",

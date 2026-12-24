@@ -479,6 +479,10 @@ type serverConn struct {
 	rawServerConn
 }
 
+func (c *serverConn) RearHeadroom() int {
+	return streamRearHeadroom
+}
+
 func (c *serverConn) Read(b []byte) (n int, err error) {
 	return c.reader.Read(b)
 }

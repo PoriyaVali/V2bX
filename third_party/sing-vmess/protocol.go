@@ -304,7 +304,7 @@ func CreateWriter(upstream io.Writer, streamWriter io.Writer, requestKey []byte,
 		}
 		return NewStreamWriter(upstream, key, nonce)
 	case SecurityTypeAes128Gcm:
-		var writer io.Writer
+		var writer chunkHeader
 		var globalPadding sha3.ShakeHash
 		if option&RequestOptionGlobalPadding != 0 {
 			globalPadding = sha3.NewShake128()
@@ -324,9 +324,9 @@ func CreateWriter(upstream io.Writer, streamWriter io.Writer, requestKey []byte,
 			}
 			writer = NewStreamChunkWriter(upstream, chunkMasking, globalPadding)
 		}
-		return bufio.NewChunkWriter(NewAes128GcmWriter(writer, key, nonce), WriteChunkSize)
+		return newBatchWriter(writer, bufio.NewExtendedWriter(upstream), NewAes128GcmWriter(writer, key, nonce))
 	case SecurityTypeChacha20Poly1305:
-		var chunkWriter io.Writer
+		var chunkWriter chunkHeader
 		var globalPadding sha3.ShakeHash
 		if option&RequestOptionGlobalPadding != 0 {
 			globalPadding = sha3.NewShake128()
@@ -346,7 +346,7 @@ func CreateWriter(upstream io.Writer, streamWriter io.Writer, requestKey []byte,
 			}
 			chunkWriter = NewStreamChunkWriter(upstream, chunkMasking, globalPadding)
 		}
-		return bufio.NewChunkWriter(NewChacha20Poly1305Writer(chunkWriter, key, nonce), WriteChunkSize)
+		return newBatchWriter(chunkWriter, bufio.NewExtendedWriter(upstream), NewChacha20Poly1305Writer(chunkWriter, key, nonce))
 	default:
 		panic("unexpected security type")
 	}

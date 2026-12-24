@@ -9,7 +9,7 @@ requiring a dependency upgrade.
 | `sing-anytls` | [`github.com/anytls/sing-anytls@v0.0.11`](https://github.com/anytls/sing-anytls/tree/v0.0.11) | `service.go`: publish an immutable authentication table atomically; acknowledge a new stream (SYNACK) when it opens rather than after the dial; close a stream whose destination cannot be read. `session/session.go`: a control frame's write deadline covers only its own write, and one stuck behind a write that has stopped moving closes the session; data larger than one frame is split, and only its first piece is copied. `session/stream.go`, `session/client.go`: why a stream closed is published atomically, and its hook is there before it can close |
 | `sing-shadowsocks` | [`github.com/sagernet/sing-shadowsocks@v0.2.8`](https://github.com/SagerNet/sing-shadowsocks/tree/v0.2.8) | `shadowaead_2022/service_multi.go`: publish PSK, identity and cipher tables as one immutable generation; change one user without preparing the others again. `shadowaead/users.go`, `attempt.go` (new) and `service_multi.go`: find the user of a connection or packet among thousands. `shadowaead/aead.go`, `protocol.go`, `service.go` and `shadowaead_2022/protocol.go`, `service.go`: readers and writers hold a buffer only while there is data in it, refuse a chunk longer than the protocol allows, and pad with zeros |
 | `sing-quic` | [`github.com/sagernet/sing-quic@v0.6.5`](https://github.com/SagerNet/sing-quic/tree/v0.6.5) | `tuic/service.go`: publish paired user/password tables atomically and admit one authentication stream per session; close the connection of a user who is removed. `hysteria/service.go`: replace the user table atomically; close the connection of a user who is removed. `hysteria2/service.go`: publish the user/password table atomically, track sessions and close connections on user removal or password rotation, and mark sessions authenticated atomically only after BBR admission checks. `hysteria2/internal/protocol/proxy.go`: send the padding that was made for a response |
-| `sing-vmess` | [`github.com/wyx2685/sing-vmess@v0.0.0-20250723121437-95d5ab59ff92`](https://github.com/wyx2685/sing-vmess/tree/95d5ab59ff92) | `vless/vision_utls.go`: Vision takes the metacubex/utls connections sing-box 1.13's REALITY server makes. `vless/vision.go`: the TLS connection's address is carried as a pointer, not a uintptr; a connection type without input buffers is refused. `vless/service.go` and `service.go`: publish paired user/flow/key tables atomically so concurrent updates cannot race or tear handshakes. `users.go` (new) and `service.go`: find the user of a VMess connection among thousands, and keep the derived keys of users who stay. `vless/vision.go`: a block header cut in two is put together; padding is zeros. `go.mod`, `go.sum`: require metacubex/utls |
+| `sing-vmess` | [`github.com/wyx2685/sing-vmess@v0.0.0-20250723121437-95d5ab59ff92`](https://github.com/wyx2685/sing-vmess/tree/95d5ab59ff92) | `vless/vision_utls.go`: Vision takes the metacubex/utls connections sing-box 1.13's REALITY server makes. `vless/vision.go`: the TLS connection's address is carried as a pointer, not a uintptr; a connection type without input buffers is refused. `vless/service.go` and `service.go`: publish paired user/flow/key tables atomically so concurrent updates cannot race or tear handshakes. `users.go` (new) and `service.go`: find the user of a VMess connection among thousands, and keep the derived keys of users who stay. `chunk_batch.go` (new) and `protocol.go`: the chunks of one write leave together; `chunk_length_stream.go`, `chunk_length_aead.go`: a write that fails gives its lock back; `service.go`, `client.go`: room for that. `vless/vision.go`: a block header cut in two is put together; padding is zeros. `go.mod`, `go.sum`: require metacubex/utls |
 | `metacubex-sing` | [`github.com/metacubex/sing@v0.5.8`](https://github.com/MetaCubeX/sing/tree/v0.5.8) | `common/canceler/packet_timeout.go`, `common/canceler/packet_wait.go`: a UDP session's activity time and timeout behind a lock, as upstream sing has them |
 
 Original licenses, module manifests and all other upstream files are retained.
@@ -108,3 +108,17 @@ by the length of the padding and sent what happened to be in that memory: pieces
 of other users' traffic, already decrypted. The content went to an authenticated
 peer inside of the encryption, not to someone on the wire, but it was not theirs.
 Padding is zeros now, or what the protocol made for it.
+
+## VMess chunk by chunk
+
+VMess seals a stream in chunks of 15,000 bytes. `sing-vmess` wrote each of them to
+the connection by itself, after copying it: a download, which sing copies in
+pieces of 64 KB, took five system calls, WebSocket frames or gRPC messages for
+each piece. `chunk_batch.go` seals all chunks of a piece into one buffer and
+writes that. A download over plain TCP went from 13 to 21 Gbit/s on the test
+machine, with 0.66 s of CPU per GB instead of 1.08; over WebSocket it takes 0.68
+instead of 0.87. The chunks on the wire are the same.
+
+`StreamChunkWriter` and `AEADChunkWriter` kept their lock when a write failed, so
+the next one to write to the broken connection waited forever.
+`chunk_batch_test.go` covers both, for every cipher and option.
