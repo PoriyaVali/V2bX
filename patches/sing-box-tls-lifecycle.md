@@ -42,6 +42,20 @@ fork-level regression. V2bX's `core/sing/ss2022_proxy_protocol_test.go` runs
 real Shadowsocks 2022 clients from loopback, with and without a header; both
 failed before.
 
+## Transports behind a relay
+
+The header was read, and `TCPNotSentLowat` set, in the loop that accepts
+connections for protocols on plain TCP. A V2Ray transport (WebSocket,
+HTTPUpgrade, gRPC, HTTP) gets the bare listener of `ListenTCP` and accepts them
+itself, so neither happened: a VLESS, VMess or Trojan node over one of them took
+the relay's header for the beginning of a request and refused everybody who came
+through the relay, and its connections kept the system's limit on unsent data.
+`ListenTCP` now returns `common/listener/acceptor.go`, which does both for
+whoever accepts from it. A header is read off a connection of the relay while
+others are accepted, as in the loop. Tests: `acceptor_test.go`,
+`notsent_linux_test.go`, and in V2bX `core/sing/http_transports_test.go` and
+`grpc_e2e_test.go` with real clients behind a relay.
+
 ## Context of connections taken over from HTTP
 
 `transport/v2rayhttp.DupContext` gives the WebSocket, HTTPUpgrade and HTTP
@@ -98,6 +112,12 @@ waited with it: the node applied no other change to its users until that
 client went away. A user removed and added back in that time could not
 connect. `Tun` now returns when the connection is closed
 (`server_close_test.go`).
+
+## Another server for the gRPC transport
+
+`transport/v2ray/transport.go` has a variable `GRPCServer`. V2bX sets it to serve
+gRPC nodes with `common/grpctunnel` instead of google.golang.org/grpc
+(`core/sing/grpc.go`). Unset, and with `ForceLite`, nothing changes.
 
 ## Shadowsocks and VMess with many users
 

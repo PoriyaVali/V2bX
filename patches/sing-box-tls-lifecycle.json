@@ -6,7 +6,7 @@
   "module_sum": "h1:9fqgzsOwlTtDQ83kSbtcdSNHkctXqOjBpzgWUHOxEiM=",
   "go_mod_sum": "h1:3QuzuhcfVrYNDkKPuPsMd/goaOGSTEUyDBbFlBaGx48=",
   "patch": "sing-box-tls-lifecycle.patch",
-  "patch_sha256": "ee61e8d8e4184ae4f22efebd8f4cb4abffd5a084392a56fee452f38392150845",
+  "patch_sha256": "5229596809c26acb8f558a90fb85dedb030488f7565ba741b8a616ec7e773122",
   "files": [
     {
       "path": "common/tls/std_server.go",
@@ -72,6 +72,31 @@
       "path": "protocol/vmess/inbound.go",
       "base_sha256": "a9e2d88550d3146b453a7b86352faf671358e42db1ef766b8f3dc91064392886",
       "patched_sha256": "d8c353418c468b313c5d62ad5ddab20fd7865d8b24850977f69b11874691aace"
+    },
+    {
+      "path": "common/listener/acceptor.go",
+      "base_sha256": null,
+      "patched_sha256": "d4bd8f789a4c38f7f6030be9ed4347f720c38421b3372160deb67813175fc2fa"
+    },
+    {
+      "path": "common/listener/acceptor_test.go",
+      "base_sha256": null,
+      "patched_sha256": "5556d676385441ba3fb77f1bbb45ecd1f57a9e0cd0539c6fc2c7657057df64e8"
+    },
+    {
+      "path": "common/listener/listener_tcp.go",
+      "base_sha256": "892a47d9fbf30c95769f4c4e96ab6c8164983f7c99f404e73c2ab4af611dfb61",
+      "patched_sha256": "96b0ee3a83a3d39a177f46d57e5077dd9e37181d20eda801385d59ae072531b2"
+    },
+    {
+      "path": "common/listener/notsent_linux_test.go",
+      "base_sha256": "5841eb58c7ebc412c8a5c1dce3e457f1e463b26759ce0466417d57f0d984a3f8",
+      "patched_sha256": "09e3bfe35f2cfb8d67fb93d17b8c27c3a763237695a371b4c0873fcb87cd909c"
+    },
+    {
+      "path": "transport/v2ray/transport.go",
+      "base_sha256": "3ff90cfde30a7b25db84174f61715c54b1a6f1242ac823469e877c655a971189",
+      "patched_sha256": "51630346308abdb5d69c3efd52faf7926e3cf1fb9524795364319d452d52e3ab"
     }
   ]
 }

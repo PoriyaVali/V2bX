@@ -25,13 +25,9 @@ import (
 )
 
 // serve runs s on a loopback address until the test ends, and checks that it
-// leaves no handler behind. Its connections are what wrap makes of them, by
-// default batches.
+// leaves no handler behind. Its connections are what wrap makes of them.
 func serve(t testing.TB, s *Server, wrap ...func(net.Conn) net.Conn) string {
 	t.Helper()
-	if wrap == nil {
-		wrap = append(wrap, func(c net.Conn) net.Conn { return NewBatch(c) })
-	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +44,10 @@ func serve(t testing.TB, s *Server, wrap ...func(net.Conn) net.Conn) string {
 			mu.Lock()
 			open = append(open, c)
 			mu.Unlock()
-			connections.Go(func() { s.Serve(wrap[0](c)) })
+			for _, wrap := range wrap {
+				c = wrap(c)
+			}
+			connections.Go(func() { s.Serve(c) })
 		}
 	})
 	t.Cleanup(func() {
@@ -68,6 +67,10 @@ func serve(t testing.TB, s *Server, wrap ...func(net.Conn) net.Conn) string {
 	})
 	return l.Addr().String()
 }
+
+// inRecords is a connection that is served as one with TLS is; onItself is not.
+func inRecords(c net.Conn) net.Conn { return NewBatch(c) }
+func onItself(c net.Conn) net.Conn  { return c }
 
 // transport is Go's own HTTP/2 client, without TLS.
 func transport(t testing.TB, address string) *http2.Transport {
@@ -240,9 +243,9 @@ func TestTunnelsCarryEverythingBothWays(t *testing.T) {
 	secure.Close()
 	config := &tls.Config{Certificates: secure.TLS.Certificates, NextProtos: []string{"h2"}}
 	for name, wrap := range map[string]func(net.Conn) net.Conn{
-		"plain":  func(c net.Conn) net.Conn { return c },
-		"joined": func(c net.Conn) net.Conn { return NewBatch(c) },
-		"TLS":    func(c net.Conn) net.Conn { return tls.Server(NewBatch(c), config) },
+		"plain":           onItself,
+		"in records only": inRecords,
+		"TLS":             func(c net.Conn) net.Conn { return tls.Server(NewBatch(c), config) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			tr := transport(t, serve(t, &Server{Handle: echo}, wrap))
@@ -364,7 +367,7 @@ func TestConnectionWindowReturnsWithTheStreams(t *testing.T) {
 			t.Fatal("the connection takes everything although nobody reads it")
 		}
 	}
-	if sent < maxBuffered || sent > maxBuffered+connWindow+65536 {
+	if sent < defaultBuffered || sent > defaultBuffered+connWindow+65536 {
 		t.Errorf("the connection took %d bytes that nobody reads", sent)
 	}
 	for reset := uint32(1); reset < id; reset += 2 {
@@ -533,7 +536,8 @@ func TestClientsLearnHowAStreamEnded(t *testing.T) {
 }
 
 func TestWindowFollowsTheReader(t *testing.T) {
-	const size = 32 << 20
+	// The reader falls behind now and then if the machine is busy.
+	const size, wide = 256 << 20, maxWindow * 3 / 4
 	c := dial(t, serve(t, &Server{Handle: func(s *Stream) {
 		if s.Path == "/slow" {
 			b := make([]byte, 4096)
@@ -555,6 +559,12 @@ func TestWindowFollowsTheReader(t *testing.T) {
 		c.open(id, false, ":method", "POST", ":scheme", "https", ":authority", "a", ":path", path)
 		data := make([]byte, 16384)
 		for ; size > 0; size -= len(data) {
+			w.Lock()
+			done := w.largest[id] >= wide
+			w.Unlock()
+			if done {
+				return
+			}
 			if !w.take(id, int64(len(data)), 5*time.Second) {
 				t.Fatal("nothing more may be sent on", path)
 			}
@@ -565,7 +575,7 @@ func TestWindowFollowsTheReader(t *testing.T) {
 	send(3, "/slow", 2<<20)
 	w.Lock()
 	defer w.Unlock()
-	if w.largest[1] < maxWindow*3/4 {
+	if w.largest[1] < wide {
 		t.Errorf("a reader that keeps up was given a window of %d bytes", w.largest[1])
 	}
 	if w.largest[3] > startWindow {
@@ -878,13 +888,16 @@ func TestStreamsEndWithTheirConnection(t *testing.T) {
 
 // FuzzFrames feeds a server whatever frames, and any bytes in them.
 func FuzzFrames(f *testing.F) {
-	f.Add([]byte{0, 1, 5, 1, 0, 0, 1, 0, 3, 'a', 'b', 'c'})
-	f.Fuzz(func(t *testing.T, input []byte) {
+	f.Add([]byte{0, 1, 5, 1, 0, 0, 1, 0, 3, 'a', 'b', 'c'}, false)
+	f.Fuzz(func(t *testing.T, input []byte, records bool) {
 		left, right := net.Pipe()
+		if records {
+			right = inRecords(right)
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			(&Server{MaxStreams: 4, Handle: echo}).Serve(NewBatch(right))
+			(&Server{MaxStreams: 4, Handle: echo}).Serve(right)
 		}()
 		go func() { _, _ = io.Copy(io.Discard, left) }()
 		_ = left.SetDeadline(time.Now().Add(5 * time.Second))
@@ -931,10 +944,14 @@ func TestH2Spec(t *testing.T) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = w.Write(make([]byte, 5))
 	})
-	_, port, _ := net.SplitHostPort(serve(t, &Server{Handle: func(s *Stream) { s.ServeHTTP(mux) }}))
-	out, err := exec.Command(path, "-h", "127.0.0.1", "-p", port, "--strict", "-o", "3").CombinedOutput()
-	if err != nil {
-		t.Fatalf("%v\n%s", err, out)
+	for name, wrap := range map[string]func(net.Conn) net.Conn{"plain": onItself, "in records": inRecords} {
+		t.Run(name, func(t *testing.T) {
+			_, port, _ := net.SplitHostPort(serve(t, &Server{Handle: func(s *Stream) { s.ServeHTTP(mux) }}, wrap))
+			out, err := exec.Command(path, "-h", "127.0.0.1", "-p", port, "--strict", "-o", "3").CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			t.Logf("%s", out[max(0, len(out)-200):])
+		})
 	}
-	t.Logf("%s", out[max(0, len(out)-200):])
 }

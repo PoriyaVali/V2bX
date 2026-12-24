@@ -2,10 +2,11 @@ package h2tunnel
 
 import (
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,10 +40,18 @@ type Stream struct {
 	declared   int64 // content-length, or -1
 	total      int64 // received so far
 
+	kept    bool // open until it is closed, not until Handle returns
+	retired bool // no longer among conn.running
+
 	// over says that err is set, to whoever holds conn.wmu: nothing may be
 	// sent on the stream any more.
-	over     atomic.Bool
-	answered bool // guarded by conn.wmu
+	over atomic.Bool
+
+	// Guarded by conn.wmu.
+	answered        bool
+	ended           bool                // the end of the answer was sent
+	status          int                 // to answer with, along with the next two, if it was prepared
+	header, trailer []hpack.HeaderField // in lower case
 
 	rmu       sync.Mutex
 	readable  sync.Cond
@@ -207,13 +216,54 @@ func (s *Stream) kill(err error) bool {
 	return true
 }
 
+// Prepare says that the request is answered with status and header as soon as
+// something is written, in the same packet, and that an answer ends with
+// trailer when the stream is closed. It must come before any use of the stream.
+// The fields are not copied, so that all streams can share them.
+func (s *Stream) Prepare(status int, header, trailer []hpack.HeaderField) {
+	s.status, s.header, s.trailer = status, header, trailer
+}
+
+// Keep lets the stream outlive Handle. It ends when it is closed.
+func (s *Stream) Keep() {
+	s.conn.mu.Lock()
+	s.kept = true
+	s.conn.mu.Unlock()
+}
+
+// retire says that nobody handles the stream any more.
+func (s *Stream) retire() {
+	c := s.conn
+	c.mu.Lock()
+	first := !s.retired
+	if s.retired = true; first {
+		c.running--
+		c.rest()
+	}
+	c.mu.Unlock()
+	if first {
+		c.handlers.Done()
+	}
+}
+
 // Close ends the stream. A client that has not heard its end, or not said its
-// own, hears that it was cut off.
+// own, hears that it was cut off, unless Prepare said what the end is. Close
+// does not wait for the client.
 func (s *Stream) Close() error {
 	c := s.conn
 	c.mu.Lock()
-	sentEnd, gotEnd := s.sentEnd, s.gotEnd
+	over, sentEnd, gotEnd, kept := s.err != nil, s.sentEnd, s.gotEnd, s.kept
 	c.mu.Unlock()
+	if kept {
+		defer s.retire()
+	}
+	if s.status != 0 && !sentEnd && !over {
+		// Before the stream is over, or the client could be told so first, if it
+		// is still sending.
+		c.conclude(ending{s, !gotEnd})
+		s.kill(net.ErrClosed)
+		return nil
+	}
 	if !s.kill(net.ErrClosed) || sentEnd && gotEnd {
 		return nil
 	}
@@ -228,40 +278,20 @@ func (s *Stream) Close() error {
 // Respond answers the request. With end the answer has no body; without, what
 // is written to the stream follows.
 func (s *Stream) Respond(status int, header http.Header, end bool) error {
+	fields := make([]hpack.HeaderField, 0, len(header))
+	for _, name := range slices.Sorted(maps.Keys(header)) {
+		for _, value := range header[name] {
+			fields = append(fields, hpack.HeaderField{Name: strings.ToLower(name), Value: value})
+		}
+	}
 	c := s.conn
 	c.wmu.Lock()
 	if s.over.Load() || s.answered {
 		c.unlockWrite()
 		return net.ErrClosed
 	}
-	s.answered = true
-	c.block.Reset()
-	c.encoder.SetMaxDynamicTableSizeLimit(c.tableSize.Load())
-	_ = c.encoder.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)})
-	for name, values := range header {
-		name = strings.ToLower(name)
-		for _, value := range values {
-			_ = c.encoder.WriteField(hpack.HeaderField{Name: name, Value: value})
-		}
-	}
-	block := c.block.Bytes()
-	var flags http2.Flags
-	if end {
-		flags = http2.FlagHeadersEndStream
-	}
-	b, kind := make([]byte, 0, headerLen+len(block)), http2.FrameHeaders
-	for {
-		part := block[:min(len(block), maxFrameSize)]
-		if block = block[len(part):]; len(block) == 0 {
-			flags |= http2.FlagHeadersEndHeaders
-		}
-		b = append(appendHeader(b, len(part), kind, flags, s.id), part...)
-		if len(block) == 0 {
-			break
-		}
-		kind, flags = http2.FrameContinuation, 0
-	}
-	err := c.write(b)
+	s.answered, s.ended = true, end
+	err := c.write(c.headers(nil, s.id, status, end, fields))
 	c.unlockWrite()
 	if err != nil {
 		c.end(err)
@@ -280,23 +310,43 @@ func (s *Stream) sent() {
 	c.mu.Unlock()
 }
 
-func (s *Stream) Write(p []byte) (n int, err error) {
-	for len(p) > 0 {
-		size := min(len(p), MaxData)
-		if s.conn.batch != nil {
-			size = min(len(p), int(s.conn.batch.burst.Load()))
-		}
-		size, err := s.reserve(size)
+func (s *Stream) Write(p []byte) (n int, err error) { return s.WriteParts(p) }
+
+// WriteParts writes the parts as if they were one.
+func (s *Stream) WriteParts(parts ...[]byte) (n int, err error) {
+	left := 0
+	for _, part := range parts {
+		left += len(part)
+	}
+	rest := pieces{parts: parts}
+	for left > 0 {
+		size, err := s.reserve(min(left, int(s.conn.batch.burst.Load())))
 		if err != nil {
 			return n, err
 		}
-		if err = s.writeData(p[:size], 0); err != nil {
+		if err = s.writeData(&rest, size, 0); err != nil {
 			return n, err
 		}
 		n += size
-		p = p[size:]
+		left -= size
 	}
 	return n, nil
+}
+
+// pieces are what is left to write of several slices.
+type pieces struct {
+	parts [][]byte
+	begun int // so much of the first is written
+}
+
+// take copies the next len(b) bytes into b.
+func (p *pieces) take(b []byte) {
+	for len(b) > 0 {
+		n := copy(b, p.parts[0][p.begun:])
+		if b, p.begun = b[n:], p.begun+n; p.begun == len(p.parts[0]) {
+			p.parts, p.begun = p.parts[1:], 0
+		}
+	}
 }
 
 // CloseWrite tells the client that nothing more is coming. It may go on
@@ -308,7 +358,7 @@ func (s *Stream) CloseWrite() error {
 	if err != nil || sentEnd {
 		return err
 	}
-	if err = s.writeData(nil, http2.FlagDataEndStream); err == nil {
+	if err = s.writeData(nil, 0, http2.FlagDataEndStream); err == nil {
 		s.sent()
 	}
 	return err
@@ -357,40 +407,69 @@ func (s *Stream) reserve(size int) (int, error) {
 	}
 }
 
-// writeData sends p, for which the windows were reserved. Flags are for a frame
-// without data.
-func (s *Stream) writeData(p []byte, flags http2.Flags) error {
-	c, reserved := s.conn, len(p)
-	b := buf.Get(headerLen + min(len(p), MaxData))
-	defer buf.Put(b)
+// writeData sends the next size bytes of rest, for which the windows were
+// reserved. Flags are for a frame without data.
+func (s *Stream) writeData(rest *pieces, size int, flags http2.Flags) error {
+	c, left := s.conn, size
+	var b []byte
+	if frames := (size + MaxData - 1) / MaxData; frames < 2 || !c.plain {
+		b = buf.Get(headerLen + min(size, MaxData))
+		defer buf.Put(b)
+	} else {
+		batch := batches.Get().(*[batchSize]byte)
+		defer batches.Put(batch)
+		b = batch[:size+frames*headerLen]
+	}
+	// next is a frame, or without TLS all of them.
 	next := func() []byte {
-		size := copy(b[headerLen:], p)
-		appendHeader(b[:0], size, http2.FrameData, flags, s.id)
-		p = p[size:]
-		return b[:headerLen+size]
+		out := b[:0]
+		for {
+			n := min(left, MaxData)
+			out = appendHeader(out, n, http2.FrameData, flags, s.id)
+			if n > 0 {
+				out = out[:len(out)+n]
+				rest.take(out[len(out)-n:])
+				left -= n
+			}
+			if left == 0 || !c.plain {
+				return out
+			}
+		}
 	}
 	frame := next()
 	c.writers.Add(1)
 	c.wmu.Lock()
 	c.writers.Add(-1)
-	if s.over.Load() {
+	if s.over.Load() || s.ended {
 		c.unlockWrite()
 		c.mu.Lock()
 		// The client never sees these, so it will not give them back.
-		c.sendWindow += int64(reserved)
+		c.sendWindow += int64(size)
 		c.wakeNext()
 		err := s.err
 		c.mu.Unlock()
+		if err == nil {
+			err = net.ErrClosed
+		}
 		return err
 	}
 	if !s.answered {
-		c.unlockWrite()
-		return errUnanswered
+		if s.status == 0 {
+			c.unlockWrite()
+			return errUnanswered
+		}
+		s.answered = true
+		c.earned.Add(1)
+		frame = append(c.headers(nil, s.id, s.status, false, s.header), frame...)
+	}
+	s.ended = flags.Has(http2.FlagDataEndStream)
+	if size > 0 && !c.spoken.Load() {
+		c.spoken.Store(true)
 	}
 	for {
-		c.batch.expect(len(p) > 0 || c.queued.Load() || c.writers.Load() > 0 && c.batch.room(len(frame)))
+		c.batch.expect(left > 0 || c.queued.Load() || c.writers.Load() > 0 && c.batch.room(len(frame)))
 		err := c.write(frame)
-		if err != nil || len(p) == 0 {
+		if err != nil || left == 0 {
 			c.unlockWrite()
 			if err != nil {
 				c.end(err)
@@ -408,17 +487,9 @@ func (s *Stream) Read(p []byte) (n int, err error) {
 		return 0, nil
 	}
 	s.rmu.Lock()
-	for len(s.chunks) == 0 {
-		if s.finished != nil {
-			err = s.finished
-		} else if s.expired {
-			err = os.ErrDeadlineExceeded
-		}
-		if err != nil {
-			s.rmu.Unlock()
-			return 0, err
-		}
-		s.readable.Wait()
+	if err = s.wait(); err != nil {
+		s.rmu.Unlock()
+		return 0, err
 	}
 	for n < len(p) && len(s.chunks) > 0 {
 		chunk := s.chunks[0]
@@ -434,17 +505,58 @@ func (s *Stream) Read(p []byte) (n int, err error) {
 		s.chunks = nil
 	}
 	s.rmu.Unlock()
+	s.taken(n)
+	return n, nil
+}
 
+// ReadChunk returns what was received first, in the buffer that it was received
+// in, which is the caller's from then on. Without wait it returns nil when
+// there is nothing yet.
+func (s *Stream) ReadChunk(wait bool) (*buf.Buffer, error) {
+	s.rmu.Lock()
+	if !wait && len(s.chunks) == 0 {
+		s.rmu.Unlock()
+		return nil, nil
+	}
+	if err := s.wait(); err != nil {
+		s.rmu.Unlock()
+		return nil, err
+	}
+	chunk := s.chunks[0]
+	s.chunks[0] = nil
+	if s.chunks = s.chunks[1:]; len(s.chunks) == 0 {
+		s.chunks = nil
+	}
+	s.rmu.Unlock()
+	s.taken(chunk.Len())
+	return chunk, nil
+}
+
+// wait returns once there is something to read, or nothing to wait for. The
+// caller holds rmu.
+func (s *Stream) wait() error {
+	for len(s.chunks) == 0 {
+		if s.finished != nil {
+			return s.finished
+		} else if s.expired {
+			return os.ErrDeadlineExceeded
+		}
+		s.readable.Wait()
+	}
+	return nil
+}
+
+// taken lets the client send as much more as was read.
+func (s *Stream) taken(size int) {
 	c := s.conn
 	c.mu.Lock()
-	s.buffered -= int64(n)
-	renewal := c.release(n)
+	s.buffered -= int64(size)
+	renewal := c.release(size)
 	if s.err == nil && !s.gotEnd {
 		renewal = s.renew(renewal)
 	}
 	c.mu.Unlock()
 	c.queue(renewal, true)
-	return n, nil
 }
 
 // renew lets the client go on sending on the stream. Its window grows while

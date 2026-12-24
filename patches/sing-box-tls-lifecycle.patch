@@ -687,3 +687,289 @@ diff --git a/protocol/vmess/inbound.go b/protocol/vmess/inbound.go
  )
  
  func RegisterInbound(registry *inbound.Registry) {
+diff --git a/common/listener/acceptor.go b/common/listener/acceptor.go
+new file mode 100644
+--- /dev/null
++++ b/common/listener/acceptor.go
+@@ -0,0 +1,91 @@
++package listener
++
++import (
++	"errors"
++	"net"
++	"sync"
++	"time"
++)
++
++// acceptor is what ListenTCP returns, to those who accept their connections
++// themselves: a V2Ray transport gives the listener to its HTTP server. They get
++// the connections as loopTCPIn has them, with the socket set up and, behind a
++// local relay, from the address of the real client.
++type acceptor struct {
++	net.Listener
++	l *Listener
++
++	begin, end sync.Once
++	accepted   chan net.Conn
++	closed     chan struct{} // by Close
++	failed     chan struct{} // once err is set
++	err        error
++}
++
++func newAcceptor(l *Listener, listener net.Listener) *acceptor {
++	return &acceptor{Listener: listener, l: l, accepted: make(chan net.Conn), closed: make(chan struct{}), failed: make(chan struct{})}
++}
++
++func (a *acceptor) Accept() (net.Conn, error) {
++	if !a.l.listenOptions.ProxyProtocol && !a.l.listenOptions.ProxyProtocolAcceptNoHeader {
++		conn, err := a.Listener.Accept()
++		if err == nil {
++			a.tune(conn)
++		}
++		return conn, err
++	}
++	a.begin.Do(func() { go a.loop() })
++	select {
++	case conn := <-a.accepted:
++		return conn, nil
++	case <-a.failed:
++		return nil, a.err
++	}
++}
++
++// loop accepts for Accept: a header is read off a connection while others are
++// accepted, for the reason given in loopTCPIn.
++func (a *acceptor) loop() {
++	defer close(a.failed)
++	for delay := time.Duration(0); ; {
++		conn, err := a.Listener.Accept()
++		if err != nil {
++			var netErr net.Error
++			//nolint:staticcheck
++			if !errors.As(err, &netErr) || !netErr.Temporary() {
++				a.err = err
++				return
++			}
++			a.l.logger.Error(err)
++			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
++			time.Sleep(delay)
++			continue
++		}
++		delay = 0
++		a.tune(conn)
++		if peerIsLoopback(conn) {
++			go func() { a.hand(readProxyHeader(conn)) }()
++		} else {
++			a.hand(conn)
++		}
++	}
++}
++
++func (a *acceptor) hand(conn net.Conn) {
++	select {
++	case a.accepted <- conn:
++	case <-a.closed:
++		_ = conn.Close()
++	}
++}
++
++func (a *acceptor) tune(conn net.Conn) {
++	if a.l.listenOptions.TCPNotSentLowat > 0 {
++		setNotSentLowat(conn, a.l.listenOptions.TCPNotSentLowat, a.l.logger)
++	}
++}
++
++func (a *acceptor) Close() error {
++	a.end.Do(func() { close(a.closed) })
++	return a.Listener.Close()
++}
+diff --git a/common/listener/acceptor_test.go b/common/listener/acceptor_test.go
+new file mode 100644
+--- /dev/null
++++ b/common/listener/acceptor_test.go
+@@ -0,0 +1,115 @@
++package listener
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++)
++
++func listenForTransport(t *testing.T, options option.ListenOptions) net.Listener {
++	t.Helper()
++	address := netip.AddrFrom4([4]byte{127, 0, 0, 1})
++	options.Listen = (*badoption.Addr)(&address)
++	l, err := New(Options{Context: context.Background(), Logger: log.NewNOPFactory().NewLogger("test"), Listen: options}).ListenTCP()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = l.Close() })
++	return l
++}
++
++func dialAndSay(t *testing.T, l net.Listener, words string) net.Conn {
++	t.Helper()
++	c, err := net.Dial("tcp", l.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = c.Close() })
++	if _, err = io.WriteString(c, words); err != nil {
++		t.Fatal(err)
++	}
++	return c
++}
++
++// A transport that accepts its connections itself gets them from the clients of
++// a local relay, and does not wait for one that says nothing.
++func TestTransportsAcceptThroughARelay(t *testing.T) {
++	const hello = "GET / HTTP/1.1\r\n\r\n"
++	l := listenForTransport(t, option.ListenOptions{ProxyProtocol: true, ProxyProtocolAcceptNoHeader: true})
++	_ = dialAndSay(t, l, "")
++	_ = dialAndSay(t, l, string(v2HeaderFor(netip.MustParseAddr("192.0.2.7"), 4321, 443))+hello)
++	begun := time.Now()
++	accept := func() (net.Conn, string) {
++		t.Helper()
++		c, err := l.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = c.Close() })
++		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
++		words := make([]byte, len(hello))
++		if _, err = io.ReadFull(c, words); err != nil {
++			t.Fatal(err)
++		}
++		return c, string(words)
++	}
++	if c, words := accept(); c.RemoteAddr().String() != "192.0.2.7:4321" || words != hello {
++		t.Errorf("%q from %v", words, c.RemoteAddr())
++	}
++	direct := dialAndSay(t, l, hello)
++	if c, words := accept(); c.RemoteAddr().String() != direct.LocalAddr().String() || words != hello {
++		t.Errorf("without a header: %q from %v instead of %v", words, c.RemoteAddr(), direct.LocalAddr())
++	}
++	if took := time.Since(begun); took > proxyHeaderTimeout/2 {
++		t.Error("a silent connection held the others up for", took)
++	}
++}
++
++func TestClosingEndsWhatATransportWaitsFor(t *testing.T) {
++	l := listenForTransport(t, option.ListenOptions{ProxyProtocol: true})
++	first := dialAndSay(t, l, "GET / HTTP/1.1\r\n\r\n")
++	c, err := l.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	waiting := dialAndSay(t, l, "GET / HTTP/1.1\r\n\r\n") // which nobody accepts
++	time.Sleep(100 * time.Millisecond)
++	accepted := make(chan error, 1)
++	time.AfterFunc(50*time.Millisecond, func() { _ = l.Close() })
++	go func() {
++		for {
++			conn, err := l.Accept()
++			if err != nil {
++				accepted <- err
++				return
++			}
++			_ = conn.Close()
++		}
++	}()
++	select {
++	case <-accepted:
++	case <-time.After(3 * time.Second):
++		t.Fatal("Accept did not return")
++	}
++	_ = waiting.SetReadDeadline(time.Now().Add(3 * time.Second))
++	if _, err := waiting.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Error("the connection that waited:", err)
++	}
++	_ = first.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
++	if _, err := first.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Error("the connection that was accepted ended with the listener:", err)
++	}
++	if err := l.Close(); err == nil {
++		t.Error("closed twice")
++	}
++}
+diff --git a/common/listener/listener_tcp.go b/common/listener/listener_tcp.go
+--- a/common/listener/listener_tcp.go
++++ b/common/listener/listener_tcp.go
+@@ -92,12 +92,13 @@
+ 		return nil, err
+ 	}
+ 	l.logger.Info("tcp server started at ", tcpListener.Addr())
+-	l.tcpListener = tcpListener
+-	return tcpListener, err
++	accepting := newAcceptor(l, tcpListener)
++	l.tcpListener = accepting
++	return accepting, nil
+ }
+ 
+ func (l *Listener) loopTCPIn() {
+-	tcpListener := l.tcpListener
++	tcpListener := l.tcpListener.(*acceptor).Listener
+ 	var metadata adapter.InboundContext
+ 	for {
+ 		conn, err := tcpListener.Accept()
+diff --git a/common/listener/notsent_linux_test.go b/common/listener/notsent_linux_test.go
+--- a/common/listener/notsent_linux_test.go
++++ b/common/listener/notsent_linux_test.go
+@@ -97,3 +97,23 @@
+ 		t.Fatalf("TCP_NOTSENT_LOWAT %d, want 8192", v)
+ 	}
+ }
++
++// Transports accept their connections themselves, and get the same.
++func TestListener_TCPNotSentLowatForTransports(t *testing.T) {
++	for _, proxied := range []bool{false, true} {
++		l := listenForTransport(t, option.ListenOptions{TCPNotSentLowat: 16384, ProxyProtocol: proxied})
++		_ = dialAndSay(t, l, string(make([]byte, 32)))
++		conn, err := l.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if read, ok := conn.(*proxyProtoConn); ok != proxied {
++			t.Fatalf("PROXY protocol: %v, but the connection is a %T", proxied, conn)
++		} else if ok {
++			conn = read.Conn
++		}
++		if v := notSentLowatOf(t, conn); v != 16384 {
++			t.Errorf("PROXY protocol: %v: TCP_NOTSENT_LOWAT is %d, want 16384", proxied, v)
++		}
++	}
++}
+diff --git a/transport/v2ray/transport.go b/transport/v2ray/transport.go
+--- a/transport/v2ray/transport.go
++++ b/transport/v2ray/transport.go
+@@ -21,6 +21,9 @@
+ 	ClientConstructor[O any] func(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options O, tlsConfig tls.Config) (adapter.V2RayClientTransport, error)
+ )
+ 
++// GRPCServer makes the servers of the gRPC transport, if it is set.
++var GRPCServer ServerConstructor[option.V2RayGRPCOptions]
++
+ func NewServerTransport(ctx context.Context, logger logger.ContextLogger, options option.V2RayTransportOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
+ 	if options.Type == "" {
+ 		return nil, nil
+@@ -36,6 +39,9 @@
+ 		}
+ 		return NewQUICServer(ctx, logger, options.QUICOptions, tlsConfig, handler)
+ 	case C.V2RayTransportTypeGRPC:
++		if GRPCServer != nil && !options.GRPCOptions.ForceLite {
++			return GRPCServer(ctx, logger, options.GRPCOptions, tlsConfig, handler)
++		}
+ 		return NewGRPCServer(ctx, logger, options.GRPCOptions, tlsConfig, handler)
+ 	case C.V2RayTransportTypeHTTPUpgrade:
+ 		return v2rayhttpupgrade.NewServer(ctx, logger, options.HTTPUpgradeOptions, tlsConfig, handler)

@@ -40,6 +40,7 @@ var vlessTransports = map[string]struct {
 }{
 	"tcp":         {network: "tcp", stream: `{"network":"tcp"}`},
 	"httpupgrade": {network: "httpupgrade", settings: `{"path":"/up"}`, stream: `{"network":"httpupgrade","httpupgradeSettings":{"path":"/up"}}`},
+	"grpc":        {network: "grpc", settings: `{"serviceName":"gun"}`, stream: `{"network":"grpc","grpcSettings":{"serviceName":"gun"}}`},
 	"xhttp":       {network: "xhttp", settings: `{"path":"/xh","mode":"auto"}`, stream: `{"network":"xhttp","xhttpSettings":{"path":"/xh","mode":"auto"}}`},
 	"tls":         {network: "tcp", tls: true, stream: `{"network":"tcp"}`},
 	"tls vision":  {network: "tcp", tls: true, flow: "xtls-rprx-vision", stream: `{"network":"tcp"}`},
@@ -160,7 +161,7 @@ func (n vlessTestNode) remove(t *testing.T) {
 // wrapper with no Close: the removed user kept every open connection for as
 // long as they went on using it.
 func TestRemovedUsersVLESSConnectionsEnd(t *testing.T) {
-	for _, transport := range []string{"tcp", "httpupgrade", "xhttp", "tls", "tls vision"} {
+	for _, transport := range []string{"tcp", "httpupgrade", "grpc", "xhttp", "tls", "tls vision"} {
 		t.Run(transport, func(t *testing.T) {
 			n := vlessNode(t, transport, 0)
 			conn := n.dial(t, echoServer(t))
@@ -215,18 +216,20 @@ func TestVLESSSpeedLimitHoldsUploadsToo(t *testing.T) {
 			go func() { _ = tcpmeter.Serve(c) }()
 		}
 	}()
-	n := vlessNode(t, "tcp", 1)
-	for direction, move := range map[string]func(net.Conn, int) (time.Duration, error){"upload": tcpmeter.Upload, "download": tcpmeter.Download} {
-		conn := n.dial(t, ln.Addr().String())
-		watchdog := time.AfterFunc(20*time.Second, func() { conn.Close() })
-		took, err := move(conn, 256<<10)
-		watchdog.Stop()
-		conn.Close()
-		if err != nil {
-			t.Fatalf("%s: %v", direction, err)
-		}
-		if took < time.Second {
-			t.Errorf("a 256 KiB %s took %v at 1 Mbit/s: it was not limited", direction, took.Round(time.Millisecond))
+	for _, transport := range []string{"tcp", "grpc"} {
+		n := vlessNode(t, transport, 1)
+		for direction, move := range map[string]func(net.Conn, int) (time.Duration, error){"upload": tcpmeter.Upload, "download": tcpmeter.Download} {
+			conn := n.dial(t, ln.Addr().String())
+			watchdog := time.AfterFunc(20*time.Second, func() { conn.Close() })
+			took, err := move(conn, 256<<10)
+			watchdog.Stop()
+			conn.Close()
+			if err != nil {
+				t.Fatalf("%s over %s: %v", direction, transport, err)
+			}
+			if took < time.Second {
+				t.Errorf("a 256 KiB %s over %s took %v at 1 Mbit/s: it was not limited", direction, transport, took.Round(time.Millisecond))
+			}
 		}
 	}
 }

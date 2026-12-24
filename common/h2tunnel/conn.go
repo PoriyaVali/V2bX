@@ -13,6 +13,7 @@
 package h2tunnel
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -39,17 +41,20 @@ const (
 	// record for its last nine bytes, with a system call and often a packet of
 	// its own.
 	MaxData = maxFrameSize - headerLen
+	// readAhead of a connection without TLS holds the small frames that arrive
+	// together. What is larger is read past it.
+	readAhead = 1 << 10
 
 	// A client may send startWindow on a stream before it hears more, and up to
 	// maxWindow once whoever reads the stream keeps up with it.
 	startWindow = 256 << 10
-	maxWindow   = 2 << 20
+	maxWindow   = 4 << 20
 	// Over all streams it may send connWindow, which is renewed as soon as
 	// data arrives: were it renewed when data is read, a few uploads to slow
 	// servers would hold up all the others of the connection. It stops being
-	// renewed only while maxBuffered are waiting to be read.
-	connWindow  = 8 << 20
-	maxBuffered = 8 << 20
+	// renewed only while Server.MaxBuffered are waiting to be read.
+	connWindow      = 8 << 20
+	defaultBuffered = 8 << 20
 
 	// maxControl is how much a client may have us answer (pings, settings,
 	// resets) without reading any of it. It holds the answers to all that the
@@ -59,6 +64,9 @@ const (
 	// once, and tolerancePerSecond after that.
 	tolerance          = 4000
 	tolerancePerSecond = 400
+	// Every stream that was answered adds some, for the frames it ends with:
+	// another node, and a CDN, have all their users on one connection.
+	tolerancePerStream = 4
 
 	maxInt32 = 1<<31 - 1
 )
@@ -73,34 +81,44 @@ type Server struct {
 	MaxStreams int
 	// MaxHeaderBytes bounds the headers of a request, by default 16 KB.
 	MaxHeaderBytes int
+	// MaxBuffered is how much of what a connection sends may wait to be read
+	// before all of its streams have to stop, by default 8 MB.
+	MaxBuffered int64
 	// IdleTimeout ends a connection that has had no request open for as long,
 	// or that has not taken anything we send for as long. By default it is a
 	// minute; Stream.SetIdleTimeout changes it for one connection.
 	IdleTimeout time.Duration
+	// PingAfter is how long a client may be silent before it is asked whether
+	// it is still there, and PingTimeout how long it then has to say something,
+	// by default 20 seconds. Without PingAfter nobody is asked.
+	PingAfter, PingTimeout time.Duration
 }
 
 // Conn is one HTTP/2 connection.
 type Conn struct {
 	server *Server
 	net    net.Conn
+	in     io.Reader     // reads from net
 	framer *http2.Framer // for reading
 
-	mu         sync.Mutex
-	err        error // once the connection is over
-	streams    map[uint32]*Stream
-	lastID     uint32    // the highest the client has opened
-	running    int       // handlers that have not returned
-	sendWindow int64     // what the client takes yet, over all streams
-	peerWindow int64     // what it takes on a new stream
-	blocked    []*Stream // waiting for sendWindow, first come first served
-	recvWindow int64     // what the client may send yet
-	buffered   int64     // received and not read yet
-	idle       *time.Timer
-	idleFor    time.Duration
-	leaving    bool // the client will not open any more
-	closing    bool // nor may it
+	mu          sync.Mutex
+	err         error // once the connection is over
+	streams     map[uint32]*Stream
+	lastID      uint32    // the highest the client has opened
+	running     int       // handlers that have not returned
+	sendWindow  int64     // what the client takes yet, over all streams
+	peerWindow  int64     // what it takes on a new stream
+	blocked     []*Stream // waiting for sendWindow, first come first served
+	recvWindow  int64     // what the client may send yet
+	buffered    int64     // received and not read yet
+	maxBuffered int64
+	idle        *time.Timer
+	idleFor     time.Duration
+	leaving     bool // the client will not open any more
+	closing     bool // nor may it
 
 	batch     *Batch
+	plain     bool         // without TLS, whose records frames should fit
 	writers   atomic.Int32 // streams that wait for wmu
 	wmu       sync.Mutex   // held while writing to net
 	extendAt  time.Time    // when the deadline for writes is moved
@@ -110,12 +128,19 @@ type Conn struct {
 	tableSize atomic.Uint32 // of the client's header table
 
 	cmu     sync.Mutex
-	control []byte // small frames for the next write
+	control []byte   // small frames for the next write
+	endings []ending // of streams, to follow them
 	queued  atomic.Bool
 
 	allowance float64 // left of tolerance; reader only
 	allowedAt time.Time
-	scolded   uint32 // the closed stream last answered for its data; reader only
+	earned    atomic.Int64 // streams answered that have not added to it
+	spoken    atomic.Bool  // data was sent since the client's last ping
+	scolded   uint32       // the closed stream last answered for its data; reader only
+
+	heardAt  atomic.Int64 // when the client last said something, if that matters
+	pinger   *time.Timer
+	pingedAt time.Time // when it was last asked; pinger only
 
 	handlers sync.WaitGroup
 }
@@ -125,13 +150,24 @@ type Conn struct {
 // is lifted by them.
 func (s *Server) Serve(c net.Conn) {
 	conn := &Conn{
-		server: s, net: c, batch: batchBelow(c), framer: http2.NewFramer(nil, c),
+		server: s, net: c, in: c, batch: batchBelow(c),
 		streams: map[uint32]*Stream{}, sendWindow: 65535, peerWindow: 65535, recvWindow: connWindow,
 		idleFor: s.IdleTimeout, allowance: tolerance, allowedAt: time.Now(),
 	}
 	if conn.idleFor <= 0 {
 		conn.idleFor = time.Minute
 	}
+	if conn.maxBuffered = s.MaxBuffered; conn.maxBuffered <= 0 {
+		conn.maxBuffered = defaultBuffered
+	}
+	if conn.batch == nil {
+		// TLS reads a record at a time. Without it, a frame's header would be a
+		// system call of its own, and so would its content: two for every
+		// WINDOW_UPDATE, of which a download gets thousands.
+		conn.batch, conn.plain = NewBatch(c), true
+		conn.net, conn.in = conn.batch, bufio.NewReaderSize(c, readAhead)
+	}
+	conn.framer = http2.NewFramer(nil, conn.in)
 	conn.framer.SetMaxReadFrameSize(maxFrameSize)
 	conn.framer.SetReuseFrames()
 	conn.framer.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
@@ -140,6 +176,10 @@ func (s *Server) Serve(c net.Conn) {
 	conn.tableSize.Store(4096)
 	conn.mu.Lock()
 	conn.idle = time.AfterFunc(conn.idleFor, conn.expire)
+	if s.PingAfter > 0 {
+		conn.heardAt.Store(time.Now().UnixNano())
+		conn.pinger = time.AfterFunc(s.PingAfter, conn.ping)
+	}
 	conn.mu.Unlock()
 	err := conn.serve()
 	var broken http2.ConnectionError
@@ -188,7 +228,7 @@ func (c *Conn) serve() error {
 		return err
 	}
 	preface := make([]byte, len(http2.ClientPreface))
-	if _, err := io.ReadFull(c.net, preface); err != nil {
+	if _, err := io.ReadFull(c.in, preface); err != nil {
 		return err
 	}
 	if string(preface) != http2.ClientPreface {
@@ -197,6 +237,9 @@ func (c *Conn) serve() error {
 	for greeted := false; ; {
 		header, err := c.framer.ReadFrameHeader()
 		if err == nil {
+			if c.server.PingAfter > 0 {
+				c.heardAt.Store(time.Now().UnixNano())
+			}
 			if !greeted {
 				if header.Type != http2.FrameSettings || header.Flags.Has(http2.FlagSettingsAck) {
 					return http2.ConnectionError(http2.ErrCodeProtocol)
@@ -246,7 +289,8 @@ func (c *Conn) refuse(id uint32, code http2.ErrCode) error {
 // tolerate counts a frame that costs more to handle than to send.
 func (c *Conn) tolerate() error {
 	now := time.Now()
-	c.allowance = min(tolerance, c.allowance+now.Sub(c.allowedAt).Seconds()*tolerancePerSecond) - 1
+	c.allowance += now.Sub(c.allowedAt).Seconds()*tolerancePerSecond + float64(c.earned.Swap(0)*tolerancePerStream)
+	c.allowance = min(tolerance, c.allowance) - 1
 	c.allowedAt = now
 	if c.allowance < 0 {
 		return http2.ConnectionError(http2.ErrCodeEnhanceYourCalm)
@@ -281,6 +325,11 @@ func (c *Conn) handle(frame http2.Frame) error {
 	case *http2.PingFrame:
 		if !f.IsAck() {
 			c.queue(append(appendHeader(nil, len(f.Data), http2.FramePing, http2.FlagPingAck, 0), f.Data[:]...), false)
+			// gRPC clients measure the link while they download, with a ping
+			// for every round trip. Those of a client nearby are thousands.
+			if c.spoken.Swap(false) {
+				return nil
+			}
 		}
 		return c.tolerate()
 	case *http2.GoAwayFrame:
@@ -420,15 +469,17 @@ func (c *Conn) readHeaders(f *http2.MetaHeadersFrame) error {
 func (c *Conn) run(s *Stream, truncated bool) {
 	defer func() {
 		// One request must not end the program and everyone's connections.
-		if reason := recover(); reason != nil {
+		reason := recover()
+		if reason != nil {
 			log.WithField("panic", reason).Errorf("HTTP/2 request failed\n%s", debug.Stack())
 		}
-		_ = s.Close()
 		c.mu.Lock()
-		c.running--
-		c.rest()
+		kept := s.kept && reason == nil
 		c.mu.Unlock()
-		c.handlers.Done()
+		if !kept {
+			_ = s.Close()
+			s.retire()
+		}
 	}()
 	if truncated {
 		_ = s.Respond(http.StatusRequestHeaderFieldsTooLarge, nil, true)
@@ -461,6 +512,30 @@ func (c *Conn) expire() {
 }
 
 var errIdle = errors.New("http2: connection without requests")
+
+// ping is run by pinger.
+func (c *Conn) ping() {
+	heard := time.Unix(0, c.heardAt.Load())
+	if heard.Before(c.pingedAt) {
+		c.end(errSilent)
+		return
+	}
+	wait := c.server.PingAfter - time.Since(heard)
+	if wait <= 0 {
+		c.pingedAt = time.Now()
+		c.queue(append(appendHeader(nil, 8, http2.FramePing, 0, 0), make([]byte, 8)...), false)
+		if wait = c.server.PingTimeout; wait <= 0 {
+			wait = 20 * time.Second
+		}
+	}
+	c.mu.Lock()
+	if c.err == nil {
+		c.pinger.Reset(wait)
+	}
+	c.mu.Unlock()
+}
+
+var errSilent = errors.New("http2: the client no longer answers")
 
 // goAway says why the connection ends, and which requests were looked at.
 func (c *Conn) goAway(last uint32, code http2.ErrCode) {
@@ -495,6 +570,9 @@ func (c *Conn) stop(err error) {
 	}
 	c.err = err
 	c.idle.Stop()
+	if c.pinger != nil {
+		c.pinger.Stop()
+	}
 	streams := make([]*Stream, 0, len(c.streams))
 	for _, s := range c.streams {
 		streams = append(streams, s)
@@ -518,7 +596,7 @@ func (c *Conn) readData(header http2.FrameHeader) error {
 			return http2.ConnectionError(http2.ErrCodeFrameSize)
 		}
 		var length [1]byte
-		if _, err := io.ReadFull(c.net, length[:]); err != nil {
+		if _, err := io.ReadFull(c.in, length[:]); err != nil {
 			return err
 		}
 		size--
@@ -576,7 +654,7 @@ func (c *Conn) readData(header http2.FrameHeader) error {
 	var chunk *buf.Buffer
 	if size > 0 {
 		chunk = buf.NewSize(max(size, 1<<10))
-		if _, err := chunk.ReadFullFrom(c.net, size); err != nil {
+		if _, err := chunk.ReadFullFrom(c.in, size); err != nil {
 			chunk.Release()
 			return err
 		}
@@ -597,7 +675,7 @@ func (c *Conn) discard(size int) error {
 	b := buf.Get(min(size, 4<<10))
 	defer buf.Put(b)
 	for size > 0 {
-		n, err := c.net.Read(b[:min(size, len(b))])
+		n, err := c.in.Read(b[:min(size, len(b))])
 		if size -= n; err != nil && size > 0 {
 			return err
 		}
@@ -618,7 +696,7 @@ func (c *Conn) release(size int) []byte {
 // renew lets the client go on sending on the connection. The caller holds mu.
 func (c *Conn) renew(frames []byte) []byte {
 	due := connWindow - c.recvWindow
-	if due < connWindow/4 || c.buffered >= maxBuffered {
+	if due < connWindow/4 || c.buffered >= c.maxBuffered {
 		return frames
 	}
 	c.recvWindow += due
@@ -633,11 +711,33 @@ func (c *Conn) queue(frames []byte, wait bool) {
 		return
 	}
 	c.cmu.Lock()
-	full := len(c.control)+len(frames) > maxControl
-	if !full {
-		c.control = append(c.control, frames...)
-		c.queued.Store(true)
+	c.control = append(c.control, frames...)
+	c.sendQueued(wait)
+}
+
+// ending is how a stream that was closed ends for its client.
+type ending struct {
+	stream *Stream
+	reset  bool // the client was not finished
+}
+
+const endingLen = 64 // about what one takes, of maxControl
+
+// conclude tells the end of a stream as queue does, without waiting.
+func (c *Conn) conclude(e ending) {
+	c.cmu.Lock()
+	c.endings = append(c.endings, e)
+	c.sendQueued(false)
+}
+
+// sendQueued sees to it that what was queued is sent. The caller holds cmu,
+// which it releases.
+func (c *Conn) sendQueued(wait bool) {
+	full := len(c.control)+endingLen*len(c.endings) > maxControl
+	if full {
+		c.control, c.endings = nil, nil
 	}
+	c.queued.Store(!full)
 	c.cmu.Unlock()
 	if full {
 		// net.Close would wait for the client as well.
@@ -665,13 +765,21 @@ func (c *Conn) unlockWrite() {
 		var err error
 		if c.queued.Load() {
 			c.cmu.Lock()
-			frames := c.control
-			c.control = c.spare[:0]
+			control, endings := c.control, c.endings
+			c.control, c.endings = c.spare[:0], nil
 			c.queued.Store(false)
 			c.cmu.Unlock()
+			frames := control
+			if len(endings) > 0 {
+				frames = make([]byte, 0, endingLen*len(endings)+len(control))
+				for _, e := range endings {
+					frames = e.append(frames)
+				}
+				frames = append(frames, control...) // among it answers to what came too late
+			}
 			c.batch.expect(c.writers.Load() > 0)
 			err = c.write(frames)
-			if c.spare = frames; cap(frames) > 4<<10 {
+			if c.spare = control; cap(control) > 4<<10 {
 				c.spare = nil
 			}
 		}
@@ -686,6 +794,58 @@ func (c *Conn) unlockWrite() {
 		if !c.queued.Load() || !c.wmu.TryLock() {
 			return
 		}
+	}
+}
+
+// append adds the frames that tell the end to b. The caller holds wmu.
+func (e ending) append(b []byte) []byte {
+	s := e.stream
+	if s.ended {
+		return b
+	}
+	if s.answered {
+		b = s.conn.headers(b, s.id, 0, true, s.trailer)
+	} else {
+		b = s.conn.headers(b, s.id, s.status, true, s.header, s.trailer)
+	}
+	s.answered, s.ended = true, true
+	if e.reset {
+		// The answer is complete, the rest of the question is not needed.
+		b = appendUint32Frame(b, http2.FrameRSTStream, s.id, uint32(http2.ErrCodeNo))
+	}
+	return b
+}
+
+// headers appends to b a HEADERS frame, and what continues it. It begins an
+// answer, or with status 0 it ends one. The caller holds wmu and sends it: what
+// the client can read afterwards depends on it.
+func (c *Conn) headers(b []byte, id uint32, status int, end bool, fields ...[]hpack.HeaderField) []byte {
+	c.block.Reset()
+	c.encoder.SetMaxDynamicTableSizeLimit(c.tableSize.Load())
+	if status != 0 {
+		_ = c.encoder.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)})
+	}
+	for _, some := range fields {
+		for _, field := range some {
+			_ = c.encoder.WriteField(field)
+		}
+	}
+	block := c.block.Bytes()
+	var flags http2.Flags
+	if end {
+		flags = http2.FlagHeadersEndStream
+	}
+	b, kind := slices.Grow(b, headerLen+len(block)), http2.FrameHeaders
+	for {
+		part := block[:min(len(block), maxFrameSize)]
+		if block = block[len(part):]; len(block) == 0 {
+			flags |= http2.FlagHeadersEndHeaders
+		}
+		b = append(appendHeader(b, len(part), kind, flags, id), part...)
+		if len(block) == 0 {
+			return b
+		}
+		kind, flags = http2.FrameContinuation, 0
 	}
 }
 

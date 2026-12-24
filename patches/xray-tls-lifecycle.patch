@@ -3134,3 +3134,170 @@ diff --git a/proxy/shadowsocks_2022/inbound.go b/proxy/shadowsocks_2022/inbound.
  	_, err := buffer.WriteTo(c)
  	return err
  }
+diff --git a/transport/internet/grpc/hub.go b/transport/internet/grpc/hub.go
+--- a/transport/internet/grpc/hub.go
++++ b/transport/internet/grpc/hub.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"context"
++	gotls "crypto/tls"
+ 	"time"
+ 
+ 	goreality "github.com/xtls/reality"
+@@ -17,6 +18,26 @@
+ 	"google.golang.org/grpc/keepalive"
+ )
+ 
++// Server serves the calls of a listener.
++type Server interface {
++	Serve(net.Listener) error
++	Stop()
++}
++
++// ServerOptions are what a Server is made from.
++type ServerOptions struct {
++	// Paths are the calls Tun and TunMulti.
++	Paths []string
++	// TLS is nil without TLS, and with REALITY, which the listener does.
++	TLS                  *gotls.Config
++	Keepalive            keepalive.ServerParameters
++	TrustedXForwardedFor []string
++	Handler              internet.ConnHandler
++}
++
++// NewServer makes the servers in place of google.golang.org/grpc, if it is set.
++var NewServer func(ServerOptions) Server
++
+ type Listener struct {
+ 	encoding.UnimplementedGRPCServiceServer
+ 	ctx                  context.Context
+@@ -25,7 +46,7 @@
+ 	config               *Config
+ 	trustedXForwardedFor []string
+ 
+-	s *grpc.Server
++	s Server
+ }
+ 
+ func (l Listener) Tun(server encoding.GRPCService_TunServer) error {
+@@ -79,62 +100,75 @@
+ 		listener.trustedXForwardedFor = settings.SocketSettings.TrustedXForwardedFor
+ 	}
+ 
+-	config := tls.ConfigFromStreamSettings(settings)
+-
+-	var options []grpc.ServerOption
+-	var s *grpc.Server
+-	if config != nil {
+-		// gRPC server may silently ignore TLS errors
+-		options = append(options, grpc.Creds(credentials.NewTLS(config.GetTLSConfig(tls.WithNextProto("h2")))))
+-	}
+-	if grpcSettings.IdleTimeout > 0 || grpcSettings.HealthCheckTimeout > 0 {
+-		options = append(options, grpc.KeepaliveParams(keepalive.ServerParameters{
++	serverOptions := ServerOptions{
++		Paths: []string{
++			"/" + grpcSettings.getServiceName() + "/" + grpcSettings.getTunStreamName(),
++			"/" + grpcSettings.getServiceName() + "/" + grpcSettings.getTunMultiStreamName(),
++		},
++		Keepalive: keepalive.ServerParameters{
+ 			Time:    time.Second * time.Duration(grpcSettings.IdleTimeout),
+ 			Timeout: time.Second * time.Duration(grpcSettings.HealthCheckTimeout),
+-		}))
++		},
++		TrustedXForwardedFor: listener.trustedXForwardedFor,
++		Handler:              handler,
++	}
++	if config := tls.ConfigFromStreamSettings(settings); config != nil {
++		serverOptions.TLS = config.GetTLSConfig(tls.WithNextProto("h2"))
++	}
++	if NewServer != nil {
++		listener.s = NewServer(serverOptions)
++	} else {
++		var options []grpc.ServerOption
++		if serverOptions.TLS != nil {
++			// gRPC server may silently ignore TLS errors
++			options = append(options, grpc.Creds(credentials.NewTLS(serverOptions.TLS)))
++		}
++		if grpcSettings.IdleTimeout > 0 || grpcSettings.HealthCheckTimeout > 0 {
++			options = append(options, grpc.KeepaliveParams(serverOptions.Keepalive))
++		}
++		s := grpc.NewServer(options...)
++		encoding.RegisterGRPCServiceServerX(s, listener, grpcSettings.getServiceName(), grpcSettings.getTunStreamName(), grpcSettings.getTunMultiStreamName())
++		listener.s = s
+ 	}
+-
+-	s = grpc.NewServer(options...)
+-	listener.s = s
+ 
+ 	if settings.SocketSettings != nil && settings.SocketSettings.AcceptProxyProtocol {
+ 		errors.LogWarning(ctx, "accepting PROXY protocol")
+ 	}
+ 
+-	go func() {
+-		var streamListener net.Listener
+-		var err error
+-		if port == net.Port(0) { // unix
+-			streamListener, err = internet.ListenSystem(ctx, &net.UnixAddr{
+-				Name: address.Domain(),
+-				Net:  "unix",
+-			}, settings.SocketSettings)
+-			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to listen on ", address)
+-				return
+-			}
+-		} else { // tcp
+-			streamListener, err = internet.ListenSystem(ctx, &net.TCPAddr{
+-				IP:   address.IP(),
+-				Port: int(port),
+-			}, settings.SocketSettings)
+-			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to listen on ", address, ":", port)
+-				return
+-			}
+-		}
++	// Before returning: whoever starts a node is to hear that its port is taken.
++	var streamListener net.Listener
++	var err error
++	if port == net.Port(0) { // unix
++		streamListener, err = internet.ListenSystem(ctx, &net.UnixAddr{
++			Name: address.Domain(),
++			Net:  "unix",
++		}, settings.SocketSettings)
++	} else { // tcp
++		streamListener, err = internet.ListenSystem(ctx, &net.TCPAddr{
++			IP:   address.IP(),
++			Port: int(port),
++		}, settings.SocketSettings)
++	}
++	if err != nil {
++		return nil, errors.New("failed to listen for gRPC on ", address, ":", port).Base(err)
++	}
+ 
+-		if settings.TcpmaskManager != nil {
+-			streamListener, _ = settings.TcpmaskManager.WrapListener(streamListener)
+-		}
++	if settings.TcpmaskManager != nil {
++		streamListener, _ = settings.TcpmaskManager.WrapListener(streamListener)
++	}
+ 
+-		errors.LogDebug(ctx, "gRPC listen for service name `"+grpcSettings.getServiceName()+"` tun `"+grpcSettings.getTunStreamName()+"` multi tun `"+grpcSettings.getTunMultiStreamName()+"`")
+-		encoding.RegisterGRPCServiceServerX(s, listener, grpcSettings.getServiceName(), grpcSettings.getTunStreamName(), grpcSettings.getTunMultiStreamName())
++	errors.LogDebug(ctx, "gRPC listen for service name `"+grpcSettings.getServiceName()+"` tun `"+grpcSettings.getTunStreamName()+"` multi tun `"+grpcSettings.getTunMultiStreamName()+"`")
+ 
+-		if config := reality.ConfigFromStreamSettings(settings); config != nil {
+-			streamListener = goreality.NewListener(streamListener, config.GetREALITYConfig())
++	if config := reality.ConfigFromStreamSettings(settings); config != nil {
++		if s, ok := listener.s.(interface {
++			BelowREALITY(net.Listener) net.Listener
++		}); ok {
++			streamListener = s.BelowREALITY(streamListener)
+ 		}
+-		if err = s.Serve(streamListener); err != nil {
++		streamListener = goreality.NewListener(streamListener, config.GetREALITYConfig())
++	}
++	go func() {
++		if err := listener.s.Serve(streamListener); err != nil {
+ 			errors.LogInfoInner(ctx, err, "Listener for gRPC ended")
+ 		}
+ 	}()

@@ -119,7 +119,7 @@ type DefaultDispatcher struct {
 	// connections it accepts, so xray's own sockopt settings cannot do it.
 	NotSentLowat sync.Map
 	// notSentLowatSet counts connections whose socket got it. Connections
-	// whose transport hides the socket (websocket, gRPC) are not counted.
+	// whose transport hides the socket (websocket) are not counted.
 	notSentLowatSet atomic.Int64
 }
 

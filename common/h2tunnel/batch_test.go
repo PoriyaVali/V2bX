@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,6 +165,11 @@ func TestBatchFollowsTheClient(t *testing.T) {
 
 // Streams that wait for each other to write do so in one go.
 func TestFramesOfWaitingStreamsLeaveTogether(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { framesOfWaitingStreams(t, onItself) })
+	t.Run("in records", func(t *testing.T) { framesOfWaitingStreams(t, inRecords) })
+}
+
+func framesOfWaitingStreams(t *testing.T, wrap func(net.Conn) net.Conn) {
 	streams, done := make(chan *Stream, 4), make(chan struct{})
 	defer close(done)
 	r := &recorder{}
@@ -171,7 +177,7 @@ func TestFramesOfWaitingStreamsLeaveTogether(t *testing.T) {
 		_ = s.Respond(http.StatusOK, nil, false)
 		streams <- s
 		<-done
-	}}, func(c net.Conn) net.Conn { r.Conn = c; return NewBatch(r) }))
+	}}, func(c net.Conn) net.Conn { r.Conn = c; return wrap(r) }))
 	var open []*Stream
 	for id := range uint32(4) {
 		c.open(2*id+1, false)
@@ -216,6 +222,11 @@ func TestFramesOfWaitingStreamsLeaveTogether(t *testing.T) {
 // A large write is several frames and one system call, once the client has
 // shown that it keeps up.
 func TestLargeWritesAreOneSystemCall(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { largeWrite(t, onItself) })
+	t.Run("in records", func(t *testing.T) { largeWrite(t, inRecords) })
+}
+
+func largeWrite(t *testing.T, wrap func(net.Conn) net.Conn) {
 	r := &recorder{}
 	left, right := net.Pipe()
 	defer left.Close()
@@ -226,17 +237,112 @@ func TestLargeWritesAreOneSystemCall(t *testing.T) {
 			_ = s.Respond(http.StatusOK, nil, false)
 			s.conn.batch.burst.Store(maxBurst)
 			r.take()
-			_, _ = s.Write(make([]byte, 65535))
+			_, _ = s.WriteParts(make([]byte, 10), make([]byte, 65535))
 			written <- len(r.take())
-		}}).Serve(NewBatch(r))
+		}}).Serve(wrap(r))
 	}()
 	go func() { _, _ = io.Copy(io.Discard, left) }()
 	_, _ = io.WriteString(left, http2.ClientPreface)
 	c := &client{t: t, Conn: left, Framer: http2.NewFramer(left, nil)}
 	c.encoder = newEncoder(c)
 	c.do(c.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 20}))
+	c.do(c.WriteWindowUpdate(0, 1<<20))
 	c.open(1, false)
 	if count := <-written; count != 1 {
 		t.Errorf("64 KB took %d writes", count)
 	}
 }
+
+// reads is a connection that counts them.
+type reads struct {
+	net.Conn
+	count atomic.Int32
+}
+
+func (r *reads) Read(p []byte) (int, error) { r.count.Add(1); return r.Conn.Read(p) }
+
+// A download is answered with thousands of small frames. Without TLS, which
+// reads a record at a time, each took two system calls.
+func TestSmallFramesAreReadTogether(t *testing.T) {
+	var conn *reads
+	c := dial(t, serve(t, &Server{Handle: echo}, func(c net.Conn) net.Conn { conn = &reads{Conn: c}; return conn }))
+	c.open(1, false)
+	if status := c.status(1); status != "200" {
+		t.Fatal(status)
+	}
+	before := conn.count.Load()
+	var frames []byte
+	for range 50 {
+		frames = appendUint32Frame(frames, http2.FrameWindowUpdate, 0, 1)
+	}
+	frames = append(appendHeader(frames, 4, http2.FrameData, 0, 1), "done"...)
+	c.must(c.Conn.Write(frames))
+	c.next("DATA", func(f http2.Frame) bool { _, ok := f.(*http2.DataFrame); return ok })
+	if count := conn.count.Load() - before; count > 5 {
+		t.Errorf("51 frames that arrived together took %d reads", count)
+	}
+}
+
+// REALITY passes a stranger on to the site it hides behind, over the connection
+// below, and ends one direction after the other.
+func TestStrangersReachTheCoverSite(t *testing.T) {
+	pair := func() (*net.TCPConn, *net.TCPConn) {
+		t.Helper()
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		a, err := net.Dial("tcp", l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := l.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+		return a.(*net.TCPConn), b.(*net.TCPConn)
+	}
+	for name, wrap := range map[string]func(net.Conn) net.Conn{
+		"directly":               func(c net.Conn) net.Conn { return c },
+		"behind a load balancer": func(c net.Conn) net.Conn { return proxied{c} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, accepted := pair()
+			node, site := pair()
+			b := NewBatch(wrap(accepted))
+			if b.NetConn() == nil {
+				t.Error("no connection below")
+			}
+			go func() {
+				_, _ = io.Copy(node, b)
+				_ = node.CloseWrite()
+			}()
+			go func() {
+				_, _ = io.Copy(b, node)
+				_ = b.CloseWrite()
+			}()
+			question, answer := bytes.Repeat([]byte("question"), 100000), bytes.Repeat([]byte("answer"), 100000)
+			go func() {
+				_, _ = client.Write(question)
+				_ = client.CloseWrite()
+			}()
+			if got, err := io.ReadAll(site); err != nil || !bytes.Equal(got, question) {
+				t.Errorf("the site was asked %d bytes, %v", len(got), err)
+			}
+			go func() { // after the client has said its last word
+				_, _ = site.Write(answer)
+				_ = site.Close()
+			}()
+			if got, err := io.ReadAll(client); err != nil || !bytes.Equal(got, answer) {
+				t.Errorf("the client was told %d bytes, %v", len(got), err)
+			}
+		})
+	}
+}
+
+// proxied is a connection whose first bytes said who it is from.
+type proxied struct{ net.Conn }
+
+func (p proxied) Raw() net.Conn { return p.Conn }

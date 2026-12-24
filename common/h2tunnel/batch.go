@@ -1,6 +1,7 @@
 package h2tunnel
 
 import (
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -13,7 +14,7 @@ import (
 //
 // That is as much as the client has been taking within a millisecond or two.
 // Any more would keep its other streams waiting behind, and on a slow link one
-// record is a lot already.
+// record is a lot already. A connection without TLS has a Batch for that alone.
 type Batch struct {
 	net.Conn
 
@@ -27,9 +28,11 @@ type Batch struct {
 }
 
 const (
-	maxBurst = 64 << 10
+	// maxBurst is what comes out of a buffer of 64 KB, with what a protocol
+	// puts around it.
+	maxBurst = 66 << 10
 	// batchSize has room for a burst in its frames and records.
-	batchSize = maxBurst + 2<<10
+	batchSize = maxBurst + 1<<10
 
 	slowWrite = 2 * time.Millisecond
 	// quickWrites double the burst. On a link that is busy every other write
@@ -45,6 +48,9 @@ func NewBatch(c net.Conn) *Batch {
 	b.burst.Store(MaxData)
 	return b
 }
+
+// NetConn is the connection below, as it is of a tls.Conn.
+func (b *Batch) NetConn() net.Conn { return b.Conn }
 
 // batchBelow is the Batch that c runs on, or one that holds nothing.
 func batchBelow(c net.Conn) *Batch {
@@ -101,6 +107,33 @@ func (b *Batch) Write(p []byte) (int, error) {
 	}
 	return len(p), b.send()
 }
+
+// CloseWrite, ReadFrom and WriteTo are for REALITY, which passes strangers on to
+// the site that it hides behind: it ends one direction at a time, and leaves it
+// to the kernel to move the data if both connections let it.
+
+func (b *Batch) CloseWrite() error {
+	if err := b.flush(); err != nil {
+		return err
+	}
+	c := b.Conn
+	if proxied, ok := c.(interface{ Raw() net.Conn }); ok { // said who it is from
+		c = proxied.Raw()
+	}
+	if c, ok := c.(interface{ CloseWrite() error }); ok {
+		return c.CloseWrite()
+	}
+	return b.Conn.Close()
+}
+
+func (b *Batch) ReadFrom(r io.Reader) (int64, error) {
+	if err := b.flush(); err != nil {
+		return 0, err
+	}
+	return io.Copy(b.Conn, r)
+}
+
+func (b *Batch) WriteTo(w io.Writer) (int64, error) { return io.Copy(w, b.Conn) }
 
 func (b *Batch) flush() error {
 	if b == nil {

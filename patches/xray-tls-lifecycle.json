@@ -6,7 +6,7 @@
   "module_sum": "h1:Nf3LbPxI8F7SXIR93DuZfvn5pUz1fjF8R31bEN4t3xU=",
   "go_mod_sum": "h1:obbr2WDmr/cpQ/YLe1k0HTULnFXCO0rTWIeSrHoFk3o=",
   "patch": "xray-tls-lifecycle.patch",
-  "patch_sha256": "199f060432aefa224ec9006abe43b1bd13dfbb2f712e4fe28d38365a14077007",
+  "patch_sha256": "ca55c634e995fb033000cc475ebde4ccafbc56d7f42e900250bf62d05be545a1",
   "files": [
     {
       "path": "transport/internet/tls/config.go",
@@ -152,6 +152,11 @@
       "path": "proxy/shadowsocks_2022/inbound.go",
       "base_sha256": "e9cf94394b1ae188b157dc77ac277e3e7a0259ab73a13735baeff0c197a53c26",
       "patched_sha256": "33d99dba1432fe283f2d793ce9483ecdfdefbd7fcd068f7fddcf9e745cf7a7fa"
+    },
+    {
+      "path": "transport/internet/grpc/hub.go",
+      "base_sha256": "34cd35306263b715e12a92a5bbbd16969d2ecac1cafe21db648565db83379d3f",
+      "patched_sha256": "8934daaacac4dba842ca344fe867de332f1036dc041e457c47f323fc126c0888"
     }
   ]
 }

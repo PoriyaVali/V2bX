@@ -164,3 +164,15 @@ passes through a buffer of its own that nobody returned to the pool
 (`natPacketConn` in `proxy/shadowsocks_2022/inbound.go` did the same), which
 halves the CPU time of a datagram. `links_test.go` covers all of it, and in V2bX
 `TestXray_Shadowsocks2022ConnectionsAreForgotten` does so through a node.
+
+## Another server for the gRPC transport
+
+`transport/internet/grpc/hub.go` has a variable `NewServer`. V2bX sets it to serve
+gRPC nodes with `common/grpctunnel` instead of google.golang.org/grpc
+(`core/xray/grpc.go`). A server that has `BelowREALITY` gets to wrap the
+connections that REALITY runs on. Unset, the listener makes the same server as
+before.
+
+It also listens before `Listen` returns. It did so in a goroutine and wrote what
+went wrong to the log, so a gRPC node whose port was taken counted as started
+and served nobody (`TestAGRPCNodeNeedsItsPort` in V2bX).

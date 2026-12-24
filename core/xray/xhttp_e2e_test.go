@@ -44,6 +44,8 @@ import (
 const xhttpTestHost = "xhttp.test"
 
 type xhttpTestNode struct {
+	x        *Xray
+	tag      string
 	port     int
 	echo     string
 	security int
@@ -69,8 +71,15 @@ func xhttpNode(t *testing.T, security int, networkSettings string) xhttpTestNode
 // network_settings instead of failing the test.
 func startXHTTPNode(t *testing.T, security int, networkSettings string) (xhttpTestNode, error) {
 	t.Helper()
+	return startVLESSNode(t, "xhttp", security, networkSettings, nil)
+}
+
+// startVLESSNode is startXHTTPNode for any network. edit may change what the
+// panel and the node's own configuration say.
+func startVLESSNode(t *testing.T, network string, security int, networkSettings string, edit func(*panel.VAllssNode, *conf.Options)) (xhttpTestNode, error) {
+	t.Helper()
 	limiter.Init()
-	tag := fmt.Sprintf("e2e-xhttp-%d", security)
+	tag := fmt.Sprintf("e2e-%s-%d", network, security)
 	users := []panel.UserInfo{{Id: 1, Uuid: e2eUUID}}
 	limiter.AddLimiter(tag, &conf.LimitConfig{}, users, map[int]int{})
 	t.Cleanup(func() { limiter.DeleteLimiter(tag) })
@@ -85,8 +94,8 @@ func startXHTTPNode(t *testing.T, security int, networkSettings string) (xhttpTe
 	}
 	t.Cleanup(func() { _ = x.Close() })
 
-	n := xhttpTestNode{port: freePort(t), echo: echoServer(t), security: security}
-	v := &panel.VAllssNode{Network: "xhttp", NetworkSettings: json.RawMessage(networkSettings), Tls: security}
+	n := xhttpTestNode{x: x, tag: tag, port: freePort(t), echo: echoServer(t), security: security}
+	v := &panel.VAllssNode{Network: network, NetworkSettings: json.RawMessage(networkSettings), Tls: security}
 	v.ServerPort = n.port
 	opts := &conf.Options{ListenIP: "127.0.0.1", XrayOptions: conf.NewXrayOptions()}
 	opts.XrayOptions.DisableSniffing = true
@@ -110,6 +119,9 @@ func startXHTTPNode(t *testing.T, security int, networkSettings string) (xhttpTe
 		certFile, keyFile, sum := xhttpCertificate(t)
 		n.certSHA256 = sum
 		opts.CertConfig = &conf.CertConfig{CertMode: "file", CertDomain: xhttpTestHost, CertFile: certFile, KeyFile: keyFile}
+	}
+	if edit != nil {
+		edit(v, opts)
 	}
 	info := &panel.NodeInfo{Type: "vless", Security: security, VAllss: v, Common: &v.CommonNode}
 	if err := x.AddNode(tag, info, opts); err != nil {
@@ -186,7 +198,14 @@ func echoThrough(conn net.Conn) error {
 // xhttpSettings is what the link's path, host, mode and extra parameters give.
 func xrayXHTTP(t *testing.T, n xhttpTestNode, xhttpSettings string) error {
 	t.Helper()
-	var security string
+	return throughXray(t, n, `"network":"xhttp","xhttpSettings":`+xhttpSettings, echoThrough)
+}
+
+// throughXray does something over a connection to the echo server that an Xray
+// client opens through the node.
+func throughXray(t *testing.T, n xhttpTestNode, stream string, do func(net.Conn) error) error {
+	t.Helper()
+	security := `"security":"none"`
 	switch n.security {
 	case panel.Reality:
 		security = fmt.Sprintf(`"security":"reality","realitySettings":{"serverName":%q,"fingerprint":"chrome","password":%q,"shortId":%q,"spiderX":"/"}`,
@@ -195,8 +214,8 @@ func xrayXHTTP(t *testing.T, n xhttpTestNode, xhttpSettings string) error {
 		security = fmt.Sprintf(`"security":"tls","tlsSettings":{"serverName":%q,"fingerprint":"chrome","pinnedPeerCertSha256":%q}`,
 			xhttpTestHost, n.certSHA256)
 	}
-	raw := fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none"}]}]},"streamSettings":{"network":"xhttp",%s,"xhttpSettings":%s}}]}`,
-		n.port, e2eUUID, security, xhttpSettings)
+	raw := fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none"}]}]},"streamSettings":{%s,%s}}]}`,
+		n.port, e2eUUID, stream, security)
 	var cfg coreConf.Config
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return fmt.Errorf("client config: %w", err)
@@ -222,16 +241,23 @@ func xrayXHTTP(t *testing.T, n xhttpTestNode, xhttpSettings string) error {
 		return err
 	}
 	defer conn.Close()
-	return echoThrough(conn)
+	return do(conn)
 }
 
 // mihomoXHTTP dials the node as a mihomo-based client does from a Clash Meta
 // profile: xhttpOpts is the profile's xhttp-opts, read by mihomo itself.
 func mihomoXHTTP(t *testing.T, n xhttpTestNode, xhttpOpts map[string]any) error {
 	t.Helper()
+	return throughMihomo(t, n, "xhttp", xhttpOpts)
+}
+
+// throughMihomo has testdata/mihomoclient do what it is told with the node's
+// proxy.
+func throughMihomo(t *testing.T, n xhttpTestNode, network string, networkOpts map[string]any, what ...string) error {
+	t.Helper()
 	proxy := map[string]any{
-		"name": "xhttp", "type": "vless", "server": "127.0.0.1", "port": n.port, "uuid": e2eUUID,
-		"tls": true, "client-fingerprint": "chrome", "network": "xhttp", "xhttp-opts": xhttpOpts,
+		"name": network, "type": "vless", "server": "127.0.0.1", "port": n.port, "uuid": e2eUUID,
+		"tls": n.security != panel.None, "client-fingerprint": "chrome", "network": network, network + "-opts": networkOpts,
 	}
 	switch n.security {
 	case panel.Reality:
@@ -248,7 +274,7 @@ func mihomoXHTTP(t *testing.T, n xhttpTestNode, xhttpOpts map[string]any) error 
 	if err := os.WriteFile(profile, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(mihomoClient(t), profile, n.echo).CombinedOutput()
+	out, err := exec.Command(mihomoClient(t), append([]string{profile, n.echo}, what...)...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}
