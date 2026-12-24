@@ -4,8 +4,9 @@ package certmanager
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -169,9 +170,14 @@ func generateSelf(domain, certPath, keyPath string) error {
 	if domain == "" || certPath == "" || keyPath == "" {
 		return fmt.Errorf("self certificate requires a domain and certificate/key paths")
 	}
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	// ECDSA, as for ACME: see keyType.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return fmt.Errorf("generate key: %w", err)
+	}
+	keyPEM, err := EncodePrivate(key)
+	if err != nil {
+		return err
 	}
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, serialLimit)
@@ -181,7 +187,7 @@ func generateSelf(domain, certPath, keyPath string) error {
 	tmpl := &x509.Certificate{
 		Version: 3, SerialNumber: serial, Subject: pkix.Name{CommonName: domain},
 		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		NotBefore:             time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(30, 0, 0),
 	}
@@ -197,6 +203,6 @@ func generateSelf(domain, certPath, keyPath string) error {
 	l := &Lego{config: &conf.CertConfig{CertDomain: domain, CertFile: certPath, KeyFile: keyPath}}
 	return l.writeCert(&certificate.Resource{
 		Certificate: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		PrivateKey:  pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
+		PrivateKey:  []byte(keyPEM),
 	})
 }

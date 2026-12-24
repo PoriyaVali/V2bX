@@ -63,6 +63,14 @@ func NewLegoWithIssuer(config *conf.CertConfig, issuer CertificateIssuer) (*Lego
 // (acme_directory_e2e.go), so issuance and renewal can be tested for real.
 var acmeDirectory = func() string { return lego.LEDirectoryProduction }
 
+// keyType is the kind of key a certificate is requested for. The server signs
+// each TLS and QUIC handshake with it: with RSA 2048 that is 1 ms of CPU, more
+// than everything else a new connection needs, with P-256 0.03 ms. It makes a
+// shorter chain too, which over QUIC has to fit in three packets until the
+// client has answered. Web servers' own ACME clients ask for it by default. A
+// certificate that is already there stays until it is due.
+const keyType = certcrypto.EC256
+
 // HTTP-01 owns port 80 and DNS providers consume process environment values.
 // Serialize ACME operations so different nodes cannot mix DNS credentials,
 // overwrite account files or compete for the challenge listener.
@@ -131,7 +139,7 @@ func (l *Lego) initClient() error {
 	}
 	c := lego.NewConfig(user)
 	c.CADirURL = acmeDirectory()
-	c.Certificate.KeyType = certcrypto.RSA2048
+	c.Certificate.KeyType = keyType
 	l.client, err = lego.NewClient(c)
 	if err != nil {
 		return err

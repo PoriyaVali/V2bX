@@ -176,6 +176,9 @@ func TestACME_IssuesAtStartAndDoesNotRenewEarly(t *testing.T) {
 	addr := net.JoinHostPort("127.0.0.1", fmt.Sprint(port))
 	first := awaitServed(t, ctx, addr, acmeHost, ca.roots)
 	t.Logf("TCP: %s", describeLeaf(first))
+	if first.PublicKeyAlgorithm != x509.ECDSA {
+		t.Errorf("the certificate was requested for a key of the kind %s", first.PublicKeyAlgorithm)
+	}
 	q, err := servedQUIC(ctx, addr, acmeHost, ca.roots)
 	if err != nil || q.SerialNumber.Cmp(first.SerialNumber) != 0 {
 		t.Fatalf("QUIC does not serve the issued certificate: %v", err)
