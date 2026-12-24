@@ -31,6 +31,10 @@ func (s *serverSession[U]) handleMessage(data []byte) error {
 }
 
 func (s *serverSession[U]) handleUDPMessage(message *udpMessage) error {
+	message = s.pieces.join(message)
+	if message == nil {
+		return nil
+	}
 	s.udpAccess.RLock()
 	udpConn, loaded := s.udpConnMap[message.sessionID]
 	s.udpAccess.RUnlock()

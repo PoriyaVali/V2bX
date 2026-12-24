@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/quic-go"
 	qtls "github.com/sagernet/sing-quic"
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
+	"github.com/sagernet/sing-quic/internal/datagram"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/canceler"
@@ -79,7 +80,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 	quicConfig := &quic.Config{
 		DisablePathMTUDiscovery:        !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
 		EnableDatagrams:                !options.UDPDisabled,
-		MaxIncomingStreams:             1 << 60,
+		MaxIncomingStreams:             DefaultMaxIncomingStreams,
 		InitialStreamReceiveWindow:     DefaultStreamReceiveWindow,
 		MaxStreamReceiveWindow:         DefaultStreamReceiveWindow,
 		InitialConnectionReceiveWindow: DefaultConnReceiveWindow,
@@ -197,6 +198,7 @@ func (s *Service[U]) loopConnections(listener qtls.Listener) {
 			quicConn:   connection,
 			connDone:   make(chan struct{}),
 			udpConnMap: make(map[uint32]*udpPacketConn),
+			path:       datagram.NewPath(connection),
 		}
 		s.sessions.Store(session, struct{}{})
 		go func() {
@@ -225,6 +227,8 @@ type serverSession[U comparable] struct {
 	udpAccess     sync.RWMutex
 	udpConnMap    map[uint32]*udpPacketConn
 	udpSessionID  uint32
+	path          *datagram.Path
+	pieces        udpPieces
 }
 
 func (s *serverSession[U]) handleConnection() {
@@ -268,7 +272,7 @@ func (s *serverSession[U]) handleConnection() {
 		s.closeWithError0(ErrorCodeAuthError, errUserRemoved)
 		return
 	}
-	s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(uint64(math.Min(float64(s.sendBPS), float64(clientHello.RecvBPS))), s.brutalDebug, s.logger))
+	s.path.SetCongestionControl(hyCC.NewBrutalSender(uint64(math.Min(float64(s.sendBPS), float64(clientHello.RecvBPS))), s.brutalDebug, s.logger))
 	if !s.udpDisabled {
 		go s.loopMessages()
 	}
@@ -308,7 +312,7 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 			})
 		}
 		var sessionID uint32
-		udpConn := newUDPPacketConn(ctx, s.quicConn, func() {
+		udpConn := newUDPPacketConn(ctx, s.quicConn, s.path, func() {
 			stream.CancelRead(0)
 			stream.Close()
 			s.udpAccess.Lock()

@@ -20,6 +20,7 @@ import (
 	"github.com/sagernet/sing-quic/hysteria"
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/sagernet/sing-quic/hysteria2/internal/protocol"
+	"github.com/sagernet/sing-quic/internal/datagram"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -261,14 +262,15 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	if actualTx == 0 || actualTx > c.sendBPS {
 		actualTx = c.sendBPS
 	}
+	path := datagram.NewPath(quicConn)
 	if !authResponse.RxAuto && actualTx > 0 {
-		quicConn.SetCongestionControl(hyCC.NewBrutalSender(actualTx, c.brutalDebug, c.logger))
+		path.SetCongestionControl(hyCC.NewBrutalSender(actualTx, c.brutalDebug, c.logger))
 	} else {
 		timeFunc := ntp.TimeFuncFromContext(c.ctx)
 		if timeFunc == nil {
 			timeFunc = time.Now
 		}
-		quicConn.SetCongestionControl(congestion_meta2.NewBbrSender(
+		path.SetCongestionControl(congestion_meta2.NewBbrSender(
 			congestion_meta2.DefaultClock{TimeFunc: timeFunc},
 			congestion.ByteCount(quicConn.Config().InitialPacketSize),
 			congestion.ByteCount(congestion_meta1.InitialCongestionWindow),
@@ -280,6 +282,7 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 		connDone:    make(chan struct{}),
 		udpDisabled: !authResponse.UDPEnabled,
 		udpConnMap:  make(map[uint32]*udpPacketConn),
+		path:        path,
 	}
 	if !c.udpDisabled {
 		go c.loopMessages(conn)
@@ -318,7 +321,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 		return nil, E.New("UDP disabled by server")
 	}
 	var sessionID uint32
-	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
+	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, conn.path, func() {
 		conn.udpAccess.Lock()
 		delete(conn.udpConnMap, sessionID)
 		conn.udpAccess.Unlock()
@@ -377,6 +380,8 @@ type clientQUICConnection struct {
 	udpAccess    sync.RWMutex
 	udpConnMap   map[uint32]*udpPacketConn
 	udpSessionID uint32
+	path         *datagram.Path
+	pieces       udpPieces
 }
 
 func (c *clientQUICConnection) active() bool {

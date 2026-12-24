@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/quic-go"
 	qtls "github.com/sagernet/sing-quic"
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
+	"github.com/sagernet/sing-quic/internal/datagram"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/debug"
@@ -308,13 +309,15 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 		packetConn.Close()
 		return nil, E.New("remote error: ", serverHello.Message)
 	}
-	quicConn.SetCongestionControl(hyCC.NewBrutalSender(uint64(math.Min(float64(serverHello.RecvBPS), float64(c.sendBPS))), c.brutalDebug, c.logger))
+	path := datagram.NewPath(quicConn)
+	path.SetCongestionControl(hyCC.NewBrutalSender(uint64(math.Min(float64(serverHello.RecvBPS), float64(c.sendBPS))), c.brutalDebug, c.logger))
 	conn := &clientQUICConnection{
 		quicConn:    quicConn,
 		rawConn:     packetConn,
 		connDone:    make(chan struct{}),
 		udpDisabled: !(quicConn.ConnectionState().SupportsDatagrams.Local && quicConn.ConnectionState().SupportsDatagrams.Remote),
 		udpConnMap:  make(map[uint32]*udpPacketConn),
+		path:        path,
 	}
 	if !c.udpDisabled {
 		go c.loopMessages(conn)
@@ -376,7 +379,7 @@ func (c *Client) ListenPacket(ctx context.Context, destination M.Socksaddr) (net
 		stream.Close()
 		return nil, E.New("remote error: ", response.Message)
 	}
-	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, func() {
+	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, conn.path, func() {
 		stream.CancelRead(0)
 		stream.Close()
 		conn.udpAccess.Lock()
@@ -452,6 +455,8 @@ type clientQUICConnection struct {
 	udpDisabled bool
 	udpAccess   sync.RWMutex
 	udpConnMap  map[uint32]*udpPacketConn
+	path        *datagram.Path
+	pieces      udpPieces
 }
 
 func (c *clientQUICConnection) active() bool {

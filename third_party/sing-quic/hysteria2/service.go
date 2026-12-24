@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing-quic/hysteria"
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/sagernet/sing-quic/hysteria2/internal/protocol"
+	"github.com/sagernet/sing-quic/internal/datagram"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -94,7 +95,7 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 	quicConfig := &quic.Config{
 		DisablePathMTUDiscovery:        !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
 		EnableDatagrams:                !options.UDPDisabled,
-		MaxIncomingStreams:             1 << 60,
+		MaxIncomingStreams:             hysteria.DefaultMaxIncomingStreams,
 		InitialStreamReceiveWindow:     hysteria.DefaultStreamReceiveWindow,
 		MaxStreamReceiveWindow:         hysteria.DefaultStreamReceiveWindow,
 		InitialConnectionReceiveWindow: hysteria.DefaultConnReceiveWindow,
@@ -208,6 +209,7 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
 		quicConn:   connection,
 		connDone:   make(chan struct{}),
 		udpConnMap: make(map[uint32]*udpPacketConn),
+		path:       datagram.NewPath(connection),
 	}
 	s.sessions.Store(session, struct{}{})
 	go func() {
@@ -239,6 +241,8 @@ type serverSession[U comparable] struct {
 	authPassword  string
 	udpAccess     sync.RWMutex
 	udpConnMap    map[uint32]*udpPacketConn
+	path          *datagram.Path
+	pieces        udpPieces
 }
 
 func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -275,7 +279,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				rx = s.sendBPS
 			}
 			if s.quicConn != nil {
-				s.quicConn.SetCongestionControl(hyCC.NewBrutalSender(rx, s.brutalDebug, s.logger))
+				s.path.SetCongestionControl(hyCC.NewBrutalSender(rx, s.brutalDebug, s.logger))
 			}
 		} else {
 			timeFunc := ntp.TimeFuncFromContext(s.ctx)
@@ -283,7 +287,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				timeFunc = time.Now
 			}
 			if s.quicConn != nil {
-				s.quicConn.SetCongestionControl(congestion_meta2.NewBbrSender(
+				s.path.SetCongestionControl(congestion_meta2.NewBbrSender(
 					congestion_meta2.DefaultClock{TimeFunc: timeFunc},
 					congestion.ByteCount(s.quicConn.Config().InitialPacketSize),
 					congestion.ByteCount(congestion_meta1.InitialCongestionWindow),
@@ -421,11 +425,9 @@ func (c *serverConn) Write(p []byte) (n int, err error) {
 		c.responseWritten = true
 		buffer := protocol.WriteTCPResponse(true, "", p)
 		defer buffer.Release()
-		_, err = c.Stream.Write(buffer.Bytes())
-		if err != nil {
-			return 0, qtls.WrapError(err)
-		}
-		return len(p), nil
+		n, err = c.Stream.Write(buffer.Bytes())
+		// A client that hangs up once it has everything makes this fail, too.
+		return max(0, n-(buffer.Len()-len(p))), qtls.WrapError(err)
 	}
 	n, err = c.Stream.Write(p)
 	return n, qtls.WrapError(err)

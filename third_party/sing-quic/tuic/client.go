@@ -11,6 +11,7 @@ import (
 
 	"github.com/sagernet/quic-go"
 	qtls "github.com/sagernet/sing-quic"
+	"github.com/sagernet/sing-quic/internal/datagram"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
@@ -172,12 +173,14 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 		udpConn.Close()
 		return nil, E.Cause(err, "open connection")
 	}
-	setCongestion(c.ctx, quicConn, c.congestionControl)
+	path := datagram.NewPath(quicConn)
+	setCongestion(c.ctx, quicConn, path, c.congestionControl)
 	conn := &clientQUICConnection{
 		quicConn:   quicConn,
 		rawConn:    udpConn,
 		connDone:   make(chan struct{}),
 		udpConnMap: make(map[uint16]*udpPacketConn),
+		path:       path,
 	}
 	go func() {
 		hErr := c.clientHandshake(quicConn)
@@ -250,7 +253,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 		return nil, err
 	}
 	var sessionID uint16
-	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, c.udpStream, false, func() {
+	clientPacketConn := newUDPPacketConn(c.ctx, conn.quicConn, conn.path, c.udpStream, false, func() {
 		conn.udpAccess.Lock()
 		delete(conn.udpConnMap, sessionID)
 		conn.udpAccess.Unlock()
@@ -308,6 +311,8 @@ type clientQUICConnection struct {
 	udpAccess    sync.RWMutex
 	udpConnMap   map[uint16]*udpPacketConn
 	udpSessionID uint16
+	path         *datagram.Path
+	pieces       udpPieces
 }
 
 func (c *clientQUICConnection) active() bool {

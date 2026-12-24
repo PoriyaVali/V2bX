@@ -35,22 +35,42 @@ func (s *serverSession[U]) handleMessage(data []byte) error {
 }
 
 func (s *serverSession[U]) handleUDPMessage(message *udpMessage) {
+	message = s.pieces.join(message)
+	if message == nil {
+		return
+	}
 	sessionID := message.sessionID
-	s.udpAccess.RLock()
-	udpConn, loaded := s.udpConnMap[sessionID]
-	s.udpAccess.RUnlock()
-	if !loaded || common.Done(udpConn.ctx) {
-		udpConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, func() {
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
-		})
-		udpConn.sessionID = sessionID
-		s.udpAccess.Lock()
-		s.udpConnMap[sessionID] = udpConn
+	s.udpAccess.Lock()
+	select {
+	case <-s.connDone:
 		s.udpAccess.Unlock()
+		message.releaseMessage()
+		return
+	default:
+	}
+	udpConn, loaded := s.udpConnMap[sessionID]
+	if loaded && common.Done(udpConn.ctx) {
+		loaded = false
+	}
+	if !loaded {
+		udpConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, s.path, nil)
+		udpConn.sessionID = sessionID
+		udpConn.onDestroy = func() { s.forgetUDP(udpConn) }
+		s.udpConnMap[sessionID] = udpConn
+	}
+	s.udpAccess.Unlock()
+	if !loaded {
 		newCtx, newConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
 		go s.handler.NewPacketConnectionEx(newCtx, newConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(message.destination).Unwrap(), nil)
 	}
 	udpConn.inputPacket(message)
+}
+
+// forgetUDP takes a session out of the table, unless another one has its place.
+func (s *serverSession[U]) forgetUDP(udpConn *udpPacketConn) {
+	s.udpAccess.Lock()
+	if s.udpConnMap[udpConn.sessionID] == udpConn {
+		delete(s.udpConnMap, udpConn.sessionID)
+	}
+	s.udpAccess.Unlock()
 }

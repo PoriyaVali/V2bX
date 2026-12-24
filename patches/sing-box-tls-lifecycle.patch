@@ -666,6 +666,23 @@ diff --git a/protocol/shadowsocks/inbound_multi.go b/protocol/shadowsocks/inboun
  	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
  	"github.com/sagernet/sing/common"
  	"github.com/sagernet/sing/common/auth"
+@@ -43,6 +43,7 @@
+ 	listener *listener.Listener
+ 	service  shadowsocks.MultiService[int]
+ 	users    *userlist.List[option.ShadowsocksUser]
++	refused  refusedPackets
+ 	// usersUpdate serialises changes to users and the service.
+ 	usersUpdate sync.Mutex
+ 	tracker     adapter.SSMTracker
+@@ -150,7 +151,7 @@
+ func (h *MultiInbound) NewPacketEx(buffer *buf.Buffer, source M.Socksaddr) {
+ 	err := h.service.NewPacket(h.ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
+ 	if err != nil {
+-		h.logger.Error(E.Cause(err, "process packet from ", source))
++		h.refused.log(h.logger, source, err)
+ 	}
+ }
+ 
 diff --git a/protocol/vmess/inbound.go b/protocol/vmess/inbound.go
 --- a/protocol/vmess/inbound.go
 +++ b/protocol/vmess/inbound.go
@@ -1779,3 +1796,497 @@ diff --git a/route/route.go b/route/route.go
  					// TODO: replace with generic message when there are more multi-packet protocols
  					r.logger.DebugContext(ctx, "attempt to sniff fragmented QUIC client hello")
  					continue
+diff --git a/common/listener/listener.go b/common/listener/listener.go
+--- a/common/listener/listener.go
++++ b/common/listener/listener.go
+@@ -38,6 +38,7 @@
+ 	systemProxy          settings.SystemProxy
+ 	udpConn              *net.UDPConn
+ 	udpAddr              M.Socksaddr
++	datagrams            DatagramSocket // udpConn, if several at a time can be had
+ 	packetOutbound       chan *N.PacketBuffer
+ 	packetOutboundClosed chan struct{}
+ 	shutdown             atomic.Bool
+@@ -90,6 +91,9 @@
+ 		if err != nil {
+ 			return err
+ 		}
++		if NewDatagramSocket != nil && l.threadUnsafePacketWriter && l.oobPacketHandler == nil {
++			l.datagrams = NewDatagramSocket(l.udpConn)
++		}
+ 		l.packetOutboundClosed = make(chan struct{})
+ 		l.packetOutbound = make(chan *N.PacketBuffer, 64)
+ 		go l.loopUDPIn()
+diff --git a/common/listener/listener_udp.go b/common/listener/listener_udp.go
+--- a/common/listener/listener_udp.go
++++ b/common/listener/listener_udp.go
+@@ -96,8 +96,48 @@
+ 	return (*packetWriter)(l)
+ }
+ 
++// DatagramSocket is a UDP socket that gives and takes several datagrams at
++// once. One goroutine reads it, while any number may write.
++type DatagramSocket interface {
++	// ReadDatagrams returns the datagrams that have come, or waits for one.
++	// They are the caller's until it reads again.
++	ReadDatagrams() (datagrams [][]byte, sources []M.Socksaddr, err error)
++	// SendDatagrams ends at the first datagram that cannot be sent, and says
++	// how many went before it.
++	SendDatagrams(datagrams [][]byte, destinations []M.Socksaddr) (sent int, err error)
++}
++
++// NewDatagramSocket, if set, makes one of a listener's socket, or returns nil.
++// All users of an inbound share this socket.
++var NewDatagramSocket func(conn *net.UDPConn) DatagramSocket
++
++// loopDatagramsIn hands over each datagram in a buffer of its size. It may have
++// to wait there for a while.
++func (l *Listener) loopDatagramsIn() error {
++	for {
++		datagrams, sources, err := l.datagrams.ReadDatagrams()
++		if err != nil {
++			return err
++		}
++		for i, datagram := range datagrams {
++			buffer := buf.NewSize(len(datagram))
++			buffer.Write(datagram)
++			l.packetHandler.NewPacketEx(buffer, sources[i].Unwrap())
++		}
++	}
++}
++
+ func (l *Listener) loopUDPIn() {
+ 	defer close(l.packetOutboundClosed)
++	if l.datagrams != nil {
++		err := l.loopDatagramsIn()
++		if l.shutdown.Load() && E.IsClosed(err) {
++			return
++		}
++		l.udpConn.Close()
++		l.logger.Error("udp listener closed: ", err)
++		return
++	}
+ 	var buffer *buf.Buffer
+ 	if !l.threadUnsafePacketWriter {
+ 		buffer = buf.NewPacket()
+@@ -203,5 +243,31 @@
+ 	}
+ }
+ 
++// WriteDatagrams sends datagrams, and keeps nothing of them.
++func (w *packetWriter) WriteDatagrams(datagrams [][]byte, destinations []M.Socksaddr) error {
++	if w.datagrams == nil {
++		for i, datagram := range datagrams {
++			buffer := buf.NewSize(len(datagram))
++			buffer.Write(datagram)
++			if err := w.WritePacket(buffer, destinations[i]); err != nil {
++				return err
++			}
++		}
++		return nil
++	}
++	for len(datagrams) > 0 {
++		sent, err := w.datagrams.SendDatagrams(datagrams, destinations)
++		if err == nil {
++			break
++		}
++		if E.IsClosed(err) {
++			return os.ErrClosed
++		}
++		w.logger.Error("udp listener write back: ", destinations[sent], ": ", err)
++		datagrams, destinations = datagrams[sent+1:], destinations[sent+1:]
++	}
++	return nil
++}
++
+ func (w *packetWriter) WriteIsThreadUnsafe() {
+ }
+diff --git a/common/listener/listener_udp_test.go b/common/listener/listener_udp_test.go
+new file mode 100644
+--- /dev/null
++++ b/common/listener/listener_udp_test.go
+@@ -0,0 +1,124 @@
++package listener
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/json/badoption"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type packetCapture chan *N.PacketBuffer
++
++func (c packetCapture) NewPacketEx(buffer *buf.Buffer, source M.Socksaddr) {
++	c <- &N.PacketBuffer{Buffer: buffer, Destination: source}
++}
++
++// twoAtATime waits for two datagrams, into the memory it had the last two in,
++// and cannot send to port 9.
++type twoAtATime struct {
++	*net.UDPConn
++	memory [2][100]byte
++}
++
++func (s *twoAtATime) ReadDatagrams() (datagrams [][]byte, sources []M.Socksaddr, err error) {
++	for i := range s.memory {
++		n, source, err := s.ReadFromUDPAddrPort(s.memory[i][:])
++		if err != nil {
++			return nil, nil, err
++		}
++		datagrams, sources = append(datagrams, s.memory[i][:n]), append(sources, M.SocksaddrFromNetIP(source))
++	}
++	return
++}
++
++func (s *twoAtATime) SendDatagrams(datagrams [][]byte, destinations []M.Socksaddr) (sent int, err error) {
++	for i, datagram := range datagrams {
++		if destinations[i].Port == 9 {
++			return i, errors.New("refused")
++		}
++		if _, err = s.WriteToUDPAddrPort(datagram, destinations[i].AddrPort()); err != nil {
++			return i, err
++		}
++	}
++	return len(datagrams), nil
++}
++
++// The datagrams of a batch become the handler's, one by one, and those sent to
++// clients leave whether or not one of them cannot.
++func TestSeveralDatagramsAtATime(t *testing.T) {
++	for name, several := range map[string]bool{"with a socket for it": true, "one by one": false} {
++		t.Run(name, func(t *testing.T) {
++			if several {
++				NewDatagramSocket = func(conn *net.UDPConn) DatagramSocket { return &twoAtATime{UDPConn: conn} }
++				defer func() { NewDatagramSocket = nil }()
++			}
++			packets := make(packetCapture, 10)
++			options := option.ListenOptions{Listen: (*badoption.Addr)(&[]netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})}[0])}
++			l := New(Options{Context: context.Background(), Logger: log.NewNOPFactory().NewLogger("test"),
++				Network: []string{N.NetworkUDP}, Listen: options, PacketHandler: packets, ThreadUnsafePacketWriter: true})
++			if err := l.Start(); err != nil {
++				t.Fatal(err)
++			}
++			defer l.Close()
++			client, err := net.DialUDP("udp", nil, l.UDPConn().LocalAddr().(*net.UDPAddr))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer client.Close()
++			address := M.SocksaddrFromNet(client.LocalAddr())
++			for _, payload := range []string{"one", "two", "three", "four"} {
++				client.Write([]byte(payload))
++			}
++			var come []*N.PacketBuffer
++			for range 4 {
++				select {
++				case packet := <-packets:
++					come = append(come, packet)
++				case <-time.After(2 * time.Second):
++					t.Fatal(len(come), " datagrams came")
++				}
++			}
++			for i, payload := range []string{"one", "two", "three", "four"} {
++				if string(come[i].Buffer.Bytes()) != payload || come[i].Destination != address {
++					t.Errorf("%q from %v instead of %q from %v", come[i].Buffer.Bytes(), come[i].Destination, payload, address)
++				}
++				if several && come[i].Buffer.RawCap() > 64 {
++					t.Errorf("a datagram of %d bytes holds %d", len(payload), come[i].Buffer.RawCap())
++				}
++				come[i].Buffer.Release()
++			}
++
++			writer := l.PacketWriter().(interface {
++				WriteDatagrams([][]byte, []M.Socksaddr) error
++			})
++			nobody := M.ParseSocksaddr("127.0.0.1:9")
++			if err = writer.WriteDatagrams([][]byte{[]byte("one"), []byte("lost"), []byte("lost"), []byte("two")},
++				[]M.Socksaddr{address, nobody, nobody, address}); err != nil {
++				t.Fatal(err)
++			}
++			client.SetReadDeadline(time.Now().Add(2 * time.Second))
++			for _, want := range []string{"one", "two"} {
++				answer := make([]byte, 100)
++				if n, err := client.Read(answer); err != nil || string(answer[:n]) != want {
++					t.Fatalf("%q, %v instead of %q", answer[:n], err, want)
++				}
++			}
++			l.Close()
++			if several {
++				if err = writer.WriteDatagrams([][]byte{[]byte("late")}, []M.Socksaddr{address}); !errors.Is(err, os.ErrClosed) {
++					t.Errorf("written after the end: %v", err)
++				}
++			}
++		})
++	}
++}
+diff --git a/common/uot/router.go b/common/uot/router.go
+--- a/common/uot/router.go
++++ b/common/uot/router.go
+@@ -15,6 +15,17 @@
+ 
+ var _ adapter.ConnectionRouterEx = (*Router)(nil)
+ 
++// Conn is a connection of datagrams that tells how they are framed: with their
++// addresses, or without if the request is for one destination.
++type Conn struct {
++	*uot.Conn
++	Request uot.Request
++}
++
++func newConn(conn net.Conn, request uot.Request) *Conn {
++	return &Conn{uot.NewConn(conn, request), request}
++}
++
+ type Router struct {
+ 	router adapter.ConnectionRouterEx
+ 	logger logger.ContextLogger
+@@ -38,12 +49,12 @@
+ 		}
+ 		metadata.Domain = metadata.Destination.Fqdn
+ 		metadata.Destination = request.Destination
+-		return r.router.RoutePacketConnection(ctx, uot.NewConn(conn, *request), metadata)
++		return r.router.RoutePacketConnection(ctx, newConn(conn, *request), metadata)
+ 	case uot.LegacyMagicAddress:
+ 		r.logger.InfoContext(ctx, "inbound legacy UoT connection")
+ 		metadata.Domain = metadata.Destination.Fqdn
+ 		metadata.Destination = M.Socksaddr{Addr: netip.IPv4Unspecified()}
+-		return r.RoutePacketConnection(ctx, uot.NewConn(conn, uot.Request{}), metadata)
++		return r.RoutePacketConnection(ctx, newConn(conn, uot.Request{}), metadata)
+ 	}
+ 	return r.router.RouteConnection(ctx, conn, metadata)
+ }
+@@ -69,13 +80,13 @@
+ 		}
+ 		metadata.Domain = metadata.Destination.Fqdn
+ 		metadata.Destination = request.Destination
+-		r.router.RoutePacketConnectionEx(ctx, uot.NewConn(conn, *request), metadata, onClose)
++		r.router.RoutePacketConnectionEx(ctx, newConn(conn, *request), metadata, onClose)
+ 		return
+ 	case uot.LegacyMagicAddress:
+ 		r.logger.InfoContext(ctx, "inbound legacy UoT connection")
+ 		metadata.Domain = metadata.Destination.Fqdn
+ 		metadata.Destination = M.Socksaddr{Addr: netip.IPv4Unspecified()}
+-		r.RoutePacketConnectionEx(ctx, uot.NewConn(conn, uot.Request{}), metadata, onClose)
++		r.RoutePacketConnectionEx(ctx, newConn(conn, uot.Request{}), metadata, onClose)
+ 		return
+ 	}
+ 	r.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+diff --git a/protocol/shadowsocks/inbound.go b/protocol/shadowsocks/inbound.go
+--- a/protocol/shadowsocks/inbound.go
++++ b/protocol/shadowsocks/inbound.go
+@@ -53,6 +53,36 @@
+ 	logger   logger.ContextLogger
+ 	listener *listener.Listener
+ 	service  shadowsocks.Service
++	refused  refusedPackets
++}
++
++// refusedPackets logs why packets are refused, but not of each: a client whose
++// user was removed goes on sending, and so can anybody else, as many as the
++// link takes. It is for the one goroutine that reads the socket.
++type refusedPackets struct {
++	since   time.Time
++	logged  int
++	skipped int
++}
++
++const (
++	refusedInterval = 10 * time.Second
++	mostRefused     = 10 // logged in that time
++)
++
++func (r *refusedPackets) log(logger logger.ContextLogger, source M.Socksaddr, err error) {
++	if now := time.Now(); now.Sub(r.since) >= refusedInterval {
++		if r.skipped > 0 {
++			logger.Error("refused ", r.skipped, " more packets since ", r.since.Format(time.TimeOnly))
++		}
++		r.since, r.logged, r.skipped = now, 0, 0
++	}
++	if r.logged >= mostRefused {
++		r.skipped++
++		return
++	}
++	r.logged++
++	logger.Error(E.Cause(err, "process packet from ", source))
+ }
+ 
+ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.ShadowsocksInboundOptions) (*Inbound, error) {
+@@ -123,7 +153,7 @@
+ func (h *Inbound) NewPacketEx(buffer *buf.Buffer, source M.Socksaddr) {
+ 	err := h.service.NewPacket(h.ctx, &stubPacketConn{h.listener.PacketWriter()}, buffer, M.Metadata{Source: source})
+ 	if err != nil {
+-		h.logger.Error(E.Cause(err, "process packet from ", source))
++		h.refused.log(h.logger, source, err)
+ 	}
+ }
+ 
+@@ -153,6 +183,15 @@
+ 	panic("stub!")
+ }
+ 
++// WriteDatagrams sends several datagrams to a client at once.
++func (c *stubPacketConn) WriteDatagrams(datagrams [][]byte, destinations []M.Socksaddr) error {
++	return c.PacketWriter.(datagramWriter).WriteDatagrams(datagrams, destinations)
++}
++
++type datagramWriter interface {
++	WriteDatagrams(datagrams [][]byte, destinations []M.Socksaddr) error
++}
++
+ func (c *stubPacketConn) Close() error {
+ 	return nil
+ }
+diff --git a/protocol/shadowsocks/refused_test.go b/protocol/shadowsocks/refused_test.go
+new file mode 100644
+--- /dev/null
++++ b/protocol/shadowsocks/refused_test.go
+@@ -0,0 +1,37 @@
++package shadowsocks
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++type lines struct {
++	logger.ContextLogger
++	written []string
++}
++
++func (l *lines) Error(args ...any) { l.written = append(l.written, fmt.Sprint(args...)) }
++
++// Anybody can send packets that are refused, and as many as they like.
++func TestRefusedPacketsAreNotAllLogged(t *testing.T) {
++	var refused refusedPackets
++	log := new(lines)
++	source := M.ParseSocksaddr("192.0.2.1:1000")
++	for range 5000 {
++		refused.log(log, source, errors.New("the user was removed"))
++	}
++	if len(log.written) != mostRefused || !strings.Contains(log.written[0], "the user was removed") || !strings.Contains(log.written[0], source.String()) {
++		t.Fatalf("%d lines: %q", len(log.written), log.written[:1])
++	}
++	refused.since = refused.since.Add(-refusedInterval - time.Second)
++	refused.log(log, source, errors.New("the user was removed"))
++	if len(log.written) != mostRefused+2 || !strings.Contains(log.written[mostRefused], "4990") {
++		t.Fatalf("%d lines, then: %q", len(log.written), log.written[mostRefused:])
++	}
++}
+diff --git a/route/conn.go b/route/conn.go
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -213,6 +213,8 @@
+ 		m.logger.ErrorContext(ctx, "report handshake success: ", err)
+ 		return
+ 	}
++	remoteSocket := remotePacketConn
++	var nat *PacketNAT
+ 	if destinationAddress.IsValid() {
+ 		var originDestination M.Socksaddr
+ 		if metadata.RouteOriginalDestination.IsValid() {
+@@ -225,16 +227,19 @@
+ 		} else {
+ 			destination := M.SocksaddrFrom(destinationAddress, metadata.Destination.Port)
+ 			if metadata.Destination != destination {
++				nat = &PacketNAT{Origin: destination, Destination: originDestination, OneWay: metadata.UDPDisableDomainUnmapping}
+ 				if metadata.UDPDisableDomainUnmapping {
+ 					remotePacketConn = bufio.NewUnidirectionalNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
+ 				} else {
+ 					remotePacketConn = bufio.NewNATPacketConn(bufio.NewPacketConn(remotePacketConn), destination, originDestination)
+ 				}
+ 			} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
++				nat = &PacketNAT{Origin: metadata.Destination, Destination: metadata.RouteOriginalDestination, Port: true}
+ 				remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+ 			}
+ 		}
+ 	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
++		nat = &PacketNAT{Origin: metadata.Destination, Destination: metadata.RouteOriginalDestination, Port: true}
+ 		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+ 	}
+ 	var udpTimeout time.Duration
+@@ -249,15 +254,54 @@
+ 			udpTimeout = C.ProtocolTimeouts[protocol]
+ 		}
+ 	}
+-	if udpTimeout > 0 {
+-		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
++	if udpTimeout <= 0 {
++		// Of no known protocol. Such a flow stayed for as long as the
++		// connection of a client that forgot about it.
++		udpTimeout = C.UDPTimeout
+ 	}
+-	destination := bufio.NewPacketConn(remotePacketConn)
+ 	var done atomic.Bool
++	if RelayPackets != nil {
++		if socket := udpSocket(remoteSocket); socket != nil {
++			upload, download := RelayPackets(conn, socket, nat, udpTimeout)
++			relay := func(direction bool, carry func() error) {
++				m.packetConnectionDone(ctx, conn, remoteSocket, direction, &done, onClose, carry())
++			}
++			go relay(false, upload)
++			go relay(true, download)
++			return
++		}
++	}
++	ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
++	destination := bufio.NewPacketConn(remotePacketConn)
+ 	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
+ 	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
+ }
+ 
++// PacketNAT is how the addresses of a packet connection differ between the
++// client and the socket: what the socket knows as Origin is Destination to the
++// client.
++type PacketNAT struct {
++	Origin, Destination M.Socksaddr
++	Port                bool // only with this port; otherwise the address with any
++	OneWay              bool // the client is told Origin all the same
++}
++
++// RelayPackets, if set, carries the datagrams between a client and a UDP socket
++// opened for it, in place of a copy of one datagram at a time each way. It
++// returns the two directions, which end when the session is closed or when
++// nothing has moved for timeout.
++var RelayPackets func(client N.PacketConn, socket *net.UDPConn, nat *PacketNAT, timeout time.Duration) (upload, download func() error)
++
++// udpSocket is conn if that is a socket of its own, with nothing around it that
++// changes datagrams.
++func udpSocket(conn net.PacketConn) *net.UDPConn {
++	if tracked, isTracked := conn.(*trackedPacketConn); isTracked {
++		conn = tracked.PacketConn
++	}
++	socket, _ := conn.(*net.UDPConn)
++	return socket
++}
++
+ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+ 	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+ 	if err != nil {
+@@ -355,6 +399,10 @@
+ 
+ func (m *ConnectionManager) packetConnectionCopy(ctx context.Context, source N.PacketReader, destination N.PacketWriter, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+ 	_, err := bufio.CopyPacket(destination, source)
++	m.packetConnectionDone(ctx, source, destination, direction, done, onClose, err)
++}
++
++func (m *ConnectionManager) packetConnectionDone(ctx context.Context, source any, destination any, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc, err error) {
+ 	if !direction {
+ 		if err == nil {
+ 			m.logger.DebugContext(ctx, "packet upload finished")

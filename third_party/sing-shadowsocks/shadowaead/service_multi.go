@@ -8,12 +8,12 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-shadowsocks"
+	"github.com/sagernet/sing-shadowsocks/internal/udpnat"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/udpnat"
 )
 
 var _ shadowsocks.MultiService[int] = (*MultiService[int])(nil)
@@ -44,7 +44,7 @@ func NewMultiService[U comparable](method string, udpTimeout int64, handler shad
 		name:          method,
 		keySaltLength: sample.keySaltLength,
 		handler:       handler,
-		udpNat:        udpnat.New[netip.AddrPort](udpTimeout, handler),
+		udpNat:        udpnat.New[netip.AddrPort](handler),
 	}, nil
 }
 
@@ -170,8 +170,8 @@ func (s *MultiService[U]) newPacket(ctx context.Context, conn N.PacketConn, buff
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	s.udpNat.NewPacket(auth.ContextWithUser(ctx, account.User.(U)), metadata.Source.AddrPort(), buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
-		return &serverPacketWriter{account.Method, conn, natConn}
+	s.udpNat.NewPacket(metadata.Source.AddrPort(), buffer, metadata, func(natConn *udpnat.Conn) (context.Context, N.PacketWriter) {
+		return auth.ContextWithUser(ctx, account.User.(U)), &serverPacketWriter{account.Method, conn, natConn}
 	})
 	return nil
 }

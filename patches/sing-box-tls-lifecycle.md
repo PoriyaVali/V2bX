@@ -193,6 +193,36 @@ CPU, against 0.4 ms with one. They now import the repaired modules V2bX pins,
 `common/shadowaead` has no other user left. It also ended the process when a
 client named a chunk longer than the protocol allows.
 
+## Several datagrams at a time
+
+A gigabyte of QUIC costs a node ten times the CPU of a gigabyte over TCP. Each
+datagram was a system call and a wakeup on the socket, a timer, and a record and
+another system call towards the client. V2bX's `common/udprelay` takes all there
+are at once. The fork has three places for it, and is as before where they are
+not used:
+
+- `route/conn.go`: `RelayPackets` carries a UDP flow between the client and the
+  socket opened for it. A flow through another outbound is copied as before.
+- `common/listener`: `NewDatagramSocket` reads and writes the socket that all
+  users of a Shadowsocks inbound share. A datagram waits for its user in a buffer
+  of its size; it used to hold 64 KB.
+- `common/uot/router.go`: `Conn` says how the datagrams of a UDP-over-TCP
+  connection are framed, so that they can be read and written together.
+
+A flow of no protocol the sniffer knows had no timeout, unless the inbound set
+one: it stayed, with its socket, for as long as the connection of a client that
+had forgotten about it. It now ends after five minutes of silence.
+
+Tests: `listener_udp_test.go`, and in V2bX `common/udprelay` and
+`core/sing/udp_batch_test.go`.
+
+## Packets a Shadowsocks node refuses
+
+`protocol/shadowsocks` wrote a line to the log for every packet it refused. A
+device whose user has been removed goes on sending, and anybody else can. Ten
+lines in ten seconds are written now, and then how many more there were
+(`refused_test.go`).
+
 Use `scripts/prepare_tls_dependencies.py` to verify the complete pinned source
 and apply the patch into an isolated directory. Test and release workflows
 explicitly select the resulting alternate modfile. Standard `go.mod`/`go.sum`

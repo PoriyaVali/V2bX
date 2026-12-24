@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-shadowsocks"
+	"github.com/sagernet/sing-shadowsocks/internal/udpnat"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
@@ -469,7 +470,7 @@ process:
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) (context.Context, N.PacketWriter) {
+	s.udpNat.NewPacket(sessionId, buffer, metadata, func(natConn *udpnat.Conn) (context.Context, N.PacketWriter) {
 		return auth.ContextWithUser(ctx, user.user), &serverPacketWriter{s.Service, conn, natConn, session, user.cipher}
 	})
 	return nil

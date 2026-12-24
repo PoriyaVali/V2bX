@@ -10,6 +10,7 @@ import (
 	"os"
 
 	"github.com/sagernet/sing-shadowsocks"
+	"github.com/sagernet/sing-shadowsocks/internal/udpnat"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -17,7 +18,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/udpnat"
 
 	"lukechampine.com/blake3"
 )
@@ -115,7 +115,7 @@ func NewRelayService[U comparable](method string, psk []byte, udpTimeout int64, 
 		uDestination: make(map[U]M.Socksaddr),
 		uCipher:      make(map[U]cipher.Block),
 
-		udpNat: udpnat.New[uint64](udpTimeout, handler),
+		udpNat: udpnat.New[uint64](handler),
 	}
 
 	switch method {
@@ -229,10 +229,23 @@ func (s *RelayService[U]) newPacket(ctx context.Context, conn N.PacketConn, buff
 
 	metadata.Protocol = "shadowsocks-relay"
 	metadata.Destination = s.uDestination[user]
-	s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) (context.Context, N.PacketWriter) {
-		return auth.ContextWithUser(ctx, user), &udpnat.DirectBackWriter{Source: conn, Nat: natConn}
+	s.udpNat.NewPacket(sessionId, buffer, metadata, func(natConn *udpnat.Conn) (context.Context, N.PacketWriter) {
+		return auth.ContextWithUser(ctx, user), &relayPacketWriter{conn, natConn}
 	})
 	return nil
+}
+
+type relayPacketWriter struct {
+	source N.PacketConn
+	nat    *udpnat.Conn
+}
+
+func (w *relayPacketWriter) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
+	return w.source.WritePacket(buffer, w.nat.Client())
+}
+
+func (w *relayPacketWriter) Upstream() any {
+	return w.source
 }
 
 func (s *RelayService[U]) NewError(ctx context.Context, err error) {

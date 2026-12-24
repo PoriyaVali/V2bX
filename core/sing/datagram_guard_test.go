@@ -2,6 +2,7 @@ package sing
 
 import (
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/PoriyaVali/V2bX/api/panel"
@@ -31,6 +32,20 @@ func (c *scriptedPacketConn) ReadPacket(b *buf.Buffer) (M.Socksaddr, error) {
 	c.datagrams = c.datagrams[1:]
 	_, _ = b.WriteString(d.payload)
 	return d.to, nil
+}
+
+// scriptedBatches reads them all at once.
+type scriptedBatches struct{ scriptedPacketConn }
+
+func (c *scriptedBatches) ReadDatagrams() (datagrams [][]byte, to []M.Socksaddr, err error) {
+	if len(c.datagrams) == 0 {
+		return nil, nil, io.EOF
+	}
+	for _, d := range c.datagrams {
+		datagrams, to = append(datagrams, []byte(d.payload)), append(to, d.to)
+	}
+	c.datagrams = nil
+	return datagrams, to, nil
 }
 
 // Each datagram of a UDP session is checked, not only the first: the session
@@ -84,13 +99,36 @@ func TestTrackedPacketConnChecksEveryDatagram(t *testing.T) {
 			got = append(got, string(b.Bytes()))
 			b.Release()
 		}
-		if len(got) != len(c.want) {
+		if !slices.Equal(got, c.want) {
 			t.Fatalf("allowPrivate %v: went on %q, want %q", c.allowPrivate, got, c.want)
 		}
-		for i := range got {
-			if got[i] != c.want[i] {
-				t.Fatalf("allowPrivate %v: went on %q, want %q", c.allowPrivate, got, c.want)
+		// The same when they come together.
+		pc = &trackedPacketConn{
+			PacketConn: &scriptedBatches{scriptedPacketConn{datagrams: datagrams}},
+			guard:      newDatagramGuard(l, c.allowPrivate, "in", "user", first),
+		}
+		come, to, err := pc.ReadDatagrams()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = nil
+		for i, datagram := range come {
+			got = append(got, string(datagram))
+			for _, d := range datagrams {
+				if d.payload == string(datagram) && d.to != to[i] {
+					t.Errorf("allowPrivate %v: %q goes to %v, not to %v", c.allowPrivate, datagram, to[i], d.to)
+				}
 			}
+		}
+		if !slices.Equal(got, c.want) {
+			t.Fatalf("allowPrivate %v: went on together %q, want %q", c.allowPrivate, got, c.want)
+		}
+		// None of these may go on: the session reads on, here to its end.
+		pc.PacketConn = &scriptedBatches{scriptedPacketConn{datagrams: []scriptedDatagram{
+			{"blocked port", M.ParseSocksaddr("8.8.8.8:9999")}, {"blocked name", M.ParseSocksaddr("blocked.example:53")}}}}
+		pc.reader = nil
+		if come, _, err := pc.ReadDatagrams(); err != io.EOF {
+			t.Fatalf("allowPrivate %v: went on %q, %v", c.allowPrivate, come, err)
 		}
 	}
 }

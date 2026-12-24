@@ -19,6 +19,10 @@ const (
 	DefaultConnReceiveWindow   = DefaultStreamReceiveWindow * 5 / 2 // 20MB
 	DefaultMaxIdleTimeout      = 30 * time.Second
 	DefaultKeepAlivePeriod     = 10 * time.Second
+	// DefaultMaxIncomingStreams is how many connections a client has at a time.
+	// Hysteria's own server allows 1024, and V2bX's Hysteria2 core as many as
+	// this. The server has memory for each, so it cannot be left to the client.
+	DefaultMaxIncomingStreams = 4096
 )
 
 const (

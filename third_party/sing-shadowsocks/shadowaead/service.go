@@ -9,13 +9,13 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-shadowsocks"
+	"github.com/sagernet/sing-shadowsocks/internal/udpnat"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/rw"
-	"github.com/sagernet/sing/common/udpnat"
 )
 
 var ErrBadHeader = E.New("bad header")
@@ -37,7 +37,7 @@ func NewService(method string, key []byte, password string, udpTimeout int64, ha
 	s := &Service{
 		Method:  m,
 		handler: handler,
-		udpNat:  udpnat.New[netip.AddrPort](udpTimeout, handler),
+		udpNat:  udpnat.New[netip.AddrPort](handler),
 	}
 	return s, nil
 }
@@ -186,8 +186,8 @@ func (s *Service) newPacket(ctx context.Context, conn N.PacketConn, buffer *buf.
 
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	s.udpNat.NewPacket(ctx, metadata.Source.AddrPort(), buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
-		return &serverPacketWriter{s.Method, conn, natConn}
+	s.udpNat.NewPacket(metadata.Source.AddrPort(), buffer, metadata, func(natConn *udpnat.Conn) (context.Context, N.PacketWriter) {
+		return ctx, &serverPacketWriter{s.Method, conn, natConn}
 	})
 	return nil
 }
@@ -195,25 +195,45 @@ func (s *Service) newPacket(ctx context.Context, conn N.PacketConn, buffer *buf.
 type serverPacketWriter struct {
 	*Method
 	source N.PacketConn
-	nat    N.PacketConn
+	nat    *udpnat.Conn
 }
 
 func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	header := buffer.ExtendHeader(w.keySaltLength + M.SocksaddrSerializer.AddrPortLen(destination))
-	common.Must1(io.ReadFull(rand.Reader, header[:w.keySaltLength]))
-	err := M.SocksaddrSerializer.WriteAddrPort(buf.With(header[w.keySaltLength:]), destination)
+	header, _, trailer := w.Layout(buffer.Len(), destination)
+	buffer.ExtendHeader(header)
+	buffer.Extend(trailer)
+	err := w.Seal(buffer.Bytes(), header, 0, destination)
 	if err != nil {
 		buffer.Release()
 		return err
 	}
-	writeCipher, err := w.aead(buffer.To(w.keySaltLength))
+	return w.source.WritePacket(buffer, w.nat.Client())
+}
+
+func (w *serverPacketWriter) WriteDatagrams(datagrams [][]byte, sources []M.Socksaddr) error {
+	return udpnat.WriteSealed(w, w.source, w.nat.Client(), datagrams, sources)
+}
+
+// Layout implements udpnat.Sealer: a salt, and the source, which is encrypted
+// with the datagram.
+func (w *serverPacketWriter) Layout(length int, source M.Socksaddr) (header, padding, trailer int) {
+	return w.keySaltLength + M.SocksaddrSerializer.AddrPortLen(source), 0, Overhead
+}
+
+func (w *serverPacketWriter) Seal(packet []byte, header, padding int, source M.Socksaddr) error {
+	salt := packet[:w.keySaltLength]
+	common.Must1(io.ReadFull(rand.Reader, salt))
+	err := M.SocksaddrSerializer.WriteAddrPort(buf.With(packet[w.keySaltLength:header]), source)
 	if err != nil {
-		buffer.Release()
 		return err
 	}
-	writeCipher.Seal(buffer.From(w.keySaltLength)[:0], rw.ZeroBytes[:writeCipher.NonceSize()], buffer.From(w.keySaltLength), nil)
-	buffer.Extend(Overhead)
-	return w.source.WritePacket(buffer, M.SocksaddrFromNet(w.nat.LocalAddr()))
+	writeCipher, err := w.aead(salt)
+	if err != nil {
+		return err
+	}
+	plain := packet[w.keySaltLength : len(packet)-Overhead]
+	writeCipher.Seal(plain[:0], rw.ZeroBytes[:writeCipher.NonceSize()], plain, nil)
+	return nil
 }
 
 func (w *serverPacketWriter) FrontHeadroom() int {

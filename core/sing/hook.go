@@ -13,6 +13,7 @@ import (
 	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/common/format"
 	"github.com/PoriyaVali/V2bX/common/rate"
+	"github.com/PoriyaVali/V2bX/common/udprelay"
 
 	"github.com/PoriyaVali/V2bX/limiter"
 
@@ -267,6 +268,8 @@ type trackedPacketConn struct {
 	once     sync.Once
 	lifetime connectionLifetime
 	closeErr error
+	reader   udprelay.Reader // PacketConn's, for several datagrams at a time
+	writer   udprelay.Writer
 }
 
 func (c *trackedPacketConn) Close() error {
@@ -316,8 +319,44 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksa
 	return c.PacketConn.WritePacket(buffer, destination)
 }
 
-// Same reasoning as trackedConn: PacketConnCounter carries the packet unwrap
-// protocol, and hiding it would silently stop UDP being counted.
+// ReadDatagrams reads all datagrams of the client that are there, and returns
+// those the guard lets go on.
+func (c *trackedPacketConn) ReadDatagrams() ([][]byte, []M.Socksaddr, error) {
+	if !c.lifetime.begin() {
+		return nil, nil, net.ErrClosed
+	}
+	defer c.lifetime.end()
+	if c.reader == nil {
+		c.reader = udprelay.NewReader(c.PacketConn)
+	}
+	for {
+		datagrams, destinations, err := c.reader.ReadDatagrams()
+		if err != nil || c.guard == nil {
+			return datagrams, destinations, err
+		}
+		permitted := 0
+		for i, destination := range destinations {
+			if c.guard.permits(destination) {
+				datagrams[permitted], destinations[permitted] = datagrams[i], destination
+				permitted++
+			}
+		}
+		if permitted > 0 {
+			return datagrams[:permitted], destinations[:permitted], nil
+		}
+	}
+}
+
+func (c *trackedPacketConn) WriteDatagrams(datagrams [][]byte, sources []M.Socksaddr) error {
+	if !c.lifetime.begin() {
+		return net.ErrClosed
+	}
+	defer c.lifetime.end()
+	if c.writer == nil {
+		c.writer = udprelay.NewWriter(c.PacketConn)
+	}
+	return c.writer.WriteDatagrams(datagrams, sources)
+}
 
 // Why register refused a connection.
 type registerResult int

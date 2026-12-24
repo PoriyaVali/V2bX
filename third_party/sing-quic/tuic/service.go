@@ -14,6 +14,7 @@ import (
 
 	"github.com/sagernet/quic-go"
 	qtls "github.com/sagernet/sing-quic"
+	"github.com/sagernet/sing-quic/internal/datagram"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
@@ -82,8 +83,8 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		DisablePathMTUDiscovery: !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
 		EnableDatagrams:         true,
 		Allow0RTT:               options.ZeroRTTHandshake,
-		MaxIncomingStreams:      1 << 60,
-		MaxIncomingUniStreams:   1 << 60,
+		MaxIncomingStreams:      maxIncomingStreams,
+		MaxIncomingUniStreams:   maxIncomingStreams,
 		DisablePathManager:      true,
 	}
 	switch options.CongestionControl {
@@ -195,7 +196,8 @@ func (s *Service[U]) Close() error {
 }
 
 func (s *Service[U]) handleConnection(connection *quic.Conn) {
-	setCongestion(s.ctx, connection, s.congestionControl)
+	path := datagram.NewPath(connection)
+	setCongestion(s.ctx, connection, path, s.congestionControl)
 	session := &serverSession[U]{
 		Service:    s,
 		ctx:        s.ctx,
@@ -203,6 +205,7 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
 		connDone:   make(chan struct{}),
 		authDone:   make(chan struct{}),
 		udpConnMap: make(map[uint16]*udpPacketConn),
+		path:       path,
 	}
 	s.sessions.Store(session, struct{}{})
 	go func() {
@@ -229,6 +232,8 @@ type serverSession[U comparable] struct {
 	authStarted atomic.Bool
 	udpAccess   sync.RWMutex
 	udpConnMap  map[uint16]*udpPacketConn
+	path        *datagram.Path
+	pieces      udpPieces
 }
 
 func (s *serverSession[U]) claimAuthentication() bool {
@@ -271,7 +276,7 @@ func (s *serverSession[U]) loopUniStreams() {
 
 func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 	defer stream.CancelRead(0)
-	buffer := buf.New()
+	buffer := buf.NewSize(AuthenticateLen)
 	defer buffer.Release()
 	_, err := buffer.ReadAtLeastFrom(stream, 2)
 	if err != nil {
@@ -348,9 +353,7 @@ func (s *serverSession[U]) handleUniStream(stream *quic.ReceiveStream) error {
 		s.udpAccess.RUnlock()
 		if loaded {
 			udpConn.closeWithError(E.New("remote closed"))
-			s.udpAccess.Lock()
-			delete(s.udpConnMap, sessionID)
-			s.udpAccess.Unlock()
+			s.forgetUDP(udpConn)
 		}
 		return nil
 	default:
@@ -368,6 +371,11 @@ func (s *serverSession[U]) handleAuthTimeout() {
 }
 
 func (s *serverSession[U]) loopStreams() {
+	select { // no work for a client that is not known
+	case <-s.connDone:
+		return
+	case <-s.authDone:
+	}
 	for {
 		stream, err := s.quicConn.AcceptStream(s.ctx)
 		if err != nil {

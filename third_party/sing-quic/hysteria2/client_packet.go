@@ -30,6 +30,10 @@ func (c *Client) handleMessage(conn *clientQUICConnection, data []byte) error {
 }
 
 func (c *clientQUICConnection) handleUDPMessage(message *udpMessage) {
+	message = c.pieces.join(message)
+	if message == nil {
+		return
+	}
 	c.udpAccess.RLock()
 	udpConn, loaded := c.udpConnMap[message.sessionID]
 	c.udpAccess.RUnlock()

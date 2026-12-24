@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 
+	"github.com/PoriyaVali/V2bX/common/udprelay"
 	"github.com/sagernet/sing/common/bufio"
 
 	"github.com/sagernet/sing/common/buf"
@@ -129,6 +130,8 @@ type PacketConnCounter struct {
 	storages  []*TrafficStorage
 	readFunc  network.CountFunc
 	writeFunc network.CountFunc
+	reader    udprelay.Reader // PacketConn's, for several datagrams at a time
+	writer    udprelay.Writer
 }
 
 // Variadic for the same reason as NewConnCounter: one wrapper, several ledgers.
@@ -178,6 +181,28 @@ func (p *PacketConnCounter) WritePacket(buff *buf.Buffer, destination M.Socksadd
 		}
 	}
 	return
+}
+
+func (p *PacketConnCounter) ReadDatagrams() (datagrams [][]byte, addresses []M.Socksaddr, err error) {
+	if p.reader == nil {
+		p.reader = udprelay.NewReader(p.PacketConn)
+	}
+	datagrams, addresses, err = p.reader.ReadDatagrams()
+	if err == nil {
+		p.readFunc(udprelay.Size(datagrams))
+	}
+	return
+}
+
+func (p *PacketConnCounter) WriteDatagrams(datagrams [][]byte, addresses []M.Socksaddr) error {
+	if p.writer == nil {
+		p.writer = udprelay.NewWriter(p.PacketConn)
+	}
+	err := p.writer.WriteDatagrams(datagrams, addresses)
+	if err == nil {
+		p.writeFunc(udprelay.Size(datagrams))
+	}
+	return err
 }
 
 func (p *PacketConnCounter) UnwrapPacketReader() (network.PacketReader, []network.CountFunc) {

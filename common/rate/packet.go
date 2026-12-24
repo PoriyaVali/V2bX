@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/PoriyaVali/V2bX/common/udprelay"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -29,6 +30,9 @@ type PacketConn struct {
 	cancel  context.CancelFunc
 	cacheMu sync.Mutex
 	cached  []*N.PacketBuffer
+	taken   []*N.PacketBuffer // of cached, with whoever read them last
+	reader  udprelay.Reader   // PacketConn's, for several datagrams at a time
+	writer  udprelay.Writer
 }
 
 func (c *PacketConn) Upstream() any { return c.PacketConn }
@@ -109,6 +113,42 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 		return err
 	}
 	return c.PacketConn.WritePacket(buffer, destination)
+}
+
+// ReadDatagrams returns all datagrams there are, once the user may have them.
+func (c *PacketConn) ReadDatagrams() (datagrams [][]byte, addresses []M.Socksaddr, err error) {
+	if c.ctx.Err() != nil {
+		return nil, nil, net.ErrClosed
+	}
+	N.ReleaseMultiPacketBuffer(c.taken)
+	c.cacheMu.Lock()
+	c.taken, c.cached = c.cached, nil
+	c.cacheMu.Unlock()
+	for _, packet := range c.taken {
+		datagrams, addresses = append(datagrams, packet.Buffer.Bytes()), append(addresses, packet.Destination)
+	}
+	if len(datagrams) == 0 {
+		if c.reader == nil {
+			c.reader = udprelay.NewReader(c.PacketConn)
+		}
+		if datagrams, addresses, err = c.reader.ReadDatagrams(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err = waitWithContext(c.ctx, c.limiter, udprelay.Size(datagrams)); err != nil {
+		return nil, nil, err
+	}
+	return datagrams, addresses, nil
+}
+
+func (c *PacketConn) WriteDatagrams(datagrams [][]byte, addresses []M.Socksaddr) error {
+	if err := waitWithContext(c.ctx, c.limiter, udprelay.Size(datagrams)); err != nil {
+		return err
+	}
+	if c.writer == nil {
+		c.writer = udprelay.NewWriter(c.PacketConn)
+	}
+	return c.writer.WriteDatagrams(datagrams, addresses)
 }
 
 func (c *PacketConn) Close() error {

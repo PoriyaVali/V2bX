@@ -1,10 +1,8 @@
 package hysteria2
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"math"
 	"net"
@@ -16,9 +14,10 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/quicvarint"
 	"github.com/sagernet/sing-quic/hysteria2/internal/protocol"
+	"github.com/sagernet/sing-quic/internal/datagram"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	"github.com/sagernet/sing/common/cache"
+	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
@@ -34,14 +33,6 @@ func allocMessage() *udpMessage {
 	message := udpMessagePool.Get().(*udpMessage)
 	message.referenced = true
 	return message
-}
-
-func releaseMessages(messages []*udpMessage) {
-	for _, message := range messages {
-		if message != nil {
-			message.releaseMessage()
-		}
-	}
 }
 
 type udpMessage struct {
@@ -67,78 +58,31 @@ func (m *udpMessage) releaseMessage() {
 	m.release()
 }
 
-func (m *udpMessage) pack() *buf.Buffer {
-	buffer := buf.NewSize(m.headerSize() + m.data.Len())
-	common.Must(
-		binary.Write(buffer, binary.BigEndian, m.sessionID),
-		binary.Write(buffer, binary.BigEndian, m.packetID),
-		binary.Write(buffer, binary.BigEndian, m.fragmentID),
-		binary.Write(buffer, binary.BigEndian, m.fragmentTotal),
-		protocol.WriteVString(buffer, m.destination),
-		common.Error(buffer.Write(m.data.Bytes())),
-	)
-	return buffer
-}
-
-func (m *udpMessage) headerSize() int {
-	return 8 + int(quicvarint.Len(uint64(len(m.destination)))) + len(m.destination)
-}
-
-func fragUDPMessage(message *udpMessage, maxPacketSize int) []*udpMessage {
-	udpMTU := maxPacketSize - message.headerSize()
-	if message.data.Len() <= udpMTU {
-		return []*udpMessage{message}
-	}
-	var fragments []*udpMessage
-	originPacket := message.data.Bytes()
-	for remaining := len(originPacket); remaining > 0; remaining -= udpMTU {
-		fragment := allocMessage()
-		*fragment = *message
-		if remaining > udpMTU {
-			fragment.data = buf.As(originPacket[:udpMTU])
-			originPacket = originPacket[udpMTU:]
-		} else {
-			fragment.data = buf.As(originPacket)
-			originPacket = nil
-		}
-		fragments = append(fragments, fragment)
-	}
-	fragmentTotal := uint16(len(fragments))
-	for index, fragment := range fragments {
-		fragment.fragmentID = uint8(index)
-		fragment.fragmentTotal = uint8(fragmentTotal)
-		/*if index > 0 {
-			fragment.destination = ""
-			// not work in hysteria
-		}*/
-	}
-	return fragments
-}
-
 type udpPacketConn struct {
 	ctx             context.Context
 	cancel          common.ContextCancelCauseFunc
 	sessionID       uint32
 	quicConn        *quic.Conn
 	data            chan *udpMessage
-	udpMTU          int
+	path            *datagram.Path
 	packetId        atomic.Uint32
 	closeOnce       sync.Once
-	defragger       *udpDefragger
 	onDestroy       func()
 	readWaitOptions N.ReadWaitOptions
 	readDeadline    pipe.Deadline
+	batch           *datagram.Batch
+	lastName        string // of last, the destination of the datagram read last
+	last            M.Socksaddr
 }
 
-func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()) *udpPacketConn {
+func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, path *datagram.Path, onDestroy func()) *udpPacketConn {
 	ctx, cancel := common.ContextWithCancelCause(ctx)
 	return &udpPacketConn{
 		ctx:          ctx,
 		cancel:       cancel,
 		quicConn:     quicConn,
 		data:         make(chan *udpMessage, 64),
-		udpMTU:       1200 - 3,
-		defragger:    newUDPDefragger(),
+		path:         path,
 		onDestroy:    onDestroy,
 		readDeadline: pipe.MakeDeadline(),
 	}
@@ -147,7 +91,7 @@ func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, onDestroy func()
 func (c *udpPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	select {
 	case p := <-c.data:
-		_, err = buffer.ReadOnceFrom(p.data)
+		_, err = buffer.Write(p.data.Bytes())
 		destination = M.ParseSocksaddr(p.destination).Unwrap()
 		p.releaseMessage()
 		return
@@ -156,6 +100,51 @@ func (c *udpPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr,
 	case <-c.readDeadline.Wait():
 		return M.Socksaddr{}, os.ErrDeadlineExceeded
 	}
+}
+
+// ReadDatagrams waits for datagrams and returns all that have come. They are
+// the caller's until it reads again.
+func (c *udpPacketConn) ReadDatagrams() (datagrams [][]byte, destinations []M.Socksaddr, err error) {
+	c.batch.Release()
+	c.batch = nil
+	select {
+	case message := <-c.data:
+		c.batch = datagram.NewBatch()
+		c.take(message)
+	case <-c.ctx.Done():
+		return nil, nil, io.ErrClosedPipe
+	case <-c.readDeadline.Wait():
+		return nil, nil, os.ErrDeadlineExceeded
+	}
+	for range len(c.data) {
+		c.take(<-c.data)
+	}
+	return c.batch.Datagrams, c.batch.Destinations, nil
+}
+
+func (c *udpPacketConn) take(message *udpMessage) {
+	if message.destination != c.lastName {
+		c.lastName, c.last = message.destination, M.ParseSocksaddr(message.destination).Unwrap()
+	}
+	c.batch.Add(message.data, c.last)
+	message.release()
+}
+
+// WriteDatagrams sends datagrams, and keeps nothing of them. One the protocol
+// has no room for is lost, as on any path.
+func (c *udpPacketConn) WriteDatagrams(datagrams [][]byte, sources []M.Socksaddr) error {
+	var source M.Socksaddr
+	var name string
+	for i, data := range datagrams {
+		if name == "" || sources[i] != source {
+			source, name = sources[i], sources[i].String()
+		}
+		err := c.writeDatagram(data, name)
+		if err != nil && len(data) <= protocol.MaxUDPSize {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *udpPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -179,115 +168,42 @@ func (c *udpPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 
 func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
+	return c.writeDatagram(buffer.Bytes(), destination.String())
+}
+
+func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	err = c.writeDatagram(p, addr.String())
+	if err != nil {
+		return
+	}
+	return len(p), nil
+}
+
+func (c *udpPacketConn) writeDatagram(data []byte, destination string) error {
 	select {
 	case <-c.ctx.Done():
 		return net.ErrClosed
 	default:
 	}
-	if buffer.Len() > protocol.MaxUDPSize {
+	if len(data) > protocol.MaxUDPSize {
 		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: protocol.MaxUDPSize}
 	}
-	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
-	message := allocMessage()
-	*message = udpMessage{
-		sessionID:     c.sessionID,
-		packetID:      packetId,
-		fragmentTotal: 1,
-		destination:   destination.String(),
-		data:          buffer,
-	}
-	defer message.releaseMessage()
-	var err error
-	if buffer.Len() > c.udpMTU-message.headerSize() {
-		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
-	} else {
-		err = c.writePacket(message)
-	}
-	if err == nil {
-		return nil
-	}
-	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) {
-		return err
-	}
-	return c.writePackets(fragUDPMessage(message, int(tooLargeErr.MaxDatagramPayloadSize-3)))
-}
-
-func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	select {
-	case <-c.ctx.Done():
-		return 0, net.ErrClosed
-	default:
-	}
-	if len(p) > protocol.MaxUDPSize {
-		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: protocol.MaxUDPSize}
-	}
-	packetId := uint16(c.packetId.Add(1) % math.MaxUint16)
-	message := allocMessage()
-	*message = udpMessage{
-		sessionID:     c.sessionID,
-		packetID:      packetId,
-		fragmentTotal: 1,
-		destination:   addr.String(),
-		data:          buf.As(p),
-	}
-	defer message.releaseMessage()
-	if len(p) > c.udpMTU-message.headerSize() {
-		err = c.writePackets(fragUDPMessage(message, c.udpMTU))
-		if err == nil {
-			return len(p), nil
-		}
-	} else {
-		err = c.writePacket(message)
-	}
-	if err == nil {
-		return len(p), nil
-	}
-	var tooLargeErr *quic.DatagramTooLargeError
-	if !errors.As(err, &tooLargeErr) {
-		return
-	}
-	err = c.writePackets(fragUDPMessage(message, int(tooLargeErr.MaxDatagramPayloadSize-3)))
-	if err == nil {
-		return len(p), nil
-	}
-	return
+	packetID := uint16(c.packetId.Add(1) % math.MaxUint16)
+	return c.path.Send(data, func(message []byte, total, piece uint8, _ int) []byte {
+		message = binary.BigEndian.AppendUint32(message, c.sessionID)
+		message = binary.BigEndian.AppendUint16(message, packetID)
+		message = append(message, piece, total)
+		message = quicvarint.Append(message, uint64(len(destination)))
+		return append(message, destination...)
+	})
 }
 
 func (c *udpPacketConn) inputPacket(message *udpMessage) {
-	if message.fragmentTotal <= 1 {
-		select {
-		case c.data <- message:
-		default:
-			message.releaseMessage()
-		}
-	} else {
-		newMessage := c.defragger.feed(message)
-		if newMessage != nil {
-			select {
-			case c.data <- newMessage:
-			default:
-				newMessage.releaseMessage()
-			}
-		}
+	select {
+	case c.data <- message:
+	default:
+		message.releaseMessage()
 	}
-}
-
-func (c *udpPacketConn) writePackets(messages []*udpMessage) error {
-	defer releaseMessages(messages)
-	for _, message := range messages {
-		err := c.writePacket(message)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *udpPacketConn) writePacket(message *udpMessage) error {
-	buffer := message.pack()
-	defer buffer.Release()
-	return c.quicConn.SendDatagram(buffer.Bytes())
 }
 
 func (c *udpPacketConn) Close() error {
@@ -327,107 +243,47 @@ func (c *udpPacketConn) WriterMTU() int {
 	return protocol.MaxUDPSize
 }
 
-type udpDefragger struct {
-	packetMap *cache.LruCache[uint16, *packetItem]
+// udpPieces are the datagrams of a connection that miss pieces.
+type udpPieces struct {
+	datagram.Pieces[string]
 }
 
-func newUDPDefragger() *udpDefragger {
-	return &udpDefragger{
-		packetMap: cache.New(
-			cache.WithAge[uint16, *packetItem](10),
-			cache.WithUpdateAgeOnGet[uint16, *packetItem](),
-			cache.WithEvict[uint16, *packetItem](func(key uint16, value *packetItem) {
-				releaseMessages(value.messages)
-			}),
-		),
+// join returns the message with its whole datagram, or nil while pieces of it
+// are missing.
+func (p *udpPieces) join(message *udpMessage) *udpMessage {
+	if message.fragmentTotal <= 1 {
+		return message
 	}
-}
-
-type packetItem struct {
-	access   sync.Mutex
-	messages []*udpMessage
-	count    uint8
-}
-
-func (d *udpDefragger) feed(m *udpMessage) *udpMessage {
-	if m.fragmentTotal <= 1 {
-		return m
-	}
-	if m.fragmentID >= m.fragmentTotal {
-		m.releaseMessage()
+	data, destination := p.Add(message.sessionID, message.packetID, message.fragmentTotal, message.fragmentID, message.destination, message.data)
+	if data == nil {
+		message.release()
 		return nil
 	}
-	item, _ := d.packetMap.LoadOrStore(m.packetID, newPacketItem)
-	item.access.Lock()
-	defer item.access.Unlock()
-	if int(m.fragmentTotal) != len(item.messages) {
-		releaseMessages(item.messages)
-		item.messages = make([]*udpMessage, m.fragmentTotal)
-		item.count = 1
-		item.messages[m.fragmentID] = m
-		return nil
-	}
-	if item.messages[m.fragmentID] != nil {
-		m.releaseMessage()
-		return nil
-	}
-	item.messages[m.fragmentID] = m
-	item.count++
-	if int(item.count) != len(item.messages) {
-		return nil
-	}
-	newMessage := allocMessage()
-	newMessage.sessionID = m.sessionID
-	newMessage.packetID = m.packetID
-	newMessage.destination = item.messages[0].destination
-	var finalLength int
-	for _, message := range item.messages {
-		finalLength += message.data.Len()
-	}
-	if finalLength > 0 {
-		newMessage.data = buf.NewSize(finalLength)
-		for _, message := range item.messages {
-			newMessage.data.Write(message.data.Bytes())
-			message.releaseMessage()
-		}
-		item.messages = nil
-		return newMessage
-	} else {
-		newMessage.releaseMessage()
-		for _, message := range item.messages {
-			message.releaseMessage()
-		}
-	}
-	item.messages = nil
-	return nil
-}
-
-func newPacketItem() *packetItem {
-	return new(packetItem)
+	message.data, message.destination = data, destination
+	return message
 }
 
 func decodeUDPMessage(message *udpMessage, data []byte) error {
-	reader := bytes.NewReader(data)
-	err := binary.Read(reader, binary.BigEndian, &message.sessionID)
+	if len(data) < 8 {
+		return io.ErrUnexpectedEOF
+	}
+	message.sessionID = binary.BigEndian.Uint32(data)
+	message.packetID = binary.BigEndian.Uint16(data[4:])
+	message.fragmentID = data[6]
+	message.fragmentTotal = data[7]
+	data = data[8:]
+	length, n, err := quicvarint.Parse(data)
 	if err != nil {
 		return err
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.packetID)
-	if err != nil {
-		return err
+	if length > protocol.MaxAddressLength {
+		return E.New("invalid address length")
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentID)
-	if err != nil {
-		return err
+	data = data[n:]
+	if len(data) < int(length) {
+		return io.ErrUnexpectedEOF
 	}
-	err = binary.Read(reader, binary.BigEndian, &message.fragmentTotal)
-	if err != nil {
-		return err
-	}
-	message.destination, err = protocol.ReadVString(reader)
-	if err != nil {
-		return err
-	}
-	message.data = buf.As(data[len(data)-reader.Len():])
+	message.destination = string(data[:length])
+	message.data = buf.As(data[length:])
 	return nil
 }

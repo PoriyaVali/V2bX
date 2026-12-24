@@ -6,7 +6,7 @@
   "module_sum": "h1:9fqgzsOwlTtDQ83kSbtcdSNHkctXqOjBpzgWUHOxEiM=",
   "go_mod_sum": "h1:3QuzuhcfVrYNDkKPuPsMd/goaOGSTEUyDBbFlBaGx48=",
   "patch": "sing-box-tls-lifecycle.patch",
-  "patch_sha256": "75206125d69eede352f0234293b8657416f8fb37e3594a29c39db18c35db51f7",
+  "patch_sha256": "c38f753d4f461e10156e3ed7bee617ef9455c528fc5dd2dc91e40ea98894ee85",
   "files": [
     {
       "path": "common/tls/std_server.go",
@@ -66,7 +66,7 @@
     {
       "path": "protocol/shadowsocks/inbound_multi.go",
       "base_sha256": "6c159e20e7f127c6faa6fd2f40ba8228a87000d95a5a05ac1baa2d3d2bec7fca",
-      "patched_sha256": "4efe0af4974e0a55c13aca5024727ef0d47bc44658ea9aba171df0e48e28fc24"
+      "patched_sha256": "bb93005e56dfed8554c23a0254c4b7e40892b5a8b469e13617589178fd6fbaa2"
     },
     {
       "path": "protocol/vmess/inbound.go",
@@ -172,6 +172,41 @@
       "path": "route/route.go",
       "base_sha256": "3c3453f207b1b4cad59b50b2a6c0606cfb386c2f9f628bfc871e728f7018d0c3",
       "patched_sha256": "558d9b8b727d8d05dabe62ac70e02cef58dc8f3d70b6d36aa20f157dc1501be2"
+    },
+    {
+      "path": "common/listener/listener.go",
+      "base_sha256": "af8dc8fe9602590a10439b9b1e9461e953685261f4f3a950f6e357319906f54b",
+      "patched_sha256": "9c3b93334f49536e77b0b90fc4cff6fe95ba5aec9f767dad657abcc65d9051ec"
+    },
+    {
+      "path": "common/listener/listener_udp.go",
+      "base_sha256": "538b45545fdca760c2be4501e7b5e8295fdee170c58724dbfd63c1f5882522ca",
+      "patched_sha256": "0823e82edabc4b8acdf2ed9cbc01d5005346687edd7cf439f9648374f964bd60"
+    },
+    {
+      "path": "common/listener/listener_udp_test.go",
+      "base_sha256": null,
+      "patched_sha256": "ed2968ce142399dfdb18f47a561c7d6dfa5f44c4c25845c426d4323cd0db4987"
+    },
+    {
+      "path": "common/uot/router.go",
+      "base_sha256": "7daaa523609b6e6aeb7477274bf5360b14299cd83462b900315780160254639d",
+      "patched_sha256": "5de45881ddfce0a3a23883e4bc4a84810208f9984ad93f62dab481a3f46fa25e"
+    },
+    {
+      "path": "protocol/shadowsocks/inbound.go",
+      "base_sha256": "3fdb4f792d1cb3e0da723bd0353fca6b02517732b42ad07c86b8257049f09ab1",
+      "patched_sha256": "5f4d7cbe1cd73c4713d4da59b4dd8be5a3b2cf247a11b4e16e6990f43fb67bee"
+    },
+    {
+      "path": "protocol/shadowsocks/refused_test.go",
+      "base_sha256": null,
+      "patched_sha256": "4bc44ae3f28986a45ac81de3ee1bb453a246ea18bb4f51b9b748d5c9a8436169"
+    },
+    {
+      "path": "route/conn.go",
+      "base_sha256": "e2c50e01101c53b0570f8d7b60b0fee3aa4a99cec22cc6f4d4ed261e41780bb4",
+      "patched_sha256": "a10a3f1eaaf78d041e4b2f8a9e22536e6f00cca0f85259f25ef5b3f2f72858e3"
     }
   ]
 }

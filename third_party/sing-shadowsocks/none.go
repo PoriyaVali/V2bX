@@ -5,11 +5,11 @@ import (
 	"net"
 	"net/netip"
 
+	"github.com/sagernet/sing-shadowsocks/internal/udpnat"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/udpnat"
 )
 
 const MethodNone = "none"
@@ -179,7 +179,7 @@ func NewNoneService(udpTimeout int64, handler Handler) Service {
 	s := &NoneService{
 		handler: handler,
 	}
-	s.udpNat = udpnat.New[netip.AddrPort](udpTimeout, handler)
+	s.udpNat = udpnat.New[netip.AddrPort](handler)
 	return s
 }
 
@@ -211,15 +211,15 @@ func (s *NoneService) NewPacket(ctx context.Context, conn N.PacketConn, buffer *
 	}
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	s.udpNat.NewPacket(ctx, metadata.Source.AddrPort(), buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
-		return &nonePacketWriter{conn, natConn}
+	s.udpNat.NewPacket(metadata.Source.AddrPort(), buffer, metadata, func(natConn *udpnat.Conn) (context.Context, N.PacketWriter) {
+		return ctx, &nonePacketWriter{conn, natConn}
 	})
 	return nil
 }
 
 type nonePacketWriter struct {
 	source N.PacketConn
-	nat    N.PacketConn
+	nat    *udpnat.Conn
 }
 
 func (w *nonePacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
@@ -229,7 +229,7 @@ func (w *nonePacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksad
 		buffer.Release()
 		return err
 	}
-	return w.source.WritePacket(buffer, M.SocksaddrFromNet(w.nat.LocalAddr()))
+	return w.source.WritePacket(buffer, w.nat.Client())
 }
 
 func (w *nonePacketWriter) Upstream() any {

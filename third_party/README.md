@@ -7,8 +7,8 @@ requiring a dependency upgrade.
 | Local module | Upstream version | Changed source |
 | --- | --- | --- |
 | `sing-anytls` | [`github.com/anytls/sing-anytls@v0.0.11`](https://github.com/anytls/sing-anytls/tree/v0.0.11) | `service.go`: publish an immutable authentication table atomically; acknowledge a new stream (SYNACK) when it opens rather than after the dial; close a stream whose destination cannot be read. `session/session.go`: a control frame's write deadline covers only its own write, and one stuck behind a write that has stopped moving closes the session; data larger than one frame is split, and only its first piece is copied. `session/stream.go`, `session/client.go`: why a stream closed is published atomically, and its hook is there before it can close |
-| `sing-shadowsocks` | [`github.com/sagernet/sing-shadowsocks@v0.2.8`](https://github.com/SagerNet/sing-shadowsocks/tree/v0.2.8) | `shadowaead_2022/service_multi.go`: publish PSK, identity and cipher tables as one immutable generation; change one user without preparing the others again. `shadowaead/users.go`, `attempt.go` (new) and `service_multi.go`: find the user of a connection or packet among thousands. `shadowaead/aead.go`, `protocol.go`, `service.go` and `shadowaead_2022/protocol.go`, `service.go`: readers and writers hold a buffer only while there is data in it, refuse a chunk longer than the protocol allows, and pad with zeros |
-| `sing-quic` | [`github.com/sagernet/sing-quic@v0.6.5`](https://github.com/SagerNet/sing-quic/tree/v0.6.5) | `tuic/service.go`: publish paired user/password tables atomically and admit one authentication stream per session; close the connection of a user who is removed. `hysteria/service.go`: replace the user table atomically; close the connection of a user who is removed. `hysteria2/service.go`: publish the user/password table atomically, track sessions and close connections on user removal or password rotation, and mark sessions authenticated atomically only after BBR admission checks. `hysteria2/internal/protocol/proxy.go`: send the padding that was made for a response |
+| `sing-shadowsocks` | [`github.com/sagernet/sing-shadowsocks@v0.2.8`](https://github.com/SagerNet/sing-shadowsocks/tree/v0.2.8) | `shadowaead_2022/service_multi.go`: publish PSK, identity and cipher tables as one immutable generation; change one user without preparing the others again. `shadowaead/users.go`, `attempt.go` (new) and `service_multi.go`: find the user of a connection or packet among thousands. `shadowaead/aead.go`, `protocol.go`, `service.go` and `shadowaead_2022/protocol.go`, `service.go`: readers and writers hold a buffer only while there is data in it, refuse a chunk longer than the protocol allows, and pad with zeros. `internal/udpnat` (new), and `none.go`, `shadowaead/service.go`, `service_multi.go`, `shadowaead_2022/service.go`, `service_multi.go`, `relay.go`, which use it: UDP sessions that do not wait for each other |
+| `sing-quic` | [`github.com/sagernet/sing-quic@v0.6.5`](https://github.com/SagerNet/sing-quic/tree/v0.6.5) | `tuic/service.go`: publish paired user/password tables atomically and admit one authentication stream per session; close the connection of a user who is removed. `hysteria/service.go`: replace the user table atomically; close the connection of a user who is removed. `hysteria2/service.go`: publish the user/password table atomically, track sessions and close connections on user removal or password rotation, and mark sessions authenticated atomically only after BBR admission checks. `hysteria2/internal/protocol/proxy.go`: send the padding that was made for a response. `internal/datagram` (new), and in all three `packet.go`, `service.go`, `service_packet.go`, `client.go`, `client_packet.go`, `hysteria/protocol.go`, `tuic/protocol.go`, `address.go`, `congestion.go`: datagrams in as few messages as the path allows, put together within bounds, several at a time; limits for what a client may open |
 | `sing-vmess` | [`github.com/wyx2685/sing-vmess@v0.0.0-20250723121437-95d5ab59ff92`](https://github.com/wyx2685/sing-vmess/tree/95d5ab59ff92) | `vless/vision_utls.go`: Vision takes the metacubex/utls connections sing-box 1.13's REALITY server makes. `vless/vision.go`: the TLS connection's address is carried as a pointer, not a uintptr; a connection type without input buffers is refused. `vless/service.go` and `service.go`: publish paired user/flow/key tables atomically so concurrent updates cannot race or tear handshakes. `users.go` (new) and `service.go`: find the user of a VMess connection among thousands, and keep the derived keys of users who stay. `chunk_batch.go` (new) and `protocol.go`: the chunks of one write leave together; `chunk_length_stream.go`, `chunk_length_aead.go`: a write that fails gives its lock back; `service.go`, `client.go`: room for that. `mux.go`, `mux_stream.go` (new), `mux_handler.go` (new): the mux.cool server, written anew. `vless/vision.go`: a block header cut in two is put together; padding is zeros. `go.mod`, `go.sum`: require metacubex/utls |
 | `metacubex-sing` | [`github.com/metacubex/sing@v0.5.8`](https://github.com/MetaCubeX/sing/tree/v0.5.8) | `common/canceler/packet_timeout.go`, `common/canceler/packet_wait.go`: a UDP session's activity time and timeout behind a lock, as upstream sing has them |
 | `metacubex-sing-vmess` | [`github.com/metacubex/sing-vmess@v0.2.5`](https://github.com/MetaCubeX/sing-vmess/tree/v0.2.5) | What `sing-vmess` has for the users of a VMess connection, its chunks and mux.cool, in the same files but for the module they import: `users.go`, `chunk_batch.go`, `mux.go`, `mux_stream.go` (all but `mux.go` new), `protocol.go`, `chunk_length_stream.go`, `chunk_length_aead.go`. `service.go`, `client.go` and `mux_handler.go` (new) fit them to mihomo's handlers. `go.mod`: the version of the language |
@@ -162,3 +162,58 @@ QUIC-like uploads of 400 Mbit/s take this much CPU per GB:
 `mux_test.go` has a client that writes and reads frame by frame, for all of the
 above, and a fuzz test. `cmd/irboard_mux_test.go` runs an Xray client with mux
 against every core.
+
+## UDP of Shadowsocks
+
+All users of a Shadowsocks node send their datagrams to one socket, and one
+goroutine reads it. It put each into the queue of its session, and waited if
+there were 64 in it. The queue of a user at the speed limit is always full: as
+long as that user went on sending, nobody else's UDP came through, and if the
+session ended at the wrong moment, nobody's did until the node was restarted.
+`core/sing/udp_batch_test.go` has a user do that, and
+`TestSessionsEndAtAnyMoment` ends sessions while datagrams arrive.
+
+`internal/udpnat` never waits. What a session has no room for, 512 datagrams or
+512 KB, is lost, as on a link that is too slow. Two more things went wrong with
+the sessions: one that ended took the one that had followed it out of the table
+and closed it, and the answers of a Shadowsocks 2022 session went to the address
+it began from, not to the one its client had moved to.
+
+Answers are sealed and sent as many at a time as there are.
+
+## Datagrams over QUIC
+
+TUIC and both Hysterias carry a UDP datagram in one QUIC message, or in pieces if
+it does not fit. Each had its own code to put the pieces together, and TUIC's
+added up their lengths in 16 bits: a subscriber who sent two pieces of 40 KB made
+the server write 80 KB to a buffer for 14. That ended the process, and with it
+every node on it (`core/sing/tuic_datagrams_test.go`). What a client never
+finished was kept for ten seconds, however much it was. `internal/datagram` does
+it for all three. It has places for 64 unfinished datagrams of a connection, and
+drops one that is longer than UDP allows. An address cut short, or longer than
+the protocol allows, is refused.
+
+A message was taken to have room for 1,200 bytes. A QUIC connection inside of the
+tunnel sends datagrams of 1,250 and more, so each of them went in two. quic-go
+finds out how large a packet the path takes, but a message that has no room in
+one it throws away without a word. It tells the congestion control the size:
+`Path` stands in between and learns it there. If the client has moved to another
+address since, it is back to what every path takes.
+
+A client could open 2^60 streams at a time, and the server had a goroutine and a
+buffer for each. It is 4,096 now, as with V2bX's Hysteria2 core. TUIC reads no
+stream of a client before it knows who that is.
+
+QUIC-like traffic of 400 Mbit/s, in datagrams of 1,250 bytes, takes this much CPU
+per GB on the sing core, with all of the above and `common/udprelay`:
+
+| | down before | now | up before | now |
+| --- | --- | --- | --- | --- |
+| Shadowsocks aes-128-gcm | 10.2 s | 7.2 s | 8.0 s | 5.6 s |
+| Shadowsocks 2022 aes-128-gcm | 8.4 s | 5.7 s | 6.6 s | 3.8 s |
+| VLESS over TLS | 8.3 s | 5.5 s | 7.1 s | 4.3 s |
+| VMess over WebSocket | 8.4 s | 5.4 s | 7.9 s | 5.6 s |
+| Trojan | 7.4 s | 4.4 s | 7.3 s | 6.3 s |
+| AnyTLS | 16.7 s | 5.9 s | 12.1 s | 8.6 s |
+| Hysteria2 | 18.4 s | 11.8 s | 15.4 s | 11.3 s |
+| TUIC | 19.4 s | 12.2 s | 15.5 s | 11.5 s |

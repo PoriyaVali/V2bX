@@ -137,9 +137,13 @@ jobs:
             github.com/xtls/xray-core/transport/internet/grpc/encoding \
             github.com/xtls/xray-core/transport/internet/splithttp \
             github.com/sagernet/sing-box/protocol/anytls \
+            github.com/sagernet/sing-box/protocol/shadowsocks \
             github.com/sagernet/sing-box/protocol/tuic \
             github.com/sagernet/sing-quic/tuic \
+            github.com/sagernet/sing-quic/hysteria2 \
             github.com/sagernet/sing-quic/hysteria2/internal/protocol \
+            github.com/sagernet/sing-quic/internal/datagram \
+            github.com/sagernet/sing-shadowsocks/internal/udpnat \
             github.com/sagernet/sing-shadowsocks/shadowaead \
             github.com/sagernet/sing-shadowsocks/shadowaead_2022 \
             github.com/xtls/xray-core/proxy/shadowsocks \

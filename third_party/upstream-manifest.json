@@ -132,11 +132,13 @@
     "version": "v0.2.8",
     "directory": "sing-shadowsocks",
     "modified_files": [
+      "none.go",
       "shadowaead/aead.go",
       "shadowaead/protocol.go",
       "shadowaead/service.go",
       "shadowaead/service_multi.go",
       "shadowaead_2022/protocol.go",
+      "shadowaead_2022/relay.go",
       "shadowaead_2022/service.go",
       "shadowaead_2022/service_multi.go"
     ],
@@ -189,7 +191,7 @@
       {
         "path": "none.go",
         "upstream_sha256": "f6d260b54feee2c529a58c1c82596d732e9796afdc84026b726b677259719cfd",
-        "patched_sha256": "f6d260b54feee2c529a58c1c82596d732e9796afdc84026b726b677259719cfd"
+        "patched_sha256": "75d8552d848a7f2b6b230578a3fb8b7b7f48cd7f3798d6f88366c59a8f0901e2"
       },
       {
         "path": "README.md",
@@ -209,12 +211,12 @@
       {
         "path": "shadowaead/service.go",
         "upstream_sha256": "f6f0a46f04d21c4e62b1e5289140af3766b4cf026b8e73f1f6fed20425972924",
-        "patched_sha256": "5fff9b2ccbc18ae0b70ed9ded5fc55e2326442fe52584037b530227485823661"
+        "patched_sha256": "3777bbba967666ac0afe13f9a43db98fefa4094eaf7b48cae89bc63b1370e260"
       },
       {
         "path": "shadowaead/service_multi.go",
         "upstream_sha256": "5173c5a663d11395ce9a50c69153a53b47640bddde11bb43906e5714debbf12c",
-        "patched_sha256": "ddc2f55be092bdcd895b58ba0179e2b317984b71732ab395c02e34975da546e5"
+        "patched_sha256": "84599fe0a609c58ac2e80903216cf1dec251a93f253d5ce62196b209bd0f2c3f"
       },
       {
         "path": "shadowaead_2022/protocol.go",
@@ -224,17 +226,17 @@
       {
         "path": "shadowaead_2022/relay.go",
         "upstream_sha256": "858e9a9e8f64ebe57e09a96c794852b33c3da70e35f7dacc17922dc941437d55",
-        "patched_sha256": "858e9a9e8f64ebe57e09a96c794852b33c3da70e35f7dacc17922dc941437d55"
+        "patched_sha256": "b53034fc2b17d93f7ac4200a7a69dba4185de1da5ead910022da0e1528bd5534"
       },
       {
         "path": "shadowaead_2022/service.go",
         "upstream_sha256": "1e8a23112b31e59a0af5e6e68f1c2581464dd5a8db4734dd939744b63dfc35b8",
-        "patched_sha256": "fdaa878a7d212ca649d337537045a4ef956fd4f66e2dde84b1b314e84019a125"
+        "patched_sha256": "8ab41f6e95bd042db98dbb0e078a84c2ee4f74b91598088e038b64b44c3c4729"
       },
       {
         "path": "shadowaead_2022/service_multi.go",
         "upstream_sha256": "bcfe41fb547eb6eedc15d53e4de564bc4055c9bfe0419e3d98cbbffb26cbc0b2",
-        "patched_sha256": "5ac6518b89e77c1f1f9839b3821524c8994c765f61a5aac1c7a0006230b26b5e"
+        "patched_sha256": "7ea98655b93aa4b436fcd13aacc4ef2dce8c39fc0a5467f361136f8588fb456e"
       },
       {
         "path": "shadowaead_2022/service_multi_test.go",
@@ -301,6 +303,26 @@
       {
         "path": "shadowaead_2022/users_test.go",
         "patched_sha256": "4a3c45e9628f0d236e41971be0528a9413d3126ecec86c2d6a0acd591f7af6b3"
+      },
+      {
+        "path": "internal/udpnat/conn.go",
+        "patched_sha256": "b562d79d84e30f503c2ddea79569aa2b54fd7ee7c5eed4c05a1012316e785b16"
+      },
+      {
+        "path": "internal/udpnat/seal.go",
+        "patched_sha256": "210ef72bdcded25a9d97a14a2b21b51d7229bb7aa2acf93b025875c8091249eb"
+      },
+      {
+        "path": "internal/udpnat/service.go",
+        "patched_sha256": "ad4a5b9429d5752076fe0f05a79b12f4afd2a7fb5bd4187cabde10941a55bd8d"
+      },
+      {
+        "path": "internal/udpnat/udpnat_test.go",
+        "patched_sha256": "e864a04f7f5450555523ae60a6fc90ac73e3fff65af97311c6b94355c095b6ba"
+      },
+      {
+        "path": "shadowaead/udp_session_test.go",
+        "patched_sha256": "68f012813b1b4f19fdd73b5771ada478ddc5239b0a9bc0667469970c78dd6001"
       }
     ]
   },
@@ -309,10 +331,26 @@
     "version": "v0.6.5",
     "directory": "sing-quic",
     "modified_files": [
+      "hysteria/client.go",
+      "hysteria/client_packet.go",
+      "hysteria/packet.go",
+      "hysteria/protocol.go",
       "hysteria/service.go",
+      "hysteria/service_packet.go",
+      "hysteria2/client.go",
+      "hysteria2/client_packet.go",
       "hysteria2/internal/protocol/proxy.go",
+      "hysteria2/packet.go",
       "hysteria2/service.go",
-      "tuic/service.go"
+      "hysteria2/service_packet.go",
+      "tuic/address.go",
+      "tuic/client.go",
+      "tuic/client_packet.go",
+      "tuic/congestion.go",
+      "tuic/packet.go",
+      "tuic/protocol.go",
+      "tuic/service.go",
+      "tuic/service_packet.go"
     ],
     "files": [
       {
@@ -563,12 +601,12 @@
       {
         "path": "hysteria/client.go",
         "upstream_sha256": "2bd7e62ce62f3408182e1941c8814fc8885ad4f68418d87f4422be3b87ea1ba3",
-        "patched_sha256": "2bd7e62ce62f3408182e1941c8814fc8885ad4f68418d87f4422be3b87ea1ba3"
+        "patched_sha256": "010adcb17545c49c2233108ab4b0a3f3ae0be5676ed4b645be4e0f4e62248b41"
       },
       {
         "path": "hysteria/client_packet.go",
         "upstream_sha256": "dd53420799fad7590cd66a061a9a50ea59f3c4ba2f1271ba85bce573165ebef7",
-        "patched_sha256": "dd53420799fad7590cd66a061a9a50ea59f3c4ba2f1271ba85bce573165ebef7"
+        "patched_sha256": "31fd2fd757c228bd09450835a769852da2e982376bce941663542320cd547d88"
       },
       {
         "path": "hysteria/congestion/brutal.go",
@@ -588,7 +626,7 @@
       {
         "path": "hysteria/packet.go",
         "upstream_sha256": "924676deb90dac0bb16873cf3bf87737f14bb80601f0f49732d6c99257fc1a77",
-        "patched_sha256": "924676deb90dac0bb16873cf3bf87737f14bb80601f0f49732d6c99257fc1a77"
+        "patched_sha256": "396abb80fa67dac5e9a6a02afe80d55e5b09b296376fc11343adce7dc5bf7f5a"
       },
       {
         "path": "hysteria/packet_wait.go",
@@ -598,17 +636,17 @@
       {
         "path": "hysteria/protocol.go",
         "upstream_sha256": "be013c8d0e1e8230040a1bc428b69df28978fdd0baa33185a38f609c03cf1604",
-        "patched_sha256": "be013c8d0e1e8230040a1bc428b69df28978fdd0baa33185a38f609c03cf1604"
+        "patched_sha256": "4554f15a03e7c1d50d70961dd1f02c0b3f6e8649ce8c5f91152c12037e7b47bb"
       },
       {
         "path": "hysteria/service.go",
         "upstream_sha256": "51fa3841b26468bd28de6251c85780c103f231786657443f8288dfdb64f605f8",
-        "patched_sha256": "9c8bd199a4a921fa2707e40653b70a99bc52521d2f21f8041b915ae151d0b4dc"
+        "patched_sha256": "3db566c7bedb509876fab179b19bdacac79e5b91ba0089aed4859effe48107b3"
       },
       {
         "path": "hysteria/service_packet.go",
         "upstream_sha256": "dca5be0ddefaae6427f22776734ddc9743a426878fd135a611e541718c7cddcc",
-        "patched_sha256": "dca5be0ddefaae6427f22776734ddc9743a426878fd135a611e541718c7cddcc"
+        "patched_sha256": "450cffdf0f71ea3e01a24cc081a901f44cab97c0bb827228d5e8c9dbb42a97da"
       },
       {
         "path": "hysteria/xplus.go",
@@ -618,12 +656,12 @@
       {
         "path": "hysteria2/client.go",
         "upstream_sha256": "655a3b11fb3c7a94af529902c103f441ad8c937f06927d5460ff88db8c9f3983",
-        "patched_sha256": "655a3b11fb3c7a94af529902c103f441ad8c937f06927d5460ff88db8c9f3983"
+        "patched_sha256": "9a047f421eaa9ed6e0768dda749ea6c13cf699f64397997225958a44172e7c6c"
       },
       {
         "path": "hysteria2/client_packet.go",
         "upstream_sha256": "3fc781ad2afca7b87696a0127db73c3dc22b3aea8f14c757da2eb4b9303c7c2f",
-        "patched_sha256": "3fc781ad2afca7b87696a0127db73c3dc22b3aea8f14c757da2eb4b9303c7c2f"
+        "patched_sha256": "9416979d2d55f73938ba73870eb6e4239db5ae3ee76b988da8d53384a39a07e4"
       },
       {
         "path": "hysteria2/internal/protocol/http.go",
@@ -643,7 +681,7 @@
       {
         "path": "hysteria2/packet.go",
         "upstream_sha256": "891f9a732dd0b16f8feb429efdbde39e4cab5f17ef27b0b836280a2fa33495e3",
-        "patched_sha256": "891f9a732dd0b16f8feb429efdbde39e4cab5f17ef27b0b836280a2fa33495e3"
+        "patched_sha256": "db7babf0e6dd4c3e0ba889fa7ad8b55cf74ab73e19fb17a03018d42a015aead2"
       },
       {
         "path": "hysteria2/packet_wait.go",
@@ -658,12 +696,12 @@
       {
         "path": "hysteria2/service.go",
         "upstream_sha256": "685cc74cc1d7a61ee990d5e890621751f3a17a08f2973fa67d99348e54fd4514",
-        "patched_sha256": "a6d183039d962049e3c2e53ef712f40c6433cf9dcdd35967aa2cd5a80aab1a90"
+        "patched_sha256": "487e7a5820eacb5d20c86f55e4fda185ce7b3cc8f9fae2a60ac9ff925d249354"
       },
       {
         "path": "hysteria2/service_packet.go",
         "upstream_sha256": "c03e0a575af90adad3c597a6cbfee7a92ed8046ec7cf30341642e84c6cfe574a",
-        "patched_sha256": "c03e0a575af90adad3c597a6cbfee7a92ed8046ec7cf30341642e84c6cfe574a"
+        "patched_sha256": "51959b024f51b66814f2d685ee8afa992a02eeba12dfcb1aa791729d12ef2e0b"
       },
       {
         "path": "LICENSE",
@@ -693,27 +731,27 @@
       {
         "path": "tuic/address.go",
         "upstream_sha256": "e6ccf63311b791f2291cf533c10b3bf8fabdb911f33efae1b681516c0590041d",
-        "patched_sha256": "e6ccf63311b791f2291cf533c10b3bf8fabdb911f33efae1b681516c0590041d"
+        "patched_sha256": "6c64ce762c03d5bbb493672c78c67d0fef4ce88771c344448b5a1bc01718ee4a"
       },
       {
         "path": "tuic/client.go",
         "upstream_sha256": "333b40727921f4ab8dacd863347ab074fdb7f3ffc92fb87097794cf9f2d13783",
-        "patched_sha256": "333b40727921f4ab8dacd863347ab074fdb7f3ffc92fb87097794cf9f2d13783"
+        "patched_sha256": "71eb371c7a430bc643ecb8d2d684d8b7a07474ed55dea7e634553d427bce2dde"
       },
       {
         "path": "tuic/client_packet.go",
         "upstream_sha256": "4d354b775bf998902d1efd5ce9dfca9fde2e12db622ca4964057075c2dcd1f9c",
-        "patched_sha256": "4d354b775bf998902d1efd5ce9dfca9fde2e12db622ca4964057075c2dcd1f9c"
+        "patched_sha256": "43640e97db523c3c0cbf42895e7428c569acf1d5c7b52e04390733eb7fb60ea7"
       },
       {
         "path": "tuic/congestion.go",
         "upstream_sha256": "6792b6b90c1d50963fa004a53932ace052bacb78c8156a4696fde7fc00e3aa0b",
-        "patched_sha256": "6792b6b90c1d50963fa004a53932ace052bacb78c8156a4696fde7fc00e3aa0b"
+        "patched_sha256": "642d162c7686e9dead174c96e94b9ba52ea0b8b11c518b268df22a297504aac5"
       },
       {
         "path": "tuic/packet.go",
         "upstream_sha256": "026c5874609c2514a849e8bf9c4bcc8dd2d78b3bcc83b32a9c605ceed4b1ae8f",
-        "patched_sha256": "026c5874609c2514a849e8bf9c4bcc8dd2d78b3bcc83b32a9c605ceed4b1ae8f"
+        "patched_sha256": "a5460d1c975c2275f58f4c4aa6ca21703c8d13ffa789bc9cbbf239e5b813bf7a"
       },
       {
         "path": "tuic/packet_wait.go",
@@ -723,17 +761,17 @@
       {
         "path": "tuic/protocol.go",
         "upstream_sha256": "19d2613c78a9884d7c5823b8e9912c8aaf16479670e7be0f20c4d2369a0fda00",
-        "patched_sha256": "19d2613c78a9884d7c5823b8e9912c8aaf16479670e7be0f20c4d2369a0fda00"
+        "patched_sha256": "c515889c7c38db531f452023bdd67dbf075bbf836376203a60da2749f9a64ffd"
       },
       {
         "path": "tuic/service.go",
         "upstream_sha256": "61b709a63ff047de52463fe4402e3a4774ab562d38acd64578aca7782822baf1",
-        "patched_sha256": "ab13b5d120c32a86f8163ac9caa0c84a55649b7b7e6ef140750c6c4908eef87f"
+        "patched_sha256": "ba5cdeae4fa53031d5e9af3ecfbc7ea193ab97215905ab2316630d4372ad448b"
       },
       {
         "path": "tuic/service_packet.go",
         "upstream_sha256": "6381f8b22bde5fa930e0876fcb28825d3f13f9e62265f3a9a17449ffff490bc1",
-        "patched_sha256": "6381f8b22bde5fa930e0876fcb28825d3f13f9e62265f3a9a17449ffff490bc1"
+        "patched_sha256": "32c09e917374b5119f314fec6ee2d8669bc957d0957e1448a73fb10435f7c40b"
       },
       {
         "path": "workflows/debug.yml",
@@ -753,6 +791,22 @@
       {
         "path": "hysteria2/internal/protocol/proxy_test.go",
         "patched_sha256": "39d874d3d751b430258ebdd8f0694c4f39adc58df2a6b21ff55e8db8953f1af7"
+      },
+      {
+        "path": "internal/datagram/batch.go",
+        "patched_sha256": "b56b92ac5f5f4565a4b62c53516b74268b8577cb17ea86c4d646a1cf38dfbf5e"
+      },
+      {
+        "path": "internal/datagram/datagram_test.go",
+        "patched_sha256": "b3de80d1d5d8798d7d0e9f1c78bee72477081a77d3227bec631fed1cb69b9078"
+      },
+      {
+        "path": "internal/datagram/path.go",
+        "patched_sha256": "dc8945e943df7706ff975e007362c25946d4f837638870a1d21522427a587b6d"
+      },
+      {
+        "path": "internal/datagram/pieces.go",
+        "patched_sha256": "53c2a1cf4af04fd5fc085e2ef7de77f9278d11a912ae2e3a17776b853c0b26b2"
       }
     ]
   },

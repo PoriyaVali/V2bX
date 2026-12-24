@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-shadowsocks"
+	"github.com/sagernet/sing-shadowsocks/internal/udpnat"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -25,7 +26,6 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/replay"
-	"github.com/sagernet/sing/common/udpnat"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -73,7 +73,7 @@ func NewService(method string, psk []byte, udpTimeout int64, handler shadowsocks
 		timeFunc: timeFunc,
 
 		replayFilter: replay.NewSimple(60 * time.Second),
-		udpNat:       udpnat.New[uint64](udpTimeout, handler),
+		udpNat:       udpnat.New[uint64](handler),
 		udpSessions: cache.New[uint64, *serverUDPSession](
 			cache.WithAge[uint64, *serverUDPSession](udpTimeout),
 			cache.WithUpdateAgeOnGet[uint64, *serverUDPSession](),
@@ -500,8 +500,8 @@ process:
 	}
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
-	s.udpNat.NewPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
-		return &serverPacketWriter{s, conn, natConn, session, s.udpBlockCipher}
+	s.udpNat.NewPacket(sessionId, buffer, metadata, func(natConn *udpnat.Conn) (context.Context, N.PacketWriter) {
+		return ctx, &serverPacketWriter{s, conn, natConn, session, s.udpBlockCipher}
 	})
 	return nil
 }
@@ -513,31 +513,47 @@ func (s *Service) NewError(ctx context.Context, err error) {
 type serverPacketWriter struct {
 	*Service
 	source         N.PacketConn
-	nat            N.PacketConn
+	nat            *udpnat.Conn
 	session        *serverUDPSession
 	udpBlockCipher cipher.Block
 }
 
 func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	var hdrLen int
+	header, padding, trailer := w.Layout(buffer.Len(), destination)
+	buffer.ExtendHeader(header)
+	buffer.Extend(trailer)
+	err := w.Seal(buffer.Bytes(), header, padding, destination)
+	if err != nil {
+		buffer.Release()
+		return err
+	}
+	return w.source.WritePacket(buffer, w.nat.Client())
+}
+
+func (w *serverPacketWriter) WriteDatagrams(datagrams [][]byte, sources []M.Socksaddr) error {
+	return udpnat.WriteSealed(w, w.source, w.nat.Client(), datagrams, sources)
+}
+
+// Layout implements udpnat.Sealer.
+func (w *serverPacketWriter) Layout(length int, source M.Socksaddr) (header, padding, trailer int) {
 	if w.udpCipher != nil {
-		hdrLen = PacketNonceSize
+		header = PacketNonceSize
 	}
-
-	var paddingLen int
-	if destination.Port == 53 && buffer.Len() < MaxPaddingLength {
-		paddingLen = mRand.Intn(MaxPaddingLength-buffer.Len()) + 1
+	if source.Port == 53 && length < MaxPaddingLength {
+		padding = mRand.Intn(MaxPaddingLength-length) + 1
 	}
+	header += 16 // packet header
+	header += 1  // header type
+	header += 8  // timestamp
+	header += 8  // remote session id
+	header += 2  // padding length
+	header += padding
+	header += M.SocksaddrSerializer.AddrPortLen(source)
+	return header, padding, shadowaead.Overhead
+}
 
-	hdrLen += 16 // packet header
-	hdrLen += 1  // header type
-	hdrLen += 8  // timestamp
-	hdrLen += 8  // remote session id
-	hdrLen += 2  // padding length
-	hdrLen += paddingLen
-	hdrLen += M.SocksaddrSerializer.AddrPortLen(destination)
-	header := buf.With(buffer.ExtendHeader(hdrLen))
-
+func (w *serverPacketWriter) Seal(packet []byte, headerLen, padding int, source M.Socksaddr) error {
+	header := buf.With(packet[:headerLen])
 	var dataIndex int
 	if w.udpCipher != nil {
 		common.Must1(header.ReadFullFrom(w.session.rng, PacketNonceSize))
@@ -546,36 +562,30 @@ func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 		dataIndex = aes.BlockSize
 	}
 
-	common.Must(
-		binary.Write(header, binary.BigEndian, w.session.sessionId),
-		binary.Write(header, binary.BigEndian, w.session.nextPacketId()),
-		header.WriteByte(HeaderTypeServer),
-		binary.Write(header, binary.BigEndian, uint64(w.time().Unix())),
-		binary.Write(header, binary.BigEndian, w.session.remoteSessionId),
-		binary.Write(header, binary.BigEndian, uint16(paddingLen)), // padding length
-	)
-
-	if paddingLen > 0 {
+	binary.BigEndian.PutUint64(header.Extend(8), w.session.sessionId)
+	binary.BigEndian.PutUint64(header.Extend(8), w.session.nextPacketId())
+	common.Must(header.WriteByte(HeaderTypeServer))
+	binary.BigEndian.PutUint64(header.Extend(8), uint64(w.time().Unix()))
+	binary.BigEndian.PutUint64(header.Extend(8), w.session.remoteSessionId)
+	binary.BigEndian.PutUint16(header.Extend(2), uint16(padding))
+	if padding > 0 {
 		// What was in this memory before is not for this client.
-		common.Must(header.WriteZeroN(paddingLen))
+		common.Must(header.WriteZeroN(padding))
 	}
-
-	err := M.SocksaddrSerializer.WriteAddrPort(header, destination)
+	err := M.SocksaddrSerializer.WriteAddrPort(header, source)
 	if err != nil {
-		buffer.Release()
 		return err
 	}
 
+	plain := packet[dataIndex : len(packet)-shadowaead.Overhead]
 	if w.udpCipher != nil {
-		w.udpCipher.Seal(buffer.Index(dataIndex), buffer.To(dataIndex), buffer.From(dataIndex), nil)
-		buffer.Extend(shadowaead.Overhead)
+		w.udpCipher.Seal(plain[:0], packet[:dataIndex], plain, nil)
 	} else {
-		packetHeader := buffer.To(aes.BlockSize)
-		w.session.cipher.Seal(buffer.Index(dataIndex), packetHeader[4:16], buffer.From(dataIndex), nil)
-		buffer.Extend(shadowaead.Overhead)
+		packetHeader := packet[:aes.BlockSize]
+		w.session.cipher.Seal(plain[:0], packetHeader[4:16], plain, nil)
 		w.udpBlockCipher.Encrypt(packetHeader, packetHeader)
 	}
-	return w.source.WritePacket(buffer, M.SocksaddrFromNet(w.nat.LocalAddr()))
+	return nil
 }
 
 func (w *serverPacketWriter) FrontHeadroom() int {
