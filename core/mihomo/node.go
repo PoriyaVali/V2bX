@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/PoriyaVali/V2bX/api/panel"
 	"github.com/PoriyaVali/V2bX/common/counter"
@@ -38,6 +39,7 @@ type flow struct {
 	onFinish func()
 	user     *user
 	source   string
+	client   netip.AddrPort // the client's end of the connection it came through
 	ctx      context.Context
 	cancel   context.CancelFunc
 	mu       sync.Mutex
@@ -56,15 +58,22 @@ func (f *flow) attach(c io.Closer) bool {
 	f.closers = append(f.closers, c)
 	return true
 }
-func (f *flow) close() {
+
+// stop ends what the flow is about to do, and has whatever still joins it closed.
+func (f *flow) stop() {
 	f.mu.Lock()
-	if f.closed {
-		f.mu.Unlock()
-		return
-	}
 	f.closed = true
 	f.cancel()
+	f.mu.Unlock()
+}
+
+// close stops the flow and closes its connections. That may take as long as the
+// client likes: see endFlows.
+func (f *flow) close() {
+	f.stop()
+	f.mu.Lock()
 	closers := f.closers
+	f.closers = nil
 	f.mu.Unlock()
 	for _, c := range closers {
 		_ = c.Close()
@@ -99,7 +108,6 @@ type node struct {
 	packets     chan udpJob
 	workers     sync.WaitGroup
 	server      *managedServer
-	sockets     *socketFactory
 	nat         C.NatTable
 	lookup      func(context.Context, string, string) ([]netip.Addr, error)
 	// revoked holds the names removed from the running listener and their
@@ -349,19 +357,8 @@ func (n *node) replaceUsers(next map[string]*user) error {
 	// they start, so their membership changes replace the listener; speed edits
 	// never enter this path. Close and await old flows before publishing a
 	// replacement identity map.
-	flows := n.stopFlows()
 	listening := n.server != nil
-	if n.server != nil {
-		if e = n.server.Close(); e != nil {
-			n.awaitFlows(flows)
-			return e
-		}
-		n.server = nil
-	}
-	if n.sockets != nil {
-		n.sockets.Close()
-	}
-	n.awaitFlows(flows)
+	n.stopServer()
 	n.mu.Lock()
 	n.users = next
 	n.revoked = nil
@@ -378,7 +375,6 @@ func (n *node) replaceUsers(next map[string]*user) error {
 	e = portInUse(prepared.Listen(n), n.listenAddress())
 	if e == nil {
 		n.server = prepared
-		n.sockets = prepared.sockets
 		n.logFields().WithField("users", len(next)).Info("Listening")
 		return nil
 	}
@@ -394,7 +390,6 @@ func (n *node) replaceUsers(next map[string]*user) error {
 			buildErr = old.Listen(n)
 			if buildErr == nil {
 				n.server = old
-				n.sockets = old.sockets
 			} else {
 				_ = old.Close()
 			}
@@ -458,20 +453,66 @@ func (n *node) updateUsers(next map[string]*user) bool {
 		}
 	}
 	n.mu.Unlock()
-	// Do not wait for them: unlike a replacement, nothing here closes the
-	// client transport a flow may be blocked writing to. Their counters stay in
-	// n.records until the flows finish and are drained.
-	for _, f := range removed {
-		f.close()
-	}
+	// Their counters stay in n.records until the flows finish and are drained.
+	n.endFlows(removed)
 	return true
 }
 
-// stopFlows closes every flow and returns them for awaitFlows. Close the node's
-// sockets in between: a flow may be blocked writing to a client that stopped
-// reading (a UDP reply over its stream, a multiplexed stream), and only closing
-// the client's transport ends that write.
-func (n *node) stopFlows() []*flow {
+// goodbye is how long the connections of removed users have to close by
+// themselves.
+const goodbye = time.Second
+
+// endFlows closes flows of users who are gone, while the listener goes on with
+// the others.
+//
+// What a protocol does in its Close may wait for a write on the same connection,
+// and that write for the client: Snell waits for as long as the client likes, a
+// Mieru session for a second. Somebody whose phone has lost its network in the
+// middle of a download must not hold up the node, which reads its users and its
+// settings from the panel in the same turn. All flows close at once, and a client
+// that does not take what is sent to it loses its socket.
+func (n *node) endFlows(flows []*flow) {
+	if len(flows) == 0 {
+		return
+	}
+	closed := make([]atomic.Bool, len(flows))
+	var closing sync.WaitGroup
+	for i, f := range flows {
+		f.stop()
+		closing.Go(func() {
+			f.close()
+			closed[i].Store(true)
+		})
+	}
+	over := make(chan struct{})
+	go func() {
+		closing.Wait()
+		close(over)
+	}()
+	patience := time.NewTimer(goodbye)
+	defer patience.Stop()
+	select {
+	case <-over:
+		return
+	case <-patience.C:
+	}
+	stalled := map[netip.AddrPort]bool{}
+	for i, f := range flows {
+		if !closed[i].Load() {
+			stalled[f.client] = true
+		}
+	}
+	n.server.sockets.drop(func(client netip.AddrPort) bool { return stalled[client] })
+}
+
+// stopServer closes the listener with everything that came in through it, and
+// waits for the flows to end.
+//
+// The clients' sockets go first. A protocol's own Close waits for a client that
+// takes nothing, five seconds in a WebSocket, thirty in an AnyTLS session, and
+// says goodbye to one connection after the other; without a socket there is
+// nothing to wait for.
+func (n *node) stopServer() {
 	n.mu.Lock()
 	flows := make([]*flow, 0, len(n.flows))
 	for f := range n.flows {
@@ -479,33 +520,43 @@ func (n *node) stopFlows() []*flow {
 	}
 	n.mu.Unlock()
 	for _, f := range flows {
-		f.close()
+		f.stop()
 	}
-	return flows
-}
-func (n *node) awaitFlows(flows []*flow) {
-	for _, f := range flows {
-		<-f.done
+	if n.server == nil {
+		return
 	}
+	finish := func() {
+		for _, f := range flows {
+			go f.close()
+		}
+		for _, f := range flows {
+			<-f.done
+		}
+	}
+	if n.server.leavesClients {
+		// The QUIC library ends its connections when it finds the socket gone,
+		// unless the listener was closed before it looked.
+		n.server.sockets.Close()
+		finish()
+	} else {
+		n.server.sockets.drop(func(netip.AddrPort) bool { return true })
+	}
+	if e := n.server.Close(); e != nil && !errors.Is(e, net.ErrClosed) {
+		n.logFields().WithField("err", e).Debug("Closing the listener")
+	}
+	n.server = nil
+	finish()
 }
 func (n *node) close() error {
 	n.mu.Lock()
 	n.closed = true
 	n.cancel()
 	n.mu.Unlock()
-	flows := n.stopFlows()
-	var err error
-	if n.server != nil {
-		err = n.server.Close()
-		n.server = nil
-	}
-	if n.sockets != nil {
-		n.sockets.Close()
-	}
-	n.awaitFlows(flows)
+	n.stopServer()
 	n.workers.Wait()
+	var err error
 	if n.gateway != nil {
-		err = errors.Join(err, n.gateway.Close())
+		err = n.gateway.Close()
 	}
 	_ = n.cover.Close()
 	return err

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/PoriyaVali/V2bX/common/counter"
@@ -80,7 +81,7 @@ func (n *node) admit(m *C.Metadata, generation uint64, source string) (*flow, *c
 		return nil, nil, refusedError{uid: u.id, reason: "device limit reached on the user's other nodes"}
 	}
 	ctx, cancel := context.WithCancel(n.ctx)
-	f := &flow{user: u, source: source, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	f := &flow{user: u, source: source, client: netip.AddrPortFrom(m.SrcIP.Unmap(), m.SrcPort), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	n.flows[f] = struct{}{}
 	u.activeConns++
 	if u.sourceFlows == nil {
@@ -271,6 +272,9 @@ func (n *node) handleTCP(client net.Conn, m *C.Metadata, generation uint64) {
 		return
 	}
 	defer n.finish(f)
+	if waiting == nil {
+		client = &closableConn{Conn: client}
+	}
 	if !f.attach(client) {
 		return
 	}
@@ -292,6 +296,9 @@ func (n *node) handleTCP(client net.Conn, m *C.Metadata, generation uint64) {
 		failed(e)
 		n.logDestination(e, f.user.id, source, "tcp", m)
 		return
+	}
+	if n.gateway != nil {
+		remote = &closableConn{Conn: remote}
 	}
 	n.logAccepted(f.user.id, source, "tcp", m)
 	if !f.attach(remote) || waiting != nil && waiting.connected() != nil {
@@ -318,6 +325,44 @@ func (n *node) handleTCP(client net.Conn, m *C.Metadata, generation uint64) {
 		f.close()
 	}
 	<-done
+}
+
+// closableConn is a connection of the library that Close ends while something is
+// written to it.
+//
+// A TCP connection lets go of a write when it is closed. Some of the library's do
+// not: a QUIC stream of Hysteria2 forgets the write, which then never returns, not
+// even when the client is gone, and its flow counted as a device for as long as
+// the node ran; Snell waits for it before it closes. All of them give a write up
+// at its deadline.
+type closableConn struct {
+	net.Conn
+	writes atomic.Int32
+	closed atomic.Bool
+}
+
+func (c *closableConn) Write(b []byte) (int, error) {
+	c.writes.Add(1)
+	defer c.writes.Add(-1)
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *closableConn) Close() error {
+	c.closed.Store(true)
+	if c.writes.Load() > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now())
+	}
+	return c.Conn.Close()
+}
+
+func (c *closableConn) CloseWrite() error {
+	if writer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return writer.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 // A TCP FIN ends one direction. Keep the other direction alive for protocols

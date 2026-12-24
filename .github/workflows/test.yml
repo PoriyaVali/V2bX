@@ -130,6 +130,7 @@ jobs:
             github.com/sagernet/sing-box/transport/v2rayhttp \
             github.com/sagernet/sing-box/transport/v2rayhttpupgrade \
             github.com/sagernet/sing-box/transport/v2raygrpclite \
+            github.com/sagernet/sing-box/transport/v2raywebsocket \
             github.com/xtls/xray-core/common/singbridge \
             github.com/xtls/xray-core/transport/internet/grpc/encoding \
             github.com/sagernet/sing-box/protocol/anytls \
@@ -202,7 +203,7 @@ jobs:
         run: |
           go test -count=1 -timeout 20m \
             -tags "sing xray hysteria2 with_quic with_grpc with_utls with_wireguard with_acme with_gvisor mdns trusttunnel mihomo" \
-            ./cmd -run '^(TestIrboardServedNodes(OnEveryCore|RefuseBlockedDatagrams|BillCutOffAndLimit)|TestEveryCoreResolvesThroughTheForwarder)$'
+            ./cmd -run '^(TestIrboardServedNodes(OnEveryCore|RefuseBlockedDatagrams|BillCutOffAndLimit|LetAStalledUserGo)|TestEveryCoreResolvesThroughTheForwarder)$'
 
       - name: Go formatting (changed files)
         if: always()

@@ -3,7 +3,7 @@
 //
 //	mihomoclient PROFILE.json TARGET [udp|udp-refused SECOND]
 //	mihomoclient PROFILE.json TARGET bulk SIZE
-//	mihomoclient PROFILE.json TARGET hold
+//	mihomoclient PROFILE.json TARGET hold|stall
 //	mihomoclient PROFILE.json TARGET upload|download SIZE
 //	mihomoclient PROFILE.json TARGET udp-bulk COUNT SIZE
 //
@@ -15,10 +15,12 @@
 //
 // "bulk" echoes SIZE random bytes over TCP. "hold" echoes over TCP, prints
 // "ready", waits for a line on stdin, then echoes again over the same
-// connection and prints "open" or "closed: ERROR". "upload" and "download"
-// move SIZE bytes one way against an internal/tcpmeter server, and print
-// "ok ms=N", how long it took. "udp-bulk" echoes COUNT datagrams of SIZE
-// bytes, as internal/udpecho's Bulk does, and prints "ok sent=N received=M".
+// connection and prints "open" or "closed: ERROR". "stall" reads the beginning
+// of what a server sends after a word, prints "ready", and reads nothing more
+// until there is a line on stdin. "upload" and "download" move SIZE bytes one
+// way against an internal/tcpmeter server, and print "ok ms=N", how long it
+// took. "udp-bulk" echoes COUNT datagrams of SIZE bytes, as internal/udpecho's
+// Bulk does, and prints "ok sent=N received=M".
 //
 // With MIHOMOCLIENT_INNER_TLS set, a TCP connection speaks TLS to TARGET
 // through the proxy, as a browser does, trusting any certificate.
@@ -84,7 +86,7 @@ func run(mode string) error {
 	}
 	defer p.Close()
 	timeout := 8 * time.Second
-	if udp || mode == "hold" || mode == "upload" || mode == "download" {
+	if udp || mode == "hold" || mode == "stall" || mode == "upload" || mode == "download" {
 		// A UDP session lasts as long as its context, and the checks resend;
 		// a held connection outlives a removal on the node, and a metered
 		// transfer a speed limit.
@@ -137,6 +139,16 @@ func run(mode string) error {
 			return err
 		}
 		return bulk(conn, size)
+	case "stall":
+		if _, err := conn.Write([]byte("go")); err != nil {
+			return err
+		}
+		if _, err := io.ReadFull(conn, make([]byte, 1000)); err != nil {
+			return err
+		}
+		fmt.Println("ready")
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		os.Exit(0)
 	case "hold":
 		if err := echo(conn); err != nil {
 			return err
@@ -265,9 +277,9 @@ func main() {
 	if len(os.Args) > 3 {
 		mode = os.Args[3]
 	}
-	args := map[string]int{"": 3, "udp": 5, "udp-refused": 5, "bulk": 5, "hold": 4, "upload": 5, "download": 5, "udp-bulk": 6}
+	args := map[string]int{"": 3, "udp": 5, "udp-refused": 5, "bulk": 5, "hold": 4, "stall": 4, "upload": 5, "download": 5, "udp-bulk": 6}
 	if want, ok := args[mode]; !ok || len(os.Args) != want {
-		fmt.Println("usage: mihomoclient PROFILE.json TARGET [udp|udp-refused SECOND | bulk SIZE | hold | upload SIZE | download SIZE | udp-bulk COUNT SIZE]")
+		fmt.Println("usage: mihomoclient PROFILE.json TARGET [udp|udp-refused SECOND | bulk SIZE | hold | stall | upload SIZE | download SIZE | udp-bulk COUNT SIZE]")
 		os.Exit(2)
 	}
 	// A connection that ignores its deadline must not hold up the test.

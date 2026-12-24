@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,10 @@ type managedServer struct {
 	// inner is the infrastructure the listener reaches on its own, keyed by
 	// innerAddress: a ShadowTLS handshake server, a cover site.
 	inner map[string]bool
+	// leavesClients says that Close ends no connection of a client. The QUIC
+	// library then leaves them to time out, which takes half a minute, and with
+	// them whatever waits to be sent; only losing the socket ends them at once.
+	leavesClients bool
 }
 
 // allowInner lets the listener reach address on its own.
@@ -351,6 +356,7 @@ func (n *node) buildServer(users map[string]*user) (*managedServer, error) {
 			u[name] = v.password
 		}
 		var e error
+		s.leavesClients = true
 		s.inbound, e = I.NewHysteria2(&I.Hysteria2Option{BaseOption: base, Users: u, Certificate: cert, PrivateKey: key, Obfs: v.ObfsType, ObfsPassword: v.ObfsPassword, IgnoreClientBandwidth: v.Ignore_Client_Bandwidth, Up: bandwidth(v.UpMbps), Down: bandwidth(v.DownMbps)})
 		if e != nil {
 			return nil, e
@@ -365,6 +371,7 @@ func (n *node) buildServer(users map[string]*user) (*managedServer, error) {
 			u[v.uuid] = v.password
 		}
 		var e error
+		s.leavesClients = true
 		s.inbound, e = I.NewTuic(&I.TuicOption{BaseOption: base, Allow0RTT: &v.ZeroRTTHandshake, Users: u, Certificate: cert, PrivateKey: key, CongestionController: v.CongestionControl})
 		if e != nil {
 			return nil, e
@@ -464,6 +471,29 @@ func (s *socketFactory) add(c ioCloser) bool {
 	s.items[c] = struct{}{}
 	s.mu.Unlock()
 	return true
+}
+
+// drop closes the connections of the clients that gone names by their address.
+func (s *socketFactory) drop(gone func(client netip.AddrPort) bool) {
+	s.mu.Lock()
+	var items []*trackedConn
+	for c := range s.items {
+		if conn, ok := c.(*trackedConn); ok && gone(clientAddress(conn.RemoteAddr())) {
+			items = append(items, conn)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range items {
+		_ = c.Close()
+	}
+}
+
+// clientAddress is addr as a socket's address, or nothing if it is none.
+func clientAddress(addr net.Addr) netip.AddrPort {
+	if a, ok := addr.(interface{ AddrPort() netip.AddrPort }); ok {
+		return netip.AddrPortFrom(a.AddrPort().Addr().Unmap(), a.AddrPort().Port())
+	}
+	return netip.AddrPort{}
 }
 func (s *socketFactory) remove(c ioCloser) { s.mu.Lock(); delete(s.items, c); s.mu.Unlock() }
 func (s *socketFactory) Close() {

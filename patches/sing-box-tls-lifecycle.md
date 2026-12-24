@@ -113,6 +113,16 @@ client went away. A user removed and added back in that time could not
 connect. `Tun` now returns when the connection is closed
 (`server_close_test.go`).
 
+## Closing a WebSocket connection whose client takes nothing
+
+`transport/v2raywebsocket`: `Close` wrote a close frame first. If the client had
+stopped reading in the middle of a download, the frame waited behind the one
+being written for up to 15 seconds, and with it whoever closed the connection:
+V2bX, when the panel removes a user, and the node's next report and next look at
+its users with it. A frame that is under way is now cut off together with the
+connection, and otherwise the client has a second to take the close frame
+(`close_test.go`).
+
 ## Another server for the gRPC transport
 
 `transport/v2ray/transport.go` has a variable `GRPCServer`. V2bX sets it to serve

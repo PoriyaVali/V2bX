@@ -6,7 +6,7 @@
   "module_sum": "h1:9fqgzsOwlTtDQ83kSbtcdSNHkctXqOjBpzgWUHOxEiM=",
   "go_mod_sum": "h1:3QuzuhcfVrYNDkKPuPsMd/goaOGSTEUyDBbFlBaGx48=",
   "patch": "sing-box-tls-lifecycle.patch",
-  "patch_sha256": "5229596809c26acb8f558a90fb85dedb030488f7565ba741b8a616ec7e773122",
+  "patch_sha256": "ae25c83bb628c14b5b45cff07f84554bfe88e6814436a5043d2cc42d38e0b0e6",
   "files": [
     {
       "path": "common/tls/std_server.go",
@@ -97,6 +97,21 @@
       "path": "transport/v2ray/transport.go",
       "base_sha256": "3ff90cfde30a7b25db84174f61715c54b1a6f1242ac823469e877c655a971189",
       "patched_sha256": "51630346308abdb5d69c3efd52faf7926e3cf1fb9524795364319d452d52e3ab"
+    },
+    {
+      "path": "transport/v2raywebsocket/close_test.go",
+      "base_sha256": null,
+      "patched_sha256": "eb6c67d4f4883eaf0168341a28d0d066abab464f384d582e8474dcc395f9a119"
+    },
+    {
+      "path": "transport/v2raywebsocket/conn.go",
+      "base_sha256": "bdc818678b316eff6fce8e700918c146020d399397f42050f7804d1197d74762",
+      "patched_sha256": "681eee26db1c1672cff5049e74ee2e156b33a046348030d7cbeec935acfccae2"
+    },
+    {
+      "path": "transport/v2raywebsocket/writer.go",
+      "base_sha256": "42457b80706b85a03b848d9b74bdc41e3c596778729e0ed7e6ea4ef33f065b13",
+      "patched_sha256": "f4a9be0cdc30251a35be1e525905114b722dac96fb33a369b34206c1e904eb63"
     }
   ]
 }

@@ -59,6 +59,7 @@ type ledgerPanel struct {
 	mu      sync.Mutex
 	users   servedResponse
 	served  string // the ETag of the user list V2bX last fetched
+	polls   int    // how often it asked for it
 	seen    map[string]bool
 	traffic map[int][2]int64
 	pushes  int // the traffic reports received, empty ones included
@@ -137,6 +138,7 @@ func (p *ledgerPanel) handler(config []byte) http.Handler {
 			p.mu.Lock()
 			u := p.users
 			p.served = u.ETag
+			p.polls++
 			p.mu.Unlock()
 			if r.Header.Get("If-None-Match") == u.ETag {
 				w.WriteHeader(http.StatusNotModified)
@@ -353,6 +355,9 @@ type ledgerClient struct {
 	// hold opens a TCP connection and echoes over it; still echoes over it
 	// again and closes it.
 	hold func(innerTLS bool) (still func() error, err error)
+	// stall has a server send without an end, and takes only the beginning of
+	// it.
+	stall func(target string) (end func(), err error)
 }
 
 // innerTLS speaks TLS to the target over conn, trusting any certificate.
@@ -428,6 +433,31 @@ func connClient(name string, g *ledgerTargets, dial func(target string) (net.Con
 			}
 			return func() error { defer conn.Close(); return echoes(conn) }, nil
 		},
+		stall: func(target string) (func(), error) {
+			conn, err := dial(target)
+			if err != nil {
+				return nil, err
+			}
+			begun := make(chan error, 1)
+			go func() {
+				if _, err := conn.Write([]byte("go")); err != nil {
+					begun <- err
+					return
+				}
+				_, err := io.ReadFull(conn, make([]byte, 1000))
+				begun <- err
+			}()
+			select {
+			case err = <-begun:
+			case <-time.After(10 * time.Second):
+				err = errors.New("nothing came in 10 seconds")
+			}
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+			return func() { _ = conn.Close() }, nil
+		},
 	}
 }
 
@@ -464,6 +494,32 @@ func clashClient(program, profile string, g *ledgerTargets) ledgerClient {
 			return time.Duration(ms) * time.Millisecond, nil
 		}
 	}
+	// wait starts the client and waits until it has done its part.
+	wait := func(inner bool, args ...string) (*exec.Cmd, io.Writer, *bufio.Scanner, error) {
+		cmd := exec.Command(program, append([]string{profile}, args...)...)
+		if inner {
+			cmd.Env = append(os.Environ(), "MIHOMOCLIENT_INNER_TLS=1")
+		}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		cmd.Stderr = cmd.Stdout
+		if err := cmd.Start(); err != nil {
+			return nil, nil, nil, err
+		}
+		lines := bufio.NewScanner(stdout)
+		if !lines.Scan() || lines.Text() != "ready" {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return nil, nil, nil, fmt.Errorf("mihomo did not hold a connection: %s", lines.Text())
+		}
+		return cmd, stdin, lines, nil
+	}
 	return ledgerClient{
 		name: "mihomo",
 		bulk: func(size int, inner bool) error {
@@ -480,27 +536,9 @@ func clashClient(program, profile string, g *ledgerTargets) ledgerClient {
 			return err
 		},
 		hold: func(inner bool) (func() error, error) {
-			cmd := exec.Command(program, profile, target(inner), "hold")
-			if inner {
-				cmd.Env = append(os.Environ(), "MIHOMOCLIENT_INNER_TLS=1")
-			}
-			stdin, err := cmd.StdinPipe()
+			cmd, stdin, lines, err := wait(inner, target(inner), "hold")
 			if err != nil {
 				return nil, err
-			}
-			stdout, err := cmd.StdoutPipe()
-			if err != nil {
-				return nil, err
-			}
-			cmd.Stderr = cmd.Stdout
-			if err := cmd.Start(); err != nil {
-				return nil, err
-			}
-			lines := bufio.NewScanner(stdout)
-			if !lines.Scan() || lines.Text() != "ready" {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-				return nil, fmt.Errorf("mihomo did not hold a connection: %s", lines.Text())
 			}
 			return func() error {
 				defer func() { _ = cmd.Wait() }()
@@ -512,6 +550,16 @@ func clashClient(program, profile string, g *ledgerTargets) ledgerClient {
 					return errors.New(lines.Text())
 				}
 				return nil
+			}, nil
+		},
+		stall: func(target string) (func(), error) {
+			cmd, _, _, err := wait(false, target, "stall")
+			if err != nil {
+				return nil, err
+			}
+			return func() {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
 			}, nil
 		},
 	}

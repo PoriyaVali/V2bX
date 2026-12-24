@@ -16,8 +16,8 @@ var (
 type ManagedWriter struct {
 	writer  buf.Writer
 	manager *LinkManager
-	// end ends a link that closing its writer and interrupting its reader
-	// may not: one an inbound handed to DispatchLink. nil for a pipe.
+	// end ends a link that an inbound handed to DispatchLink, whose reader and
+	// writer are its own. nil for a pipe, which ends when it is closed.
 	end func()
 }
 
@@ -82,10 +82,14 @@ func (m *LinkManager) CloseAll() {
 	m.links = make(map[*ManagedWriter]buf.Reader)
 	m.mu.Unlock()
 	for w, r := range links {
+		if w.end != nil {
+			// Closing the writer would wait for what is being written, and that
+			// for the client to take it, while whoever removes the user holds up
+			// the whole core.
+			w.end()
+			continue
+		}
 		common.Close(w)
 		common.Interrupt(r)
-		if w.end != nil {
-			w.end()
-		}
 	}
 }

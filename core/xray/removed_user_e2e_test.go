@@ -42,8 +42,8 @@ var vlessTransports = map[string]struct {
 	"httpupgrade": {network: "httpupgrade", settings: `{"path":"/up"}`, stream: `{"network":"httpupgrade","httpupgradeSettings":{"path":"/up"}}`},
 	"grpc":        {network: "grpc", settings: `{"serviceName":"gun"}`, stream: `{"network":"grpc","grpcSettings":{"serviceName":"gun"}}`},
 	"xhttp":       {network: "xhttp", settings: `{"path":"/xh","mode":"auto"}`, stream: `{"network":"xhttp","xhttpSettings":{"path":"/xh","mode":"auto"}}`},
-	"tls":         {network: "tcp", tls: true, stream: `{"network":"tcp"}`},
-	"tls vision":  {network: "tcp", tls: true, flow: "xtls-rprx-vision", stream: `{"network":"tcp"}`},
+	"tls":         {network: "tcp", tls: true, stream: `{"network":"tcp",%s}`},
+	"tls vision":  {network: "tcp", tls: true, flow: "xtls-rprx-vision", stream: `{"network":"tcp",%s}`},
 }
 
 // vlessNode runs this core with one VLESS node over the named transport and
@@ -81,7 +81,7 @@ func vlessNode(t *testing.T, transport string, speedLimit int) vlessTestNode {
 		certFile, keyFile, sum := xhttpCertificate(t)
 		security, v.Tls = panel.Tls, panel.Tls
 		opts.CertConfig = &conf.CertConfig{CertMode: "file", CertDomain: xhttpTestHost, CertFile: certFile, KeyFile: keyFile}
-		stream = fmt.Sprintf(`{"network":"tcp","security":"tls","tlsSettings":{"serverName":%q,"fingerprint":"chrome","pinnedPeerCertSha256":%q}}`, xhttpTestHost, sum)
+		stream = fmt.Sprintf(stream, fmt.Sprintf(`"security":"tls","tlsSettings":{"serverName":%q,"fingerprint":"chrome","pinnedPeerCertSha256":%q}`, xhttpTestHost, sum))
 	}
 	n.info = &panel.NodeInfo{Type: "vless", Security: security, VAllss: v, Common: &v.CommonNode}
 	if err := n.x.AddNode(n.tag, n.info, opts); err != nil {
@@ -190,6 +190,67 @@ func TestRemovedUsersVLESSConnectionsEnd(t *testing.T) {
 			waitLinksOf(t, n.x, n.tag, 0)
 		})
 	}
+}
+
+// Removing a user whose client does not take what it asked for waited for it, up
+// to a quarter of an hour. Meanwhile no traffic was reported, for anybody, and
+// no other user was added or removed.
+func TestRemovingAUserWhoReadsNothingHoldsNobodyUp(t *testing.T) {
+	for transport := range vlessTransports {
+		if transport == "xhttp" {
+			continue // the transport itself waits
+		}
+		t.Run(transport, func(t *testing.T) {
+			n := vlessNode(t, transport, 0)
+			conn := n.dial(t, flood(t))
+			if _, err := conn.Write([]byte("go")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(conn, make([]byte, 1000)); err != nil {
+				t.Fatal(err)
+			}
+			waitLinks(t, n.x, n.tag, 1)
+			time.Sleep(500 * time.Millisecond) // which fills all buffers on the way
+			removed := make(chan struct{})
+			go func() {
+				n.remove(t)
+				close(removed)
+			}()
+			select {
+			case <-removed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("the node waits for a client that reads nothing")
+			}
+			waitLinks(t, n.x, n.tag, 0)
+		})
+	}
+}
+
+// flood sends without an end to whoever connects.
+func flood(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				for b := make([]byte, 1<<16); ; {
+					if _, err := c.Write(b); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return l.Addr().String()
 }
 
 func waitLinksOf(t *testing.T, x *Xray, tag string, want int) {

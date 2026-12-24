@@ -273,10 +273,14 @@ access under the name. Gaining a first or losing a last user also replaces it.
 The other protocols' SDK authentication tables are fixed when their listener
 starts, so their membership changes rebuild that node's listener and disconnect
 its sessions; clients must reconnect. Removing users the node does not have
-changes nothing. Rebuilds and retirement close the node's sockets before
-awaiting its flows, so a client that stopped reading cannot hold one up with a
-blocked write; an in-place removal does not wait for the removed flows.
-Other nodes are isolated. Preparation failures keep the existing listener;
+changes nothing. A client that stopped reading in the middle of a download
+cannot hold any of this up: rebuilds and retirement close the clients' sockets
+before the protocols say goodbye on them, and an in-place removal gives the
+connections of removed users a second to close before it takes away the sockets
+of those that are still waiting. Clients of Hysteria2 and TUIC are not told that
+their listener was rebuilt and find out by their own idle timeout, up to half a
+minute later; where users change often, the sing or hysteria2 core serves these
+two better. Other nodes are isolated. Preparation failures keep the existing listener;
 bind failures attempt rollback and return any rollback error. Speed/device
 limit edits do not rebuild listeners or disconnect established sessions.
 
