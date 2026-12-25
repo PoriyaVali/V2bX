@@ -60,22 +60,7 @@ type answer struct {
 // The notes say what was answered only once resent. Check closes pc.
 func Check(pc net.PacketConn, first, second netip.AddrPort) (notes []string, err error) {
 	defer pc.Close()
-	answers := make(chan answer, 8)
-	failed := make(chan error, 1)
-	go func() {
-		for {
-			buf := make([]byte, 65535)
-			n, from, err := pc.ReadFrom(buf)
-			if err != nil {
-				failed <- err
-				return
-			}
-			select {
-			case answers <- answer{buf[:n], from}:
-			default:
-			}
-		}
-	}()
+	answers, failed := read(pc)
 	quic := make([]byte, QUICSized)
 	_, _ = rand.Read(quic)
 	steps := []struct {
@@ -97,6 +82,46 @@ func Check(pc net.PacketConn, first, second netip.AddrPort) (notes []string, err
 		}
 	}
 	return notes, nil
+}
+
+// CheckNames sends datagrams over one session through pc: to a server by its
+// address, to the same one by name, and to a second one by name, in turn. An
+// answer bears what the datagram was sent to: whoever maps names to addresses of
+// its own, as FakeIP does, knows its peers by nothing else. CheckNames closes pc.
+func CheckNames(pc net.PacketConn, address, name, second net.Addr) error {
+	defer pc.Close()
+	answers, failed := read(pc)
+	for i := range 2 {
+		for _, to := range []net.Addr{address, name, second} {
+			if _, err := exchangeWith(pc, answers, failed, fmt.Appendf(nil, "to %v, %d", to, i), to, func(from net.Addr) bool {
+				return from != nil && from.String() == to.String()
+			}); err != nil {
+				return fmt.Errorf("a datagram to %v: %w", to, err)
+			}
+		}
+	}
+	return nil
+}
+
+// read gives what comes through pc, until that fails.
+func read(pc net.PacketConn) (<-chan answer, <-chan error) {
+	answers := make(chan answer, 8)
+	failed := make(chan error, 1)
+	go func() {
+		for {
+			buf := make([]byte, 65535)
+			n, from, err := pc.ReadFrom(buf)
+			if err != nil {
+				failed <- err
+				return
+			}
+			select {
+			case answers <- answer{buf[:n], from}:
+			default:
+			}
+		}
+	}()
+	return answers, failed
 }
 
 // Refused checks that a node drops a datagram its rules refuse without
@@ -201,9 +226,12 @@ func Bulk(pc net.PacketConn, to netip.AddrPort, count, size int) (sent, received
 // exchange sends payload to to until it is answered, and returns how many
 // times it was sent.
 func exchange(pc net.PacketConn, answers <-chan answer, failed <-chan error, payload []byte, to netip.AddrPort) (int, error) {
-	addr := net.UDPAddrFromAddrPort(to)
+	return exchangeWith(pc, answers, failed, payload, net.UDPAddrFromAddrPort(to), func(from net.Addr) bool { return Same(from, to) })
+}
+
+func exchangeWith(pc net.PacketConn, answers <-chan answer, failed <-chan error, payload []byte, to net.Addr, is func(from net.Addr) bool) (int, error) {
 	for sent := 1; sent <= Resends; sent++ {
-		if _, err := pc.WriteTo(payload, addr); err != nil {
+		if _, err := pc.WriteTo(payload, to); err != nil {
 			return sent, err
 		}
 		wait := time.NewTimer(Wait)
@@ -215,7 +243,7 @@ func exchange(pc net.PacketConn, answers <-chan answer, failed <-chan error, pay
 					continue // an earlier datagram, answered late
 				}
 				wait.Stop()
-				if !Same(a.from, to) {
+				if !is(a.from) {
 					return sent, fmt.Errorf("the answer came from %v, not %v", a.from, to)
 				}
 				return sent, nil

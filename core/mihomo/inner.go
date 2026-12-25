@@ -42,7 +42,7 @@ func (t *nodeTunnel) relayInner(client net.Conn, m *C.Metadata) {
 	if !t.inner[address] {
 		return
 	}
-	d, e := t.dialer("tcp")
+	d, e := t.dialer()
 	if e != nil {
 		return
 	}

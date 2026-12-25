@@ -3,6 +3,7 @@ package xray
 import (
 	"fmt"
 	"github.com/PoriyaVali/V2bX/common/smartdns"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/stats"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
@@ -33,6 +35,11 @@ var (
 
 func init() {
 	vCore.RegisterCore("xray", New)
+	// Xray keeps a copy of Go's resolver, from before package smartdns replaced
+	// it, and freedom looks up each name with it before it connects. That went
+	// past V2bX's forwarder: to the machine's resolvers over UDP, for every
+	// connection, and a lost packet was a connection that waited 5 seconds.
+	xnet.DefaultResolver = net.DefaultResolver
 }
 
 // Xray Structure

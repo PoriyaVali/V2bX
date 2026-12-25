@@ -547,7 +547,7 @@ func TestTrustTunnelDropsDatagramsNobodyTakes(t *testing.T) {
 	left, right := net.Pipe()
 	defer left.Close()
 	d := &datagramStream{tunnelStream: &pipeStream{Conn: right}}
-	d.flows.alive = true
+	d.ctx, d.cancel = context.WithCancel(t.Context())
 	sent := 0
 	for range 1000 {
 		n, e := d.send(&[36]byte{}, make([]byte, 1200))

@@ -183,7 +183,7 @@ func TestGatewayFailureNeverDialsDirect(t *testing.T) {
 	if _, err := n.dialTCP(ctx, []netip.Addr{dst.Addr()}, dst.Port()); !errors.Is(err, errGatewayDial) {
 		t.Fatal("failed upstream allowed direct TCP")
 	}
-	if _, err := n.dialUDP(ctx, dst.String()); !errors.Is(err, errGatewayDial) {
+	if _, err := n.gatewayPacket(ctx, dst); !errors.Is(err, errGatewayDial) {
 		t.Fatal("unexpected UDP")
 	}
 }

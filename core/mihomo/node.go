@@ -35,17 +35,16 @@ type user struct {
 	sourceFlows          map[string]int                     // active flows per source IP, guarded by node.mu
 }
 type flow struct {
-	control  bool
-	onFinish func()
-	user     *user
-	source   string
-	client   netip.AddrPort // the client's end of the connection it came through
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	closed   bool
-	closers  []io.Closer
-	done     chan struct{}
+	control bool
+	user    *user
+	source  string
+	client  netip.AddrPort // the client's end of the connection it came through
+	ctx     context.Context
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	closed  bool
+	closers []io.Closer
+	done    chan struct{}
 }
 
 func (f *flow) attach(c io.Closer) bool {
@@ -80,11 +79,6 @@ func (f *flow) close() {
 	}
 }
 
-type udpJob struct {
-	packet     C.UDPPacket
-	metadata   C.Metadata
-	generation uint64
-}
 type node struct {
 	gateway     C.Proxy
 	gatewayUDP  bool
@@ -104,9 +98,7 @@ type node struct {
 	users       map[string]*user // authenticated name, never a client-provided UID
 	records     []*user          // removed identities retained until their counters are drained
 	flows       map[*flow]struct{}
-	udp         map[udpKey]*udpFlow
-	packets     chan udpJob
-	workers     sync.WaitGroup
+	udp         map[udpKey]*association
 	server      *managedServer
 	nat         C.NatTable
 	lookup      func(context.Context, string, string) ([]netip.Addr, error)
@@ -137,7 +129,7 @@ func newNode(tag string, info *panel.NodeInfo, opt *conf.Options, cfg conf.Mihom
 		return nil, errors.New("mihomo credentials must include {{uuid}} in the username or password")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	n := &node{tag: tag, info: info, options: opt, config: cfg, limiter: l, ctx: ctx, cancel: cancel, users: map[string]*user{}, flows: map[*flow]struct{}{}, udp: map[udpKey]*udpFlow{}, packets: make(chan udpJob, 256), nat: nat.New(), lookup: net.DefaultResolver.LookupNetIP}
+	n := &node{tag: tag, info: info, options: opt, config: cfg, limiter: l, ctx: ctx, cancel: cancel, users: map[string]*user{}, flows: map[*flow]struct{}{}, udp: map[udpKey]*association{}, nat: nat.New(), lookup: net.DefaultResolver.LookupNetIP}
 	// A Sudoku listener relays a failed handshake to its fallback, so a
 	// prober finds a web site where it would otherwise find a closed socket;
 	// one of a TrustTunnel node would find a proxy that wants a password.
@@ -171,8 +163,6 @@ func newNode(tag string, info *panel.NodeInfo, opt *conf.Options, cfg conf.Mihom
 			return nil, e
 		}
 	}
-	n.workers.Add(1)
-	go n.udpWorker()
 	return n, nil
 }
 
@@ -553,7 +543,6 @@ func (n *node) close() error {
 	n.cancel()
 	n.mu.Unlock()
 	n.stopServer()
-	n.workers.Wait()
 	var err error
 	if n.gateway != nil {
 		err = n.gateway.Close()

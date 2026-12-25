@@ -40,6 +40,28 @@ And what a client could make a node hold:
   until the connection ended: 11 KB for each DNS query of a phone that stays
   connected all day (`transport/shadowquic/packet.go`).
 
-Tests: `transport/shadowquic/state_test.go`, and in V2bX
-`core/mihomo/crafted_datagrams_test.go`, which sends all of this to running nodes,
-and `shadowquic_test.go`.
+And what UDP lost on its way:
+
+- **An association that is over.** Only the listener sees the client end one, and
+  it told nobody. A packet now has the association's context (`UDPPacketContext`
+  in `constant/adapters.go`), and with it the node ends what it keeps for that at
+  once, where it used to wait for two quiet minutes. Hysteria 2 has no message for
+  it. TUIC's ends with a Dissociate, the others' with their stream.
+- A client that no longer read could keep its association for good: the end of it
+  waited for the answer that was being written. The connection is closed first now
+  (`listener/sing/sing.go`).
+- **Trojan** ended an association at the first packet to a domain, which is what
+  sing-box's and Xray's clients send, and at the first of more than 8 KB. It cut an
+  answer of more than 8 KB into several. The client gets no part of one now: many
+  clients end the association for a packet of that size
+  (`transport/trojan/trojan.go`, `listener/trojan`).
+- **Plain VLESS**, which Xray's clients use for the ports 53 and 443, wrote each
+  answer in two pieces, and with it two TLS records and two system calls. And
+  nothing in it says whom it is from, so it has to be from whom the client asked
+  (`listener/sing_vless/service.go`; `third_party` has the same for plain VMess
+  and for UDP over TCP with one destination).
+
+Tests: `transport/shadowquic/state_test.go`, `transport/trojan/packet_test.go`,
+`listener/sing/sing_test.go`, `listener/sing_vless/service_test.go`, and in V2bX
+`core/mihomo/crafted_datagrams_test.go`, which sends the messages above to running
+nodes, `udp_test.go` and `shadowquic_test.go`.

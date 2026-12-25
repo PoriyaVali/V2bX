@@ -5,7 +5,7 @@
   "module_sum": "h1:4O5d7B4kXPGt34uK8f7Wrxzi25xNm0pGvUusvuBaU/c=",
   "go_mod_sum": "h1:JmJlJVMk6w66wxd9usKYsDhcdZ5sXTOIuiJj8y4vOTo=",
   "patch": "mihomo-listeners.patch",
-  "patch_sha256": "94ad7eec3d4197b56e65306896636b545e6546d83e8e5b0c676f1caf1740ead6",
+  "patch_sha256": "d601e6fa8a78149b4935a6d824a7966f8f6761b9c66aa3b57f826a3c7fe4c35c",
   "files": [
     {
       "path": "adapter/inbound/util.go",
@@ -60,12 +60,12 @@
     {
       "path": "transport/tuic/v5/server.go",
       "base_sha256": "c3a42fe35eec3330a45ab1e09237cc90fbbd5cd4edcb846f944e54777c3957c1",
-      "patched_sha256": "71e0c551f13cb54dc54f5e45991131d2ecd7f73044c15f971547e00dc3bacfcf"
+      "patched_sha256": "4e59a6d041abe1e45d6a8b8ac40fcf5e1e11904414beb031e0cfe8a3d7da820b"
     },
     {
       "path": "transport/shadowquic/packet.go",
       "base_sha256": "f06d5033e2b702be926464012c5b4ea096e35fb1170537b73bcf939847c37d55",
-      "patched_sha256": "48189f7504d835f8813c76517a82d59214d75b5d767320852aa5c2a836bedc27"
+      "patched_sha256": "b5639fbf627c699e04e6b3df31cded6fb6c8e5436f6ae00d0f6c305b22e9f14d"
     },
     {
       "path": "transport/shadowquic/protocol.go",
@@ -80,7 +80,72 @@
     {
       "path": "transport/shadowquic/state_test.go",
       "base_sha256": null,
-      "patched_sha256": "dfb506cd65eac904e28fbc4dc7c2bdefb4a3d2e468fa47e034d40404b2b4f004"
+      "patched_sha256": "7e879afb4cffcea1884a3f28d0d176223822c73d0fabd9e3a6bc704e82621295"
+    },
+    {
+      "path": "constant/adapters.go",
+      "base_sha256": "ac639e5f9d3b07c80455ff43a189a63a456eee04da5cababf3792a955ad13bc2",
+      "patched_sha256": "a668ea13f401f9f44cfbfe5bb3860ff45db6391909284fb28de1b6f1aacf8cb4"
+    },
+    {
+      "path": "listener/mieru/server.go",
+      "base_sha256": "97ccb01f59a5562586cc2e5118a6ca42c3b2db3afa0000e19ce71dfb410702fb",
+      "patched_sha256": "c621ab6bdb9ff979374896196b65e396a656106951f98a7394e2fab8ebeacd8a"
+    },
+    {
+      "path": "listener/sing/sing.go",
+      "base_sha256": "1f13e9785cb7b1737e1baf2130bc4af1b5fd31b4b7f2a235b0a6f335b81e51d9",
+      "patched_sha256": "61d05fc4aed9848b0a45dd0a624ad7702dbd3863740bfae469257d8ab53a3418"
+    },
+    {
+      "path": "listener/sing/sing_test.go",
+      "base_sha256": null,
+      "patched_sha256": "7f7337fbb4d05c5da2cf025e725e9001f013e66b359edcd54b558e6cff558753"
+    },
+    {
+      "path": "listener/sing_vless/service.go",
+      "base_sha256": "6235f6ba7c42386e267d73c3ec068e7ac735f29c289a88734fdf4fb20f14e765",
+      "patched_sha256": "b11e37dd80f400b8ff83f2a0a58dce5a17f20979f1b7589c80bdebda8109b7db"
+    },
+    {
+      "path": "listener/sing_vless/service_test.go",
+      "base_sha256": null,
+      "patched_sha256": "dfcb6fef12c56603ba6a97256c5cadd735918efbe629fac1180bb283b8c1d8ae"
+    },
+    {
+      "path": "listener/snell/server.go",
+      "base_sha256": "c700ebe2c84754e3c30a271517a4faca064a77acbbb8758e25b65fb552c32df2",
+      "patched_sha256": "a1615c2c034dd3fc67a1ab305ea7e1fa0b9b361fff30fa443dd2f8826ac53115"
+    },
+    {
+      "path": "listener/sudoku/server.go",
+      "base_sha256": "c5cd37828ee728209e85f99ca9496f1d2005b1da200e88548276561d8d0cf060",
+      "patched_sha256": "cb4aaab1056a042045272a8269225e15970b21e795724de2a82782b91739521a"
+    },
+    {
+      "path": "listener/trojan/packet.go",
+      "base_sha256": "20df86ea717963e4af496457ccf031c1157b116808e53946962dc5a74e7b9656",
+      "patched_sha256": "d2ec5790c4b9de32772413e665f47bc2f39de762bcb681a07618cbe75d9748e9"
+    },
+    {
+      "path": "listener/trojan/server.go",
+      "base_sha256": "1148e627be47e1846fc51de225528f21d83f14e27f5e3979f3b1b689ebb05a86",
+      "patched_sha256": "d2f160635ae4bcbb2618c923329ceeadcdad00e457dec0b730dcdaa93d7e2830"
+    },
+    {
+      "path": "transport/shadowquic/server.go",
+      "base_sha256": "764a0700e0bb3c61a5a8aefbc7811b2a49e1cbc6665e2b2f37b7c15ff3c73492",
+      "patched_sha256": "db3a3ba9bcb1e64126b6ca4fd327f29e47a2c8ef70811cff4c38bec1ef2b62d2"
+    },
+    {
+      "path": "transport/trojan/packet_test.go",
+      "base_sha256": null,
+      "patched_sha256": "25c37e0ded2ac0bcb1dd7cc2557b43977c7d0d69b0bdedba04789cb65f5497de"
+    },
+    {
+      "path": "transport/trojan/trojan.go",
+      "base_sha256": "7bee68a84c0f01d4e4962787cd816b84a40f321c21e4bd299470b0ddd2f5f4c8",
+      "patched_sha256": "0e124415d9c6da9fd3f3350be79a992d0472811af79f3325bbf5faafb9b2a8f1"
     }
   ]
 }

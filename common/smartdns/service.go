@@ -171,16 +171,9 @@ func (s *Service) Close() {
 // Resolver is a Go resolver that asks the forwarder. It still reads
 // /etc/hosts and resolv.conf's search list itself.
 func (s *Service) Resolver() *net.Resolver {
-	addr := s.addr.String()
 	return &net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			if strings.HasPrefix(network, "tcp") {
-				return d.DialContext(ctx, "tcp4", addr)
-			}
-			return d.DialContext(ctx, "udp4", addr)
-		},
+		Dial:     func(context.Context, string, string) (net.Conn, error) { return s.connect(), nil },
 	}
 }
 
@@ -254,23 +247,52 @@ func (s *Service) serveConn(conn net.Conn) {
 
 // handle answers one packed query; nil for what is not a query.
 func (s *Service) handle(raw []byte, overUDP bool) []byte {
+	req := question(raw)
+	if req == nil {
+		return nil
+	}
+	resp := s.kept(req)
+	if resp == nil {
+		resp = s.ask(req)
+	}
+	return pack(req, resp, overUDP)
+}
+
+// question unpacks a query; nil for what is none.
+func question(raw []byte) *dns.Msg {
 	req := new(dns.Msg)
 	if err := req.Unpack(raw); err != nil || req.Response {
 		return nil
 	}
-	var resp *dns.Msg
-	if req.Opcode != dns.OpcodeQuery || len(req.Question) != 1 {
-		// Nothing to key a cache on: asked as it is.
-		resp = s.resolve(req)
-	} else {
-		key := cacheKey(req)
-		var shouldPrefetch bool
-		if resp, shouldPrefetch = s.cache.getWithPrefetch(key, time.Now()); resp == nil {
-			resp = s.shared(key, req)
-		} else if shouldPrefetch {
-			s.prefetch(key, req)
-		}
+	return req
+}
+
+// keyed is whether there is something in req to key a cache on.
+func keyed(req *dns.Msg) bool { return req.Opcode == dns.OpcodeQuery && len(req.Question) == 1 }
+
+// kept is the answer that the cache has, or nil.
+func (s *Service) kept(req *dns.Msg) *dns.Msg {
+	if !keyed(req) {
+		return nil
 	}
+	key := cacheKey(req)
+	resp, expiring := s.cache.getWithPrefetch(key, time.Now())
+	if expiring {
+		s.prefetch(key, req)
+	}
+	return resp
+}
+
+// ask asks the resolvers.
+func (s *Service) ask(req *dns.Msg) *dns.Msg {
+	if !keyed(req) {
+		return s.resolve(req)
+	}
+	return s.shared(cacheKey(req), req)
+}
+
+// pack makes resp the answer to req.
+func pack(req, resp *dns.Msg, overUDP bool) []byte {
 	resp.Id = req.Id
 	// The name as the client spelled it, which some check.
 	if len(resp.Question) == len(req.Question) {
@@ -285,7 +307,12 @@ func (s *Service) handle(raw []byte, overUDP bool) []byte {
 		resp.Truncate(limit)
 	}
 	out, err := resp.Pack()
-	if err != nil {
+	if err == nil && len(out) > dns.MaxMsgSize {
+		// It came with its names compressed, and goes no other way.
+		resp.Compress = true
+		out, err = resp.Pack()
+	}
+	if err != nil || len(out) > dns.MaxMsgSize {
 		fail := new(dns.Msg)
 		fail.SetRcode(req, dns.RcodeServerFailure)
 		out, _ = fail.Pack()
@@ -427,15 +454,10 @@ func init() {
 }
 
 func dialResolver(ctx context.Context, network, address string) (net.Conn, error) {
-	var d net.Dialer
 	if s := active.Load(); s != nil {
-		address = s.addr.String()
-		if strings.HasPrefix(network, "tcp") {
-			network = "tcp4"
-		} else {
-			network = "udp4"
-		}
+		return s.connect(), nil
 	}
+	var d net.Dialer
 	return d.DialContext(ctx, network, address)
 }
 

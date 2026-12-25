@@ -23,7 +23,7 @@ var (
 )
 
 // maxSniffedPackets bounds the packets a QUIC ClientHello split across
-// several may take before the flow is let through unsniffed.
+// several may take before the rest is let through unsniffed.
 const maxSniffedPackets = 8
 
 // sniffs reports whether the node's rules need the traffic to m sniffed.
@@ -72,18 +72,18 @@ func (n *node) sniffTCP(client net.Conn, m *C.Metadata) (net.Conn, bool) {
 	return client, n.refuses(s, m)
 }
 
-// packetSniff is what sniffing has found in a UDP flow's packets so far.
+// packetSniff is what sniffing has found in the packets to one destination so
+// far.
 type packetSniff struct {
 	adapter.InboundContext
 	err     error
 	packets int
 }
 
-// sniffPacket sniffs one packet of a flow still being sniffed and reports
-// whether a rule refuses the flow. Only the node's UDP worker calls it, so
-// nothing else touches the flow's sniffing state.
-func (n *node) sniffPacket(f *udpFlow, payload []byte) bool {
-	s := f.sniff
+// sniffPacket sniffs one packet to a destination whose packets are still
+// sniffed, and reports whether a rule refuses what it found.
+func (n *node) sniffPacket(r *route, m *C.Metadata, payload []byte) bool {
+	s := r.sniff
 	sniffers := packetSniffers
 	if errors.Is(s.err, sniff.ErrNeedMoreData) {
 		// The rest of a QUIC ClientHello split across packets.
@@ -91,9 +91,9 @@ func (n *node) sniffPacket(f *udpFlow, payload []byte) bool {
 	}
 	s.err = sniff.PeekPacket(context.Background(), &s.InboundContext, payload, sniffers...)
 	if s.packets++; !errors.Is(s.err, sniff.ErrNeedMoreData) || s.packets >= maxSniffedPackets {
-		f.sniff = nil
+		r.sniff = nil
 	}
-	return n.refuses(&s.InboundContext, &f.metadata)
+	return n.refuses(&s.InboundContext, m)
 }
 
 // replayConn returns the bytes sniffing read before reading the connection on.

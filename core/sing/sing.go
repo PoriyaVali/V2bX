@@ -17,6 +17,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 )
 
 var _ vCore.Core = (*Sing)(nil)
@@ -160,6 +161,7 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 		users:        users,
 		counter:      sync.Map{},
 		allowPrivate: c.SingConfig.AllowPrivateDestinations,
+		dns:          service.FromContext[adapter.DNSRouter](b.Router().GetCtx()),
 	}
 	b.Router().AppendTracker(hs)
 	return &Sing{

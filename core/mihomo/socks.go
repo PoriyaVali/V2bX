@@ -8,9 +8,9 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
 	"time"
 
+	"github.com/PoriyaVali/V2bX/common/udprelay"
 	A "github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/auth"
 	C "github.com/metacubex/mihomo/constant"
@@ -114,10 +114,10 @@ func (n *node) socksConn(c net.Conn, sockets *socketFactory, t C.Tunnel, authent
 	if command != S.CmdUDPAssociate || relay == nil {
 		return
 	}
-	// Close the relay and all of its forwarding flows when the control channel
-	// ends. TCP source IP and first UDP source port are pinned server-side.
-	owner := &associationOwner{alive: true}
-	defer owner.close()
+	// The relay and what it forwards end with the control channel. TCP source IP
+	// and first UDP source port are pinned server-side.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	remoteHost, _, _ := net.SplitHostPort(c.RemoteAddr().String())
 	remoteIP, _ := netip.ParseAddr(remoteHost)
 	pinnedPort := 0
@@ -133,31 +133,29 @@ func (n *node) socksConn(c net.Conn, sockets *socketFactory, t C.Tunnel, authent
 	udpDone := make(chan struct{})
 	go func() {
 		defer close(udpDone)
-		next := datagrams(relay.(*trackedPacket).UDPConn)
+		socket := udprelay.Open(relay.(*trackedPacket).UDPConn)
 		for {
-			b, source, e := next()
+			datagrams, sources, e := socket.ReadDatagrams()
 			if e != nil {
 				return
 			}
-			if source.Addr.Unmap() != remoteIP.Unmap() {
-				b.Release()
-				continue
+			for i, source := range sources {
+				if source.Addr.Unmap() != remoteIP.Unmap() {
+					continue
+				}
+				if pinnedPort == 0 {
+					pinnedPort = int(source.Port)
+				}
+				if int(source.Port) != pinnedPort {
+					continue
+				}
+				dst, payload, e := S.DecodeUDPPacket(datagrams[i])
+				if e != nil {
+					continue
+				}
+				p := &socksPacket{ctx: ctx, conn: relay, source: source.UDPAddr(), payload: payload}
+				t.HandleUDPPacket(A.NewPacket(dst, p, C.SOCKS5, A.WithInUser(name)))
 			}
-			if pinnedPort == 0 {
-				pinnedPort = int(source.Port)
-			}
-			if int(source.Port) != pinnedPort {
-				b.Release()
-				continue
-			}
-			dst, payload, e := S.DecodeUDPPacket(b.Bytes())
-			if e != nil {
-				b.Release()
-				continue
-			}
-			p := &socksPacket{conn: relay, source: source.UDPAddr(), payload: append([]byte(nil), payload...), owner: owner}
-			b.Release()
-			t.HandleUDPPacket(A.NewPacket(dst, p, C.SOCKS5, A.WithInUser(name)))
 		}
 	}()
 	_, _ = io.Copy(io.Discard, c)
@@ -165,49 +163,18 @@ func (n *node) socksConn(c net.Conn, sockets *socketFactory, t C.Tunnel, authent
 	<-udpDone
 }
 
-type associationOwner struct {
-	mu    sync.Mutex
-	alive bool
-	flows map[*flow]struct{}
-}
-
-func (a *associationOwner) add(f *flow) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.alive {
-		return false
-	}
-	if a.flows == nil {
-		a.flows = map[*flow]struct{}{}
-	}
-	a.flows[f] = struct{}{}
-	f.onFinish = func() { a.mu.Lock(); delete(a.flows, f); a.mu.Unlock() }
-	return true
-}
-func (a *associationOwner) close() {
-	a.mu.Lock()
-	a.alive = false
-	var flows []*flow
-	for f := range a.flows {
-		flows = append(flows, f)
-	}
-	a.mu.Unlock()
-	for _, f := range flows {
-		f.close()
-	}
-}
-
 type socksPacket struct {
+	ctx     context.Context
 	conn    net.PacketConn
 	source  net.Addr
 	payload []byte
-	owner   *associationOwner
 }
 
-func (p *socksPacket) Data() []byte        { return p.payload }
-func (p *socksPacket) Drop()               { p.payload = nil }
-func (p *socksPacket) LocalAddr() net.Addr { return p.source }
-func (p *socksPacket) InAddr() net.Addr    { return p.conn.LocalAddr() }
+func (p *socksPacket) Data() []byte             { return p.payload }
+func (p *socksPacket) Drop()                    { p.payload = nil }
+func (p *socksPacket) LocalAddr() net.Addr      { return p.source }
+func (p *socksPacket) InAddr() net.Addr         { return p.conn.LocalAddr() }
+func (p *socksPacket) Context() context.Context { return p.ctx }
 func (p *socksPacket) WriteBack(b []byte, addr net.Addr) (int, error) {
 	data, e := S.EncodeUDPPacket(S.ParseAddrToSocksAddr(addr), b)
 	if e != nil {
@@ -222,4 +189,3 @@ func (p *socksPacket) WriteBack(b []byte, addr net.Addr) (int, error) {
 	}
 	return len(b), nil
 }
-func (p *socksPacket) bindFlow(f *flow) bool { return p.owner.add(f) }

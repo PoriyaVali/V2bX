@@ -1233,7 +1233,56 @@ diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
  	"time"
  
  	"github.com/xtls/xray-core/common"
-@@ -131,6 +132,8 @@
+@@ -10,7 +11,6 @@
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+-	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/signal"
+ 	"github.com/xtls/xray-core/common/task"
+@@ -102,35 +102,34 @@
+ }
+ 
+ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
+-	udpServer := udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
++	udpServer := udp.NewPacketsDispatcher(dispatcher, func(ctx context.Context, packets buf.MultiBuffer) {
++		defer buf.ReleaseMulti(packets)
+ 		request := protocol.RequestHeaderFromContext(ctx)
+-		payload := packet.Payload
+ 		if request == nil {
+-			payload.Release()
+ 			return
+ 		}
+ 
+-		if payload.UDP != nil {
+-			request = &protocol.RequestHeader{
++		encoded := make([][]byte, 0, len(packets))
++		for _, payload := range packets {
++			data, err := EncodeUDPPacket(&protocol.RequestHeader{
+ 				User:    request.User,
+ 				Address: payload.UDP.Address,
+ 				Port:    payload.UDP.Port,
++			}, payload.Bytes())
++			if err != nil {
++				errors.LogWarningInner(ctx, err, "failed to encode UDP packet")
++				continue
+ 			}
++			defer data.Release()
++			encoded = append(encoded, data.Bytes())
+ 		}
+-
+-		data, err := EncodeUDPPacket(request, payload.Bytes())
+-		payload.Release()
+-		if err != nil {
+-			errors.LogWarningInner(ctx, err, "failed to encode UDP packet")
+-			return
+-		}
+-
+-		conn.Write(data.Bytes())
+-		data.Release()
++		udp.WritePackets(conn, encoded, net.Destination{})
+ 	})
  	defer udpServer.RemoveRay()
  
  	inbound := session.InboundFromContext(ctx)
@@ -1242,7 +1291,7 @@ diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
  	var dest *net.Destination
  	reader := buf.NewPacketReader(conn)
  	for {
-@@ -145,11 +148,13 @@
+@@ -145,11 +144,13 @@
  			var err error
  
  			if inbound.User != nil {
@@ -1260,7 +1309,20 @@ diff --git a/proxy/shadowsocks/server.go b/proxy/shadowsocks/server.go
  				if err == nil {
  					inbound.User = request.User
  				}
-@@ -197,14 +202,25 @@
+@@ -165,6 +166,12 @@
+ 						Reason: err,
+ 					})
+ 				}
++				if inbound.User == nil {
++					// Nobody's: what a stranger sends from one port after the
++					// other would each keep a connection for minutes.
++					buf.ReleaseMulti(mpayload)
++					return nil
++				}
+ 				payload.Release()
+ 				continue
+ 			}
+@@ -197,14 +204,25 @@
  	return nil
  }
  
@@ -1662,7 +1724,28 @@ diff --git a/proxy/shadowsocks/validator.go b/proxy/shadowsocks/validator.go
 diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/inbound_multi.go
 --- a/proxy/shadowsocks_2022/inbound_multi.go
 +++ b/proxy/shadowsocks_2022/inbound_multi.go
-@@ -39,7 +39,8 @@
+@@ -6,12 +6,10 @@
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+-	"time"
+ 
+ 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
+ 	A "github.com/sagernet/sing/common/auth"
+ 	B "github.com/sagernet/sing/common/buf"
+-	"github.com/sagernet/sing/common/bufio"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+@@ -22,7 +20,6 @@
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/session"
+-	"github.com/xtls/xray-core/common/signal"
+ 	"github.com/xtls/xray-core/common/singbridge"
+ 	"github.com/xtls/xray-core/common/uuid"
+ 	"github.com/xtls/xray-core/features/routing"
+@@ -39,7 +36,8 @@
  	sync.RWMutex
  	networks []net.Network
  	users    []*protocol.MemoryUser
@@ -1672,7 +1755,7 @@ diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/in
  	service  *shadowaead_2022.MultiService[*protocol.MemoryUser]
  }
  
-@@ -69,6 +70,8 @@
+@@ -69,6 +67,8 @@
  
  	inbound := &MultiUserInbound{
  		networks: networks,
@@ -1681,7 +1764,7 @@ diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/in
  	}
  	if config.Key == "" {
  		return nil, errors.New("missing key")
-@@ -82,36 +85,12 @@
+@@ -82,36 +82,12 @@
  		return nil, errors.New("create service").Base(err)
  	}
  	inbound.service = service
@@ -1722,7 +1805,7 @@ diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/in
  }
  
  func (i *MultiUserInbound) authenticatedUser(ctx context.Context) (*protocol.MemoryUser, error) {
-@@ -129,6 +108,12 @@
+@@ -129,6 +105,12 @@
  }
  
  // AddUser implements proxy.UserManager.AddUser().
@@ -1735,7 +1818,7 @@ diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/in
  func (i *MultiUserInbound) AddUser(ctx context.Context, u *protocol.MemoryUser) error {
  	i.Lock()
  	defer i.Unlock()
-@@ -136,17 +121,24 @@
+@@ -136,17 +118,24 @@
  	if u == nil {
  		return errors.New("missing shadowsocks user")
  	}
@@ -1748,11 +1831,7 @@ diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/in
 +	account, ok := u.Account.(*MemoryAccount)
 +	if !ok || account == nil {
 +		return errors.New("invalid shadowsocks account")
- 	}
--	users := make([]*protocol.MemoryUser, len(i.users)+1)
--	copy(users, i.users)
--	users[len(i.users)] = u
--	return i.updateUsersLocked(users)
++	}
 +	email := strings.ToLower(u.Email)
 +	_, exists := i.active[u]
 +	if exists || email != "" && i.byEmail[email] != nil {
@@ -1763,14 +1842,18 @@ diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/in
 +	}
 +	if email != "" {
 +		i.byEmail[email] = u
-+	}
+ 	}
+-	users := make([]*protocol.MemoryUser, len(i.users)+1)
+-	copy(users, i.users)
+-	users[len(i.users)] = u
+-	return i.updateUsersLocked(users)
 +	i.active[u] = len(i.users)
 +	i.users = append(i.users, u)
 +	return nil
  }
  
  // RemoveUser implements proxy.UserManager.RemoveUser().
-@@ -158,43 +150,28 @@
+@@ -158,43 +147,28 @@
  	i.Lock()
  	defer i.Unlock()
  
@@ -1826,6 +1909,23 @@ diff --git a/proxy/shadowsocks_2022/inbound_multi.go b/proxy/shadowsocks_2022/in
  }
  
  // GetUsers implements proxy.UserManager.GetUsers().
+@@ -303,15 +277,7 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	outConn := &singbridge.PacketConnWrapper{
+-		Reader: link.Reader,
+-		Writer: link.Writer,
+-		Dest:   destination,
+-		T: signal.CancelAfterInactivity(ctx, func() {
+-			common.Interrupt(link.Reader)
+-		}, 300*time.Second),
+-	}
+-	return bufio.CopyPacketConn(ctx, conn, outConn)
++	return singbridge.ServePacketConn(ctx, conn, link, destination)
+ }
+ 
+ func (i *MultiUserInbound) NewError(ctx context.Context, err error) {
 diff --git a/proxy/shadowsocks_2022/inbound_multi_test.go b/proxy/shadowsocks_2022/inbound_multi_test.go
 --- a/proxy/shadowsocks_2022/inbound_multi_test.go
 +++ b/proxy/shadowsocks_2022/inbound_multi_test.go
@@ -2542,7 +2642,7 @@ diff --git a/common/singbridge/links_test.go b/common/singbridge/links_test.go
 new file mode 100644
 --- /dev/null
 +++ b/common/singbridge/links_test.go
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,403 @@
 +package singbridge
 +
 +import (
@@ -2552,6 +2652,7 @@ new file mode 100644
 +	"io"
 +	"math/rand"
 +	"net"
++	"strings"
 +	"sync"
 +	"sync/atomic"
 +	"testing"
@@ -2865,10 +2966,90 @@ new file mode 100644
 +		})
 +	}
 +}
++
++// datagramSession is packetConn for sessions that give and take several
++// datagrams at once.
++type datagramSession struct {
++	*packetConn
++	arrived chan []string // datagrams, each behind its destination and a space
++}
++
++func (c *datagramSession) ReadDatagrams() (datagrams [][]byte, destinations []M.Socksaddr, err error) {
++	select {
++	case arrived := <-c.arrived:
++		for _, datagram := range arrived {
++			to, content, _ := strings.Cut(datagram, " ")
++			datagrams, destinations = append(datagrams, []byte(content)), append(destinations, M.ParseSocksaddr(to))
++		}
++		return
++	case <-c.closed:
++		return nil, nil, net.ErrClosed
++	}
++}
++
++func (c *datagramSession) WriteDatagrams(datagrams [][]byte, sources []M.Socksaddr) error {
++	var all []string
++	for i, datagram := range datagrams {
++		all = append(all, sources[i].String()+" "+string(datagram))
++	}
++	c.written <- strings.Join(all, ", ")
++	return nil
++}
++
++func TestDatagramsGoTogether(t *testing.T) {
++	for name, end := range map[string]func(client *packetConn, remote *transport.Link, stop func()){
++		"the session is over": func(client *packetConn, _ *transport.Link, _ func()) { client.Close() },
++		"the remote is done":  func(_ *packetConn, remote *transport.Link, _ func()) { remote.Writer.(io.Closer).Close() },
++		"the outbound fails":  func(_ *packetConn, remote *transport.Link, _ func()) { remote.Writer.(*pipe.Writer).Interrupt() },
++		"the inbound closes":  func(_ *packetConn, _ *transport.Link, stop func()) { stop() },
++	} {
++		t.Run(name, func(t *testing.T) {
++			var open atomic.Int32
++			inbound, outbound := testLinks(&open)
++			client := &datagramSession{&packetConn{closed: make(chan struct{}), written: make(chan string, 1)}, make(chan []string, 1)}
++			ctx, stop := context.WithCancel(context.Background())
++			defer stop()
++			ended := make(chan struct{})
++			go func() {
++				ServePacketConn(ctx, client, inbound, xnet.UDPDestination(xnet.DomainAddress("first.test"), 53))
++				close(ended)
++			}()
++			// What has no destination is lost, alone.
++			client.arrived <- []string{"first.test:53 one", ":0 nowhere", "192.0.2.1:53 two", "192.0.2.1:53 three", "[2001:db8::1]:54 four"}
++			mb, err := outbound.Reader.ReadMultiBuffer()
++			if err != nil {
++				t.Fatal(err)
++			}
++			var got []string
++			for _, b := range mb {
++				got = append(got, b.UDP.NetAddr()+" "+b.String())
++			}
++			if got := strings.Join(got, ", "); got != "first.test:53 one, 192.0.2.1:53 two, 192.0.2.1:53 three, [2001:db8::1]:54 four" {
++				t.Fatal(got)
++			}
++			answers := buf.MultiBuffer{buf.FromBytes([]byte("one")), buf.FromBytes([]byte("two"))}
++			from := xnet.UDPDestination(xnet.LocalHostIP, 9)
++			answers[1].UDP = &from
++			outbound.Writer.WriteMultiBuffer(answers)
++			if got := <-client.written; got != "first.test:53 one, 127.0.0.1:9 two" {
++				t.Fatal(got)
++			}
++			end(client.packetConn, outbound, stop)
++			within(t, 4*time.Second, "the end of the session", ended)
++			if open.Load() != 0 {
++				t.Fatal("the session still counts as open")
++			}
++			within(t, time.Second, "the client's end", client.closed)
++			if _, err := outbound.Reader.ReadMultiBuffer(); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
++				t.Fatal("the outbound read", err)
++			}
++		})
++	}
++}
 diff --git a/common/singbridge/packet.go b/common/singbridge/packet.go
 --- a/common/singbridge/packet.go
 +++ b/common/singbridge/packet.go
-@@ -7,6 +7,7 @@
+@@ -7,10 +7,12 @@
  	B "github.com/sagernet/sing/common/buf"
  	"github.com/sagernet/sing/common/bufio"
  	M "github.com/sagernet/sing/common/metadata"
@@ -2876,7 +3057,116 @@ diff --git a/common/singbridge/packet.go b/common/singbridge/packet.go
  	"github.com/xtls/xray-core/common"
  	"github.com/xtls/xray-core/common/buf"
  	"github.com/xtls/xray-core/common/net"
-@@ -33,57 +34,64 @@
+ 	"github.com/xtls/xray-core/common/signal"
++	"github.com/xtls/xray-core/common/task"
+ 	"github.com/xtls/xray-core/transport"
+ )
+ 
+@@ -29,61 +31,168 @@
+ 	return ReturnError(bufio.CopyPacketConn(ctx, conn, bufio.NewPacketConn(serverConn)))
+ }
+ 
++// datagramConn gives and takes several datagrams at once, as the UDP sessions of
++// sing-shadowsocks do.
++type datagramConn interface {
++	// ReadDatagrams returns the datagrams that have come, or waits for one.
++	// They are the caller's until it reads again.
++	ReadDatagrams() (datagrams [][]byte, destinations []M.Socksaddr, err error)
++	// WriteDatagrams keeps nothing of what it gets.
++	WriteDatagrams(datagrams [][]byte, sources []M.Socksaddr) error
++}
++
++// ServePacketConn relays between the UDP session of an inbound's client and the
++// link that was dispatched for it, until one of them ends or nothing has moved
++// for five minutes.
++func ServePacketConn(ctx context.Context, conn N.PacketConn, link *transport.Link, destination net.Destination) error {
++	several, ok := conn.(datagramConn)
++	if !ok {
++		return bufio.CopyPacketConn(ctx, conn, &PacketConnWrapper{
++			Reader: link.Reader,
++			Writer: link.Writer,
++			Dest:   destination,
++			T: signal.CancelAfterInactivity(ctx, func() {
++				common.Interrupt(link.Reader)
++			}, 300*time.Second),
++		})
++	}
++	defer func() {
++		common.Close(conn)
++		common.Interrupt(link.Reader)
++		common.Close(link.Writer)
++	}()
++	ctx, cancel := context.WithCancel(ctx)
++	timer := signal.CancelAfterInactivity(ctx, cancel, 300*time.Second)
++	defer timer.SetTimeout(0)
++	return task.Run(ctx, func() error {
++		return uploadDatagrams(several, link.Writer, timer)
++	}, func() error {
++		return downloadDatagrams(link.Reader, several, ToSocksaddr(destination), timer)
++	})
++}
++
++func uploadDatagrams(conn datagramConn, writer buf.Writer, timer *signal.ActivityTimer) error {
++	var last M.Socksaddr // the last destination, and what it is here
++	var target net.Destination
++	for {
++		datagrams, destinations, err := conn.ReadDatagrams()
++		if err != nil {
++			return err
++		}
++		timer.Update()
++		mb, targets := make(buf.MultiBuffer, 0, len(datagrams)), make([]net.Destination, len(datagrams))
++		for i, datagram := range datagrams {
++			if destinations[i] != last || !target.IsValid() {
++				if target, err = ToDestination(destinations[i], net.Network_UDP); err != nil {
++					target = net.Destination{}
++					continue
++				}
++				last = destinations[i]
++			}
++			targets[i] = target
++			b := buf.NewWithSize(int32(len(datagram)))
++			b.Write(datagram)
++			b.UDP = &targets[i]
++			mb = append(mb, b)
++		}
++		if len(mb) == 0 {
++			continue
++		}
++		if err := writer.WriteMultiBuffer(mb); err != nil {
++			return err
++		}
++	}
++}
++
++func downloadDatagrams(reader buf.Reader, conn datagramConn, target M.Socksaddr, timer *signal.ActivityTimer) error {
++	var datagrams [][]byte
++	var sources []M.Socksaddr
++	for {
++		mb, err := reader.ReadMultiBuffer()
++		if err != nil {
++			buf.ReleaseMulti(mb)
++			return err
++		}
++		timer.Update()
++		for _, b := range mb {
++			source := target
++			if b.UDP != nil {
++				source = ToSocksaddr(*b.UDP)
++			}
++			datagrams, sources = append(datagrams, b.Bytes()), append(sources, source)
++		}
++		err = conn.WriteDatagrams(datagrams, sources)
++		buf.ReleaseMulti(mb)
++		if err != nil {
++			return err
++		}
++		clear(datagrams)
++		datagrams, sources = datagrams[:0], sources[:0]
++	}
++}
++
+ type PacketConnWrapper struct {
  	buf.Reader
  	buf.Writer
  	net.Conn
@@ -2978,7 +3268,7 @@ diff --git a/common/singbridge/packet.go b/common/singbridge/packet.go
  	w.T.Update()
  	defer func() {
  		if err != nil {
-@@ -95,13 +103,17 @@
+@@ -95,13 +204,17 @@
  	if err != nil {
  		return err
  	}
@@ -3126,13 +3416,67 @@ diff --git a/common/singbridge/pipe.go b/common/singbridge/pipe.go
 diff --git a/proxy/shadowsocks_2022/inbound.go b/proxy/shadowsocks_2022/inbound.go
 --- a/proxy/shadowsocks_2022/inbound.go
 +++ b/proxy/shadowsocks_2022/inbound.go
-@@ -178,6 +178,7 @@
+@@ -2,13 +2,11 @@
+ 
+ import (
+ 	"context"
+-	"time"
+ 
+ 	shadowsocks "github.com/sagernet/sing-shadowsocks"
+ 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
+ 	C "github.com/sagernet/sing/common"
+ 	B "github.com/sagernet/sing/common/buf"
+-	"github.com/sagernet/sing/common/bufio"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+@@ -19,10 +17,10 @@
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/session"
+-	"github.com/xtls/xray-core/common/signal"
+ 	"github.com/xtls/xray-core/common/singbridge"
+ 	"github.com/xtls/xray-core/features/routing"
+ 	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/internet/udp"
+ )
+ 
+ func init() {
+@@ -150,15 +148,7 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	outConn := &singbridge.PacketConnWrapper{
+-		Reader: link.Reader,
+-		Writer: link.Writer,
+-		Dest:   destination,
+-		T: signal.CancelAfterInactivity(ctx, func() {
+-			common.Interrupt(link.Reader)
+-		}, 300*time.Second),
+-	}
+-	return bufio.CopyPacketConn(ctx, conn, outConn)
++	return singbridge.ServePacketConn(ctx, conn, link, destination)
  }
  
- func (c *natPacketConn) WritePacket(buffer *B.Buffer, addr M.Socksaddr) error {
+ func (i *Inbound) NewError(ctx context.Context, err error) {
+@@ -177,7 +167,15 @@
+ 	return
+ }
+ 
+-func (c *natPacketConn) WritePacket(buffer *B.Buffer, addr M.Socksaddr) error {
+-	_, err := buffer.WriteTo(c)
+-	return err
++func (c *natPacketConn) WritePacket(buffer *B.Buffer, client M.Socksaddr) error {
 +	defer buffer.Release()
- 	_, err := buffer.WriteTo(c)
- 	return err
++	return c.WriteDatagrams([][]byte{buffer.Bytes()}, []M.Socksaddr{client})
++}
++
++// WriteDatagrams sends several packets to the client at once, for the sessions
++// of sing-shadowsocks. A session goes on when its client's address changes, as
++// it does behind a NAT that forgets, but the connection is the first address's.
++func (c *natPacketConn) WriteDatagrams(datagrams [][]byte, clients []M.Socksaddr) error {
++	client, _ := singbridge.ToDestination(clients[0], net.Network_UDP)
++	return udp.WritePackets(c.Conn, datagrams, client)
  }
 diff --git a/transport/internet/grpc/hub.go b/transport/internet/grpc/hub.go
 --- a/transport/internet/grpc/hub.go
@@ -4670,3 +5014,1182 @@ diff --git a/common/mux/server.go b/common/mux/server.go
  	}
  	s := &Session{
  		input:        link.Reader,
+diff --git a/app/log/log.go b/app/log/log.go
+--- a/app/log/log.go
++++ b/app/log/log.go
+@@ -103,6 +103,14 @@
+ 	return g.startInternal()
+ }
+ 
++// LeastSevere implements log.LevelHandler.
++func (g *Instance) LeastSevere() log.Severity {
++	if g.config.ErrorLogType == LogType_None {
++		return log.Severity_Unknown
++	}
++	return g.config.ErrorLogLevel
++}
++
+ // Handle implements log.Handler.
+ func (g *Instance) Handle(msg log.Message) {
+ 	g.RLock()
+diff --git a/app/proxyman/inbound/worker.go b/app/proxyman/inbound/worker.go
+--- a/app/proxyman/inbound/worker.go
++++ b/app/proxyman/inbound/worker.go
+@@ -174,19 +174,16 @@
+ 	reader           buf.Reader
+ 	writer           buf.Writer
+ 	output           func([]byte) (int, error)
++	outputs          func([][]byte, net.Destination) error
+ 	remote           net.Addr
+ 	local            net.Addr
+ 	done             *done.Instance
+ 	uplink           stats.Counter
+ 	downlink         stats.Counter
+-	inactive         bool
++	ctx              context.Context
+ 	cancel           context.CancelFunc
+ }
+ 
+-func (c *udpConn) setInactive() {
+-	c.inactive = true
+-}
+-
+ func (c *udpConn) updateActivity() {
+ 	atomic.StoreInt64(&c.lastActivityTime, time.Now().Unix())
+ }
+@@ -222,10 +219,22 @@
+ 	return n, err
+ }
+ 
+-func (c *udpConn) Close() error {
+-	if c.cancel != nil {
+-		c.cancel()
++// WritePackets implements udp.PacketsWriter.
++func (c *udpConn) WritePackets(packets [][]byte, client net.Destination) error {
++	err := c.outputs(packets, client)
++	if c.downlink != nil {
++		for _, packet := range packets {
++			c.downlink.Add(int64(len(packet)))
++		}
+ 	}
++	if err == nil {
++		c.updateActivity()
++	}
++	return err
++}
++
++func (c *udpConn) Close() error {
++	c.cancel()
+ 	common.Must(c.done.Close())
+ 	common.Must(common.Close(c.writer))
+ 	return nil
+@@ -272,27 +281,40 @@
+ 
+ 	checker    *task.Periodic
+ 	activeConn map[connID]*udpConn
++	closed     bool
+ 
+ 	ctx  context.Context
+ 	cone bool
+ }
+ 
++// getConnection returns the connection of a client, or nil if the worker is
++// closed.
+ func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
+ 	w.Lock()
+ 	defer w.Unlock()
+ 
++	if w.closed {
++		return nil, false
++	}
+ 	if conn, found := w.activeConn[id]; found && !conn.done.Done() {
+ 		conn.updateActivity()
+ 		return conn, true
+ 	}
+ 
+-	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
++	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(maxWaitingPackets))
++	ctx, cancel := context.WithCancel(w.ctx)
+ 	conn := &udpConn{
+ 		reader: pReader,
+ 		writer: pWriter,
+ 		output: func(b []byte) (int, error) {
+ 			return w.hub.WriteTo(b, id.src)
+ 		},
++		outputs: func(packets [][]byte, client net.Destination) error {
++			if !client.IsValid() {
++				client = id.src
++			}
++			return w.hub.WritePackets(packets, client)
++		},
+ 		remote: &net.UDPAddr{
+ 			IP:   id.src.Address.IP(),
+ 			Port: int(id.src.Port),
+@@ -304,6 +326,8 @@
+ 		done:     done.New(),
+ 		uplink:   w.uplinkCounter,
+ 		downlink: w.downlinkCounter,
++		ctx:      ctx,
++		cancel:   cancel,
+ 	}
+ 	w.activeConn[id] = conn
+ 
+@@ -311,7 +335,12 @@
+ 	return conn, false
+ }
+ 
+-func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest net.Destination) {
++// maxWaitingPackets is how many bytes of a client's packets may wait for a
++// goroutine to take them. There were 16 KB: a fast client's burst has more than
++// that, and lost what was left of it.
++const maxWaitingPackets = 512 * 1024
++
++func (w *udpWorker) callback(packets buf.MultiBuffer, source net.Destination, originalDest net.Destination) {
+ 	id := connID{
+ 		src: source,
+ 	}
+@@ -319,21 +348,27 @@
+ 		if !w.cone {
+ 			id.dest = originalDest
+ 		}
+-		b.UDP = &originalDest
++		for _, b := range packets {
++			target := originalDest
++			b.UDP = &target
++		}
+ 	}
+ 	conn, existing := w.getConnection(id)
++	if conn == nil {
++		buf.ReleaseMulti(packets)
++		return
++	}
+ 
+ 	// payload will be discarded in pipe is full.
+-	conn.writer.WriteMultiBuffer(buf.MultiBuffer{b})
++	conn.writer.WriteMultiBuffer(packets)
+ 
+ 	if !existing {
+-		common.Must(w.checker.Start())
++		// It fails if the worker has been closed since, and the connection with it.
++		w.checker.Start()
+ 
+ 		go func() {
+-			ctx, cancel := context.WithCancel(w.ctx)
+-			conn.cancel = cancel
+ 			sid := session.NewID()
+-			ctx = c.ContextWithID(ctx, sid)
++			ctx := c.ContextWithID(conn.ctx, sid)
+ 
+ 			outbounds := []*session.Outbound{{}}
+ 			if originalDest.IsValid() {
+@@ -362,26 +397,19 @@
+ 				errors.LogInfoInner(ctx, err, "connection ends")
+ 			}
+ 			conn.Close()
+-			// conn not removed by checker TODO may be lock worker here is better
+-			if !conn.inactive {
+-				conn.setInactive()
+-				w.removeConn(id)
+-			}
++			w.removeConn(id, conn)
+ 		}()
+ 	}
+ }
+ 
+-func (w *udpWorker) removeConn(id connID) {
++// removeConn forgets a connection that has ended, unless the client has another
++// one by now.
++func (w *udpWorker) removeConn(id connID, conn *udpConn) {
+ 	w.Lock()
+-	delete(w.activeConn, id)
+-	w.Unlock()
+-}
+-
+-func (w *udpWorker) handlePackets() {
+-	receive := w.hub.Receive()
+-	for payload := range receive {
+-		w.callback(payload.Payload, payload.Source, payload.Target)
++	if w.activeConn[id] == conn {
++		delete(w.activeConn, id)
+ 	}
++	w.Unlock()
+ }
+ 
+ func (w *udpWorker) clean() error {
+@@ -395,10 +423,7 @@
+ 
+ 	for addr, conn := range w.activeConn {
+ 		if nowSec-atomic.LoadInt64(&conn.lastActivityTime) > 2*60 {
+-			if !conn.inactive {
+-				conn.setInactive()
+-				delete(w.activeConn, addr)
+-			}
++			delete(w.activeConn, addr)
+ 			conn.Close()
+ 		}
+ 	}
+@@ -413,7 +438,7 @@
+ func (w *udpWorker) Start() error {
+ 	w.activeConn = make(map[connID]*udpConn, 16)
+ 	ctx := context.Background()
+-	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))
++	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -426,7 +451,7 @@
+ 	}
+ 
+ 	w.hub = h
+-	go w.handlePackets()
++	go h.Serve(w.callback)
+ 	return nil
+ }
+ 
+@@ -436,6 +461,14 @@
+ 
+ 	var errs []interface{}
+ 
++	// The clients' connections end with the worker. Nothing would end them
++	// later: nobody looks for idle ones any more.
++	w.closed = true
++	for _, conn := range w.activeConn {
++		conn.Close()
++	}
++	w.activeConn = nil
++
+ 	if w.hub != nil {
+ 		if err := w.hub.Close(); err != nil {
+ 			errs = append(errs, err)
+diff --git a/common/errors/errors.go b/common/errors/errors.go
+--- a/common/errors/errors.go
++++ b/common/errors/errors.go
+@@ -171,6 +171,9 @@
+ }
+ 
+ func doLog(ctx context.Context, inner error, severity log.Severity, msg ...interface{}) {
++	if !log.Enabled((&Error{severity: severity, inner: inner}).Severity()) {
++		return
++	}
+ 	pc, _, _, _ := runtime.Caller(2)
+ 	details := runtime.FuncForPC(pc).Name()
+ 	if len(details) >= trim {
+diff --git a/common/log/log.go b/common/log/log.go
+--- a/common/log/log.go
++++ b/common/log/log.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/xtls/xray-core/common/serial"
+ )
+@@ -32,7 +33,23 @@
+ 	logHandler.Handle(msg)
+ }
+ 
+-var logHandler syncHandler
++// Enabled returns whether a GeneralMessage of the given severity goes anywhere.
++// Most do not, and making one costs more than passing on a UDP packet.
++func Enabled(severity Severity) bool {
++	return int32(severity) <= leastSevere.Load()
++}
++
++// LevelHandler is a Handler that says which GeneralMessages it does not take.
++type LevelHandler interface {
++	Handler
++	// LeastSevere returns the severity of the least severe that it takes.
++	LeastSevere() Severity
++}
++
++var (
++	logHandler  syncHandler
++	leastSevere atomic.Int32 // that logHandler takes
++)
+ 
+ // RegisterHandler registers a new handler as current log handler. Previous registered handler will be discarded.
+ func RegisterHandler(handler Handler) {
+@@ -40,6 +57,11 @@
+ 		panic("Log handler is nil")
+ 	}
+ 	logHandler.Set(handler)
++	severity := Severity_Debug
++	if handler, ok := handler.(LevelHandler); ok {
++		severity = handler.LeastSevere()
++	}
++	leastSevere.Store(int32(severity))
+ }
+ 
+ type syncHandler struct {
+diff --git a/common/log/log_test.go b/common/log/log_test.go
+--- a/common/log/log_test.go
++++ b/common/log/log_test.go
+@@ -30,3 +30,26 @@
+ 		t.Error(diff)
+ 	}
+ }
++
++type severeLogger struct{ testLogger }
++
++func (*severeLogger) LeastSevere() log.Severity { return log.Severity_Warning }
++
++func TestEnabled(t *testing.T) {
++	severities := []log.Severity{log.Severity_Error, log.Severity_Warning, log.Severity_Info, log.Severity_Debug}
++	for _, c := range []struct {
++		handler log.Handler
++		want    []bool
++	}{
++		{new(testLogger), []bool{true, true, true, true}}, // which does not say
++		{new(severeLogger), []bool{true, true, false, false}},
++		{new(testLogger), []bool{true, true, true, true}},
++	} {
++		log.RegisterHandler(c.handler)
++		for i, severity := range severities {
++			if got := log.Enabled(severity); got != c.want[i] {
++				t.Errorf("%T, %v: %v", c.handler, severity, got)
++			}
++		}
++	}
++}
+diff --git a/common/mux/writer.go b/common/mux/writer.go
+--- a/common/mux/writer.go
++++ b/common/mux/writer.go
+@@ -101,6 +101,10 @@
+ 		return w.writeMetaOnly()
+ 	}
+ 
++	if w.transferType == protocol.TransferTypePacket {
++		return w.writePackets(mb)
++	}
++
+ 	for !mb.IsEmpty() {
+ 		var chunk buf.MultiBuffer
+ 		if w.transferType == protocol.TransferTypeStream {
+@@ -118,6 +122,48 @@
+ 	return nil
+ }
+ 
++// maxFrameHeader is more than the metadata of a frame and the length of its
++// content ever take.
++const maxFrameHeader = 512
++
++// writePackets writes a frame for each packet, and all of them together. QUIC
++// sends its packets in bursts: one by one, each of them took a TLS record and a
++// system call.
++func (w *Writer) writePackets(mb buf.MultiBuffer) error {
++	frames := make(buf.MultiBuffer, 0, 1+mb.Len()/(buf.Size/2))
++	var frame *buf.Buffer
++	for _, b := range mb {
++		if b.IsEmpty() {
++			continue
++		}
++		if frame == nil || frame.Available() < maxFrameHeader+b.Len() {
++			frame = buf.New()
++			frames = append(frames, frame)
++		}
++		meta := w.getNextFrameMeta()
++		meta.Option.Set(OptionData)
++		frame.UDP = b.UDP // for its address
++		err := meta.WriteTo(frame)
++		frame.UDP = nil
++		if err == nil {
++			_, err = serial.WriteUint16(frame, uint16(b.Len()))
++		}
++		if err != nil {
++			buf.ReleaseMulti(frames)
++			return err
++		}
++		for content := b.Bytes(); ; {
++			n, _ := frame.Write(content)
++			if content = content[n:]; len(content) == 0 {
++				break
++			}
++			frame = buf.New()
++			frames = append(frames, frame)
++		}
++	}
++	return w.writer.WriteMultiBuffer(frames)
++}
++
+ // Close implements common.Closable.
+ func (w *Writer) Close() error {
+ 	meta := FrameMetadata{
+diff --git a/proxy/freedom/freedom.go b/proxy/freedom/freedom.go
+--- a/proxy/freedom/freedom.go
++++ b/proxy/freedom/freedom.go
+@@ -53,9 +53,14 @@
+ func init() {
+ 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
+ 		h := new(Handler)
+-		if streamSettings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok && streamSettings.SocketSettings != nil {
+-			h.resolveStrategy = streamSettings.SocketSettings.DomainStrategy
+-			h.usesDialerProxy = len(streamSettings.SocketSettings.DialerProxy) > 0
++		h.ownSockets = true
++		if streamSettings, ok := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig); ok {
++			if socketSettings := streamSettings.SocketSettings; socketSettings != nil {
++				h.resolveStrategy = socketSettings.DomainStrategy
++				h.usesDialerProxy = len(socketSettings.DialerProxy) > 0
++				h.ownSockets = !h.usesDialerProxy && socketSettings.AddressPortStrategy == internet.AddressPortStrategy_None
++			}
++			h.ownSockets = h.ownSockets && streamSettings.UdpmaskManager == nil
+ 		}
+ 		if err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
+ 			return h.Init(config.(*Config), pm)
+@@ -98,6 +103,7 @@
+ 	finalRules      []*FinalRule
+ 	resolveStrategy internet.DomainStrategy
+ 	usesDialerProxy bool
++	ownSockets      bool // what a dialer gives for UDP is a socket, and goes where it is told
+ }
+ 
+ func buildFinalRule(config *FinalRuleConfig) (*FinalRule, error) {
+@@ -288,9 +294,15 @@
+ 	output := link.Writer
+ 
+ 	var conn stat.Connection
++	var packets PacketLink // of a UDP session that OpenPackets has
+ 	var blockedDest *net.Destination
+ 	var blockedRule *FinalRule
+ 	err := retry.ExponentialBackoff(5, 100).On(func() error {
++		if destination.Network == net.Network_UDP && h.carriesPackets() {
++			var err error
++			conn, packets, err = h.openPackets(ctx, dialer, destination, origTargetAddr, outGateway, defaultRule)
++			return err
++		}
+ 		if destination.Address.Family().IsDomain() {
+ 			if defaultRule != nil || len(h.finalRules) > 0 {
+ 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
+@@ -350,7 +362,9 @@
+ 	if blockedDest != nil {
+ 		return h.blackhole(ctx, input, output, blockedRule, blockedDest)
+ 	}
+-	if destination.Address.Family().IsDomain() && (defaultRule != nil || len(h.finalRules) > 0) {
++	if packets != nil {
++		defer packets.Close()
++	} else if destination.Address.Family().IsDomain() && (defaultRule != nil || len(h.finalRules) > 0) {
+ 		// pre-check may fail or dialer may select another IP
+ 		remoteDest := net.DestinationFromAddr(conn.RemoteAddr())
+ 		if rule := h.matchFinalRule(remoteDest.Network, remoteDest.Address, remoteDest.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+@@ -402,6 +416,8 @@
+ 			} else {
+ 				writer = buf.NewWriter(conn)
+ 			}
++		} else if packets != nil {
++			writer = packets
+ 		} else {
+ 			writer = NewPacketWriter(conn, h, defaultRule, UDPOverride, destination, outGateway)
+ 			if h.config.Noises != nil {
+@@ -437,6 +453,8 @@
+ 		var reader buf.Reader
+ 		if destination.Network == net.Network_TCP {
+ 			reader = buf.NewReader(conn)
++		} else if packets != nil {
++			reader = packets
+ 		} else {
+ 			reader = NewPacketReader(conn, h, defaultRule, UDPOverride, destination)
+ 		}
+diff --git a/proxy/freedom/packets.go b/proxy/freedom/packets.go
+new file mode 100644
+--- /dev/null
++++ b/proxy/freedom/packets.go
+@@ -0,0 +1,119 @@
++package freedom
++
++import (
++	"context"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/dice"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/features/stats"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// PacketSession is a UDP session, for whoever carries its packets in place of
++// PacketReader and PacketWriter.
++type PacketSession struct {
++	// Conn is the session's socket. It is not connected.
++	Conn *net.UDPConn
++	// Target is where packets go that do not say.
++	Target net.Destination
++	// Lookup returns the addresses that packets to a domain name may go to, best
++	// first.
++	Lookup func(ctx context.Context, domain string) ([]net.IP, error)
++	// Blocked returns whether the final rules keep packets from going to an IP
++	// address, or from coming from there.
++	Blocked func(net.Destination) bool
++	// Uplink and Downlink count bytes, if they are not nil.
++	Uplink, Downlink stats.Counter
++}
++
++// PacketLink carries the packets of a PacketSession, until it is closed.
++type PacketLink interface {
++	buf.Reader
++	buf.Writer
++	common.Closable
++}
++
++// OpenPackets is asked for the PacketLink of each UDP session whose packets this
++// outbound sends from a socket of its own, and changes nothing about. If it is
++// nil, those sessions are like any other.
++var OpenPackets func(session *PacketSession) PacketLink
++
++// carriesPackets returns whether OpenPackets gets the UDP sessions of h.
++func (h *Handler) carriesPackets() bool {
++	return OpenPackets != nil && h.ownSockets && h.config.DestinationOverride == nil && h.config.Noises == nil && h.config.ProxyProtocol == 0
++}
++
++// openPackets opens a UDP session. Nothing waits here for a name to be looked
++// up, and no address is refused: a session goes to several destinations, of
++// which this is only the first.
++func (h *Handler) openPackets(ctx context.Context, dialer internet.Dialer, target net.Destination, asked, gateway net.Address, defaultRule *FinalRule) (stat.Connection, PacketLink, error) {
++	local := target
++	if target.Address.Family().IsDomain() {
++		local.Address = net.AnyIP
++	}
++	conn, err := dialer.Dial(ctx, local)
++	if err != nil {
++		return nil, nil, err
++	}
++	session := &PacketSession{
++		Target: target,
++		Lookup: func(ctx context.Context, domain string) ([]net.IP, error) {
++			strategy := h.resolveStrategy
++			if gateway == nil && asked != nil && domain == target.Address.String() {
++				strategy = strategy.GetDynamicStrategy(asked.Family())
++			}
++			return lookupIP(ctx, domain, strategy, gateway)
++		},
++		Blocked: func(address net.Destination) bool {
++			rule := h.matchFinalRule(net.Network_UDP, address.Address, address.Port, defaultRule)
++			if rule == nil || rule.action != RuleAction_Block {
++				return false
++			}
++			errors.LogInfo(ctx, "blocked target: ", address)
++			return true
++		},
++	}
++	socket := net.Conn(conn)
++	if counted, ok := conn.(*stat.CounterConnection); ok {
++		socket, session.Uplink, session.Downlink = counted.Connection, counted.WriteCounter, counted.ReadCounter
++	}
++	if wrapper, ok := socket.(*internet.PacketConnWrapper); ok {
++		session.Conn, _ = wrapper.PacketConn.(*net.UDPConn)
++	}
++	if session.Conn == nil {
++		conn.Close()
++		return nil, nil, errors.New("not a UDP socket")
++	}
++	return conn, OpenPackets(session), nil
++}
++
++// lookupIP looks a name up as for a connection to it.
++func lookupIP(ctx context.Context, domain string, strategy internet.DomainStrategy, gateway net.Address) ([]net.IP, error) {
++	if strategy.HasStrategy() {
++		ips, err := internet.LookupForIP(domain, strategy, gateway)
++		if err == nil {
++			first := dice.Roll(len(ips))
++			return append(ips[first:len(ips):len(ips)], ips[:first]...), nil
++		}
++		if strategy.ForceIP() {
++			return nil, err
++		}
++	}
++	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, domain)
++	if err != nil {
++		return nil, err
++	}
++	var ipv4, ipv6 []net.IP
++	for _, address := range addresses {
++		if ip := address.IP.To4(); ip != nil {
++			ipv4 = append(ipv4, ip)
++		} else {
++			ipv6 = append(ipv6, address.IP)
++		}
++	}
++	return append(ipv4, ipv6...), nil
++}
+diff --git a/proxy/shadowsocks_2022/inbound_relay.go b/proxy/shadowsocks_2022/inbound_relay.go
+--- a/proxy/shadowsocks_2022/inbound_relay.go
++++ b/proxy/shadowsocks_2022/inbound_relay.go
+@@ -4,13 +4,11 @@
+ 	"context"
+ 	"strconv"
+ 	"strings"
+-	"time"
+ 
+ 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
+ 	C "github.com/sagernet/sing/common"
+ 	A "github.com/sagernet/sing/common/auth"
+ 	B "github.com/sagernet/sing/common/buf"
+-	"github.com/sagernet/sing/common/bufio"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+@@ -21,7 +19,6 @@
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/session"
+-	"github.com/xtls/xray-core/common/signal"
+ 	"github.com/xtls/xray-core/common/singbridge"
+ 	"github.com/xtls/xray-core/common/uuid"
+ 	"github.com/xtls/xray-core/features/routing"
+@@ -175,15 +172,7 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	outConn := &singbridge.PacketConnWrapper{
+-		Reader: link.Reader,
+-		Writer: link.Writer,
+-		Dest:   destination,
+-		T: signal.CancelAfterInactivity(ctx, func() {
+-			common.Interrupt(link.Reader)
+-		}, 300*time.Second),
+-	}
+-	return bufio.CopyPacketConn(ctx, conn, outConn)
++	return singbridge.ServePacketConn(ctx, conn, link, destination)
+ }
+ 
+ func (i *RelayInbound) NewError(ctx context.Context, err error) {
+diff --git a/proxy/trojan/protocol.go b/proxy/trojan/protocol.go
+--- a/proxy/trojan/protocol.go
++++ b/proxy/trojan/protocol.go
+@@ -4,6 +4,7 @@
+ 	"encoding/binary"
+ 	"io"
+ 
++	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -100,53 +101,62 @@
+ 	Target net.Destination
+ }
+ 
+-// WriteMultiBuffer implements buf.Writer
++// Packets are written together up to this size, which a TLS record holds.
++const maxPacketsWrite = 16 * 1024
++
++// WriteMultiBuffer implements buf.Writer. QUIC sends its packets in bursts: one
++// by one, each of them took a TLS record and a system call.
+ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+-	for {
+-		mb2, b := buf.SplitFirst(mb)
+-		mb = mb2
+-		if b == nil {
+-			break
+-		}
+-		target := &w.Target
+-		if b.UDP != nil {
+-			target = b.UDP
++	defer buf.ReleaseMulti(mb)
++
++	for len(mb) > 0 {
++		size, n := w.sizeOf(mb[0]), 1
++		for n < len(mb) && size+w.sizeOf(mb[n]) <= maxPacketsWrite {
++			size += w.sizeOf(mb[n])
++			n++
+ 		}
+-		if _, err := w.writePacket(b.Bytes(), *target); err != nil {
+-			b.Release()
+-			buf.ReleaseMulti(mb)
++		if err := w.writePackets(mb[:n], size); err != nil {
+ 			return err
+ 		}
+-		b.Release()
++		mb = mb[n:]
+ 	}
+ 	return nil
+ }
+ 
+-func (w *PacketWriter) writePacket(payload []byte, dest net.Destination) (int, error) {
+-	buffer := buf.StackNew()
+-	defer buffer.Release()
+-
+-	length := len(payload)
+-	lengthBuf := [2]byte{}
+-	binary.BigEndian.PutUint16(lengthBuf[:], uint16(length))
+-	if err := addrParser.WriteAddressPort(&buffer, dest.Address, dest.Port); err != nil {
+-		return 0, err
++func (w *PacketWriter) targetOf(b *buf.Buffer) *net.Destination {
++	if b.UDP != nil {
++		return b.UDP
+ 	}
+-	if _, err := buffer.Write(lengthBuf[:]); err != nil {
+-		return 0, err
+-	}
+-	if _, err := buffer.Write(crlf); err != nil {
+-		return 0, err
++	return &w.Target
++}
++
++// sizeOf returns what a packet takes in the stream: a type, the address, the
++// port, the length, CRLF and the packet.
++func (w *PacketWriter) sizeOf(b *buf.Buffer) int32 {
++	size := 1 + 2 + 2 + 2 + b.Len()
++	if address := w.targetOf(b).Address; address.Family().IsDomain() {
++		size += 1 + int32(len(address.Domain()))
++	} else {
++		size += int32(len(address.IP()))
+ 	}
+-	if _, err := buffer.Write(payload); err != nil {
+-		return 0, err
++	return size
++}
++
++func (w *PacketWriter) writePackets(packets buf.MultiBuffer, size int32) error {
++	buffer := buf.NewWithSize(size)
++	defer buffer.Release()
++
++	for _, b := range packets {
++		target := w.targetOf(b)
++		if err := addrParser.WriteAddressPort(buffer, target.Address, target.Port); err != nil {
++			return err
++		}
++		binary.BigEndian.PutUint16(buffer.Extend(2), uint16(b.Len()))
++		common.Must2(buffer.Write(crlf))
++		common.Must2(buffer.Write(b.Bytes()))
+ 	}
+ 	_, err := w.Write(buffer.Bytes())
+-	if err != nil {
+-		return 0, err
+-	}
+-
+-	return length, nil
++	return err
+ }
+ 
+ // ConnReader is TCP Connection Reader Wrapper for trojan protocol
+diff --git a/proxy/trojan/protocol_test.go b/proxy/trojan/protocol_test.go
+--- a/proxy/trojan/protocol_test.go
++++ b/proxy/trojan/protocol_test.go
+@@ -1,6 +1,9 @@
+ package trojan_test
+ 
+ import (
++	"bytes"
++	"io"
++	"strings"
+ 	"testing"
+ 
+ 	"github.com/google/go-cmp/cmp"
+@@ -90,3 +93,54 @@
+ 		t.Error("data: ", r)
+ 	}
+ }
++
++// writes keeps what it gets, and how often it got something.
++type writes struct {
++	bytes.Buffer
++	count int
++}
++
++func (w *writes) Write(b []byte) (int, error) {
++	w.count++
++	return w.Buffer.Write(b)
++}
++
++// QUIC sends its packets in bursts. Each took a write of its own, and one that
++// left no room for its header in 8 KB ended the session.
++func TestUDPPacketsAreWrittenTogether(t *testing.T) {
++	addresses := []net.Address{net.LocalHostIP, net.DomainAddress(strings.Repeat("a", 251) + ".com"), net.ParseAddress("2001:db8::1"), nil}
++	target := net.UDPDestination(net.DomainAddress("target.test"), 9)
++	var packets buf.MultiBuffer
++	var want []string
++	for i, size := range []int{1200, 1200, 1, 1200, 8192, 1200, 8190, 7900, 1200, 1200, 1200, 1200, 1200, 1200, 1200, 1200} {
++		b := buf.New()
++		common.Must2(b.Write(bytes.Repeat([]byte{byte(i)}, size)))
++		from := target
++		if address := addresses[i%len(addresses)]; address != nil {
++			from = net.UDPDestination(address, net.Port(1000+i))
++			b.UDP = &from
++		}
++		packets = append(packets, b)
++		want = append(want, from.NetAddr()+string(b.Bytes()))
++	}
++	written := new(writes)
++	writer := &PacketWriter{Writer: written, Target: target}
++	common.Must(writer.WriteMultiBuffer(packets))
++	if written.count > 5 {
++		t.Error(written.count, "writes for", len(want), "packets")
++	}
++	reader := &PacketReader{Reader: &written.Buffer}
++	for i, want := range want {
++		mb, err := reader.ReadMultiBuffer()
++		if err != nil {
++			t.Fatal("packet", i, err)
++		}
++		if got := mb[0].UDP.NetAddr() + mb.String(); got != want {
++			t.Fatalf("packet %d: %.300q, not %.300q", i, got, want)
++		}
++		buf.ReleaseMulti(mb)
++	}
++	if _, err := written.ReadByte(); err != io.EOF {
++		t.Error("there is more")
++	}
++}
+diff --git a/proxy/trojan/server.go b/proxy/trojan/server.go
+--- a/proxy/trojan/server.go
++++ b/proxy/trojan/server.go
+@@ -13,7 +13,6 @@
+ 	"github.com/xtls/xray-core/common/log"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
+-	udp_proto "github.com/xtls/xray-core/common/protocol/udp"
+ 	"github.com/xtls/xray-core/common/retry"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/common/signal"
+@@ -249,13 +248,8 @@
+ 	defer cancel()
+ 	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
+ 	defer timer.SetTimeout(0)
+-	udpServer := udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
+-		udpPayload := packet.Payload
+-		if udpPayload.UDP == nil {
+-			udpPayload.UDP = &packet.Source
+-		}
+-
+-		if err := clientWriter.WriteMultiBuffer(buf.MultiBuffer{udpPayload}); err != nil {
++	udpServer := udp.NewPacketsDispatcher(dispatcher, func(ctx context.Context, packets buf.MultiBuffer) {
++		if err := clientWriter.WriteMultiBuffer(packets); err != nil {
+ 			errors.LogWarningInner(ctx, err, "failed to write response")
+ 			cancel()
+ 		} else {
+diff --git a/transport/internet/kcp/listener.go b/transport/internet/kcp/listener.go
+--- a/transport/internet/kcp/listener.go
++++ b/transport/internet/kcp/listener.go
+@@ -46,7 +46,7 @@
+ 		l.tlsConfig = config.GetTLSConfig()
+ 	}
+ 
+-	hub, err := udp.ListenUDP(ctx, address, port, streamSettings, udp.HubCapacity(1024))
++	hub, err := udp.ListenUDP(ctx, address, port, streamSettings)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -61,10 +61,11 @@
+ }
+ 
+ func (l *Listener) handlePackets() {
+-	receive := l.hub.Receive()
+-	for payload := range receive {
+-		l.OnReceive(payload.Payload, payload.Source)
+-	}
++	l.hub.Serve(func(packets buf.MultiBuffer, source, _ net.Destination) {
++		for _, payload := range packets {
++			l.OnReceive(payload, source)
++		}
++	})
+ }
+ 
+ func (l *Listener) OnReceive(payload *buf.Buffer, src net.Destination) {
+diff --git a/transport/internet/udp/dispatcher.go b/transport/internet/udp/dispatcher.go
+--- a/transport/internet/udp/dispatcher.go
++++ b/transport/internet/udp/dispatcher.go
+@@ -20,6 +20,10 @@
+ 
+ type ResponseCallback func(ctx context.Context, packet *udp.Packet)
+ 
++// PacketsCallback gets the packets that have come together. Each says where it
++// is from.
++type PacketsCallback func(ctx context.Context, packets buf.MultiBuffer)
++
+ type connEntry struct {
+ 	link   *transport.Link
+ 	timer  *signal.ActivityTimer
+@@ -46,18 +50,33 @@
+ 	sync.RWMutex
+ 	conn       *connEntry
+ 	dispatcher routing.Dispatcher
+-	callback   ResponseCallback
++	callback   PacketsCallback
+ 	callClose  func() error
+ 	closed     bool
+ }
+ 
+ func NewDispatcher(dispatcher routing.Dispatcher, callback ResponseCallback) *Dispatcher {
++	return NewPacketsDispatcher(dispatcher, callback.each)
++}
++
++// NewPacketsDispatcher is NewDispatcher for whoever can send several packets at
++// a time.
++func NewPacketsDispatcher(dispatcher routing.Dispatcher, callback PacketsCallback) *Dispatcher {
+ 	return &Dispatcher{
+ 		dispatcher: dispatcher,
+ 		callback:   callback,
+ 	}
+ }
+ 
++func (c ResponseCallback) each(ctx context.Context, packets buf.MultiBuffer) {
++	for _, b := range packets {
++		c(ctx, &udp.Packet{
++			Payload: b,
++			Source:  *b.UDP,
++		})
++	}
++}
++
+ func (v *Dispatcher) RemoveRay() {
+ 	v.Lock()
+ 	defer v.Unlock()
+@@ -124,7 +143,7 @@
+ 	}
+ }
+ 
+-func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, callback ResponseCallback, callClose func() error) {
++func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, callback PacketsCallback, callClose func() error) {
+ 	defer func() {
+ 		conn.Close()
+ 		if callClose != nil {
+@@ -153,12 +172,12 @@
+ 		for _, b := range mb {
+ 			if b.UDP != nil {
+ 				dest = *b.UDP
++			} else {
++				from := dest
++				b.UDP = &from
+ 			}
+-			callback(ctx, &udp.Packet{
+-				Payload: b,
+-				Source:  dest,
+-			})
+ 		}
++		callback(ctx, mb)
+ 	}
+ }
+ 
+@@ -178,7 +197,7 @@
+ 
+ 	d := &Dispatcher{
+ 		dispatcher: dispatcher,
+-		callback:   c.callback,
++		callback:   ResponseCallback(c.callback).each,
+ 		callClose:  c.Close,
+ 	}
+ 	c.dispatcher = d
+diff --git a/transport/internet/udp/hub.go b/transport/internet/udp/hub.go
+--- a/transport/internet/udp/hub.go
++++ b/transport/internet/udp/hub.go
+@@ -2,41 +2,50 @@
+ 
+ import (
+ 	"context"
++	goerrors "errors"
++	"io"
++	gonet "net"
+ 
++	M "github.com/sagernet/sing/common/metadata"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+-	"github.com/xtls/xray-core/common/protocol/udp"
+ 	"github.com/xtls/xray-core/transport/internet"
+ )
+ 
+ type HubOption func(h *Hub)
+ 
+-func HubCapacity(capacity int) HubOption {
+-	return func(h *Hub) {
+-		h.capacity = capacity
+-	}
+-}
+-
+ func HubReceiveOriginalDestination(r bool) HubOption {
+ 	return func(h *Hub) {
+ 		h.recvOrigDest = r
+ 	}
+ }
+ 
++// DatagramSocket is a UDP socket that gives and takes several datagrams at
++// once. One goroutine reads it, while any number may write.
++type DatagramSocket interface {
++	// ReadDatagrams returns the datagrams that have come, or waits for one.
++	// They are the caller's until it reads again.
++	ReadDatagrams() (datagrams [][]byte, sources []M.Socksaddr, err error)
++	// SendDatagrams ends at the first datagram that cannot be sent, and says
++	// how many went before it.
++	SendDatagrams(datagrams [][]byte, destinations []M.Socksaddr) (sent int, err error)
++}
++
++// NewDatagramSocket, if set, makes one of a hub's socket, or returns nil. All
++// users of an inbound share this socket.
++var NewDatagramSocket func(conn *net.UDPConn) DatagramSocket
++
++// Hub is the socket of an inbound. Nothing is read from it before Serve.
+ type Hub struct {
+ 	conn         net.PacketConn
+ 	udpConn      *net.UDPConn
+-	cache        chan *udp.Packet
+-	capacity     int
++	datagrams    DatagramSocket // nil: there is none
+ 	recvOrigDest bool
+ }
+ 
+ func ListenUDP(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, options ...HubOption) (*Hub, error) {
+-	hub := &Hub{
+-		capacity:     256,
+-		recvOrigDest: false,
+-	}
++	hub := &Hub{}
+ 	for _, opt := range options {
+ 		opt(hub)
+ 	}
+@@ -78,9 +87,9 @@
+ 
+ 	errors.LogInfo(ctx, "listening UDP on ", address, ":", port)
+ 	hub.udpConn, _ = hub.conn.(*net.UDPConn)
+-	hub.cache = make(chan *udp.Packet, hub.capacity)
+-
+-	go hub.start()
++	if hub.udpConn != nil && !hub.recvOrigDest && NewDatagramSocket != nil {
++		hub.datagrams = NewDatagramSocket(hub.udpConn)
++	}
+ 	return hub, nil
+ }
+ 
+@@ -97,10 +106,99 @@
+ 	})
+ }
+ 
+-func (h *Hub) start() {
+-	c := h.cache
+-	defer close(c)
++// WritePackets sends several packets to one destination. As anywhere on their
++// way, those that cannot leave are lost. An error is the end of the hub.
++func (h *Hub) WritePackets(packets [][]byte, dest net.Destination) error {
++	if h.datagrams == nil {
++		for _, packet := range packets {
++			if _, err := h.WriteTo(packet, dest); goerrors.Is(err, gonet.ErrClosed) {
++				return err
++			}
++		}
++		return nil
++	}
++	destination := M.Socksaddr{Addr: M.AddrFromIP(dest.Address.IP()), Port: dest.Port.Value()}
++	destinations := make([]M.Socksaddr, len(packets))
++	for i := range destinations {
++		destinations[i] = destination
++	}
++	for len(packets) > 0 {
++		sent, err := h.datagrams.SendDatagrams(packets, destinations)
++		if err == nil {
++			break
++		}
++		if goerrors.Is(err, gonet.ErrClosed) {
++			return err
++		}
++		errors.LogDebugInner(context.Background(), err, "failed to send a packet to ", dest)
++		packets, destinations = packets[sent+1:], destinations[sent+1:]
++	}
++	return nil
++}
++
++// PacketsWriter is a client's connection that takes several packets at once.
++type PacketsWriter interface {
++	// WritePackets writes packets to client, or to whoever the connection is
++	// with if that is not valid.
++	WritePackets(packets [][]byte, client net.Destination) error
++}
++
++// WritePackets writes packets to a client's connection, together if there is a
++// way to. A client that has moved since is at another address than the
++// connection's.
++func WritePackets(conn io.Writer, packets [][]byte, client net.Destination) error {
++	if several, ok := conn.(PacketsWriter); ok {
++		return several.WritePackets(packets, client)
++	}
++	for _, packet := range packets {
++		if _, err := conn.Write(packet); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// Receiver gets the packets that have come together from one source. It must
++// not wait for anybody, since all users of the socket would. target is where they
++// were to go before they were redirected, if that is known.
++type Receiver func(packets buf.MultiBuffer, source, target net.Destination)
+ 
++// Serve reads the socket until the hub is closed.
++func (h *Hub) Serve(receive Receiver) {
++	if h.datagrams == nil {
++		h.readOneByOne(receive)
++		return
++	}
++	for {
++		datagrams, sources, err := h.datagrams.ReadDatagrams()
++		if err != nil {
++			errors.LogInfoInner(context.Background(), err, "failed to read UDP msg")
++			return
++		}
++		for len(datagrams) > 0 {
++			n := 1
++			for n < len(datagrams) && sources[n] == sources[0] {
++				n++
++			}
++			packets := make(buf.MultiBuffer, 0, n)
++			for _, datagram := range datagrams[:n] {
++				if len(datagram) == 0 || len(datagram) > buf.Size {
++					continue
++				}
++				b := buf.NewWithSize(int32(len(datagram)))
++				b.Write(datagram)
++				packets = append(packets, b)
++			}
++			if len(packets) > 0 {
++				source := net.UDPDestination(net.IPAddress(sources[0].Addr.AsSlice()), net.Port(sources[0].Port))
++				receive(packets, source, net.Destination{})
++			}
++			datagrams, sources = datagrams[n:], sources[n:]
++		}
++	}
++}
++
++func (h *Hub) readOneByOne(receive Receiver) {
+ 	oobBytes := make([]byte, 256)
+ 
+ 	for {
+@@ -133,25 +231,17 @@
+ 			continue
+ 		}
+ 
+-		payload := &udp.Packet{
+-			Payload: buffer,
+-			Source:  net.UDPDestination(net.IPAddress(udpAddr.IP), net.Port(udpAddr.Port)),
+-		}
++		var target net.Destination
+ 		if h.recvOrigDest && noob > 0 {
+-			payload.Target = RetrieveOriginalDest(oobBytes[:noob])
+-			if payload.Target.IsValid() {
+-				errors.LogDebug(context.Background(), "UDP original destination: ", payload.Target)
++			target = RetrieveOriginalDest(oobBytes[:noob])
++			if target.IsValid() {
++				errors.LogDebug(context.Background(), "UDP original destination: ", target)
+ 			} else {
+ 				errors.LogInfo(context.Background(), "failed to read UDP original destination")
+ 			}
+ 		}
+ 
+-		select {
+-		case c <- payload:
+-		default:
+-			buffer.Release()
+-			payload.Payload = nil
+-		}
++		receive(buf.MultiBuffer{buffer}, net.UDPDestination(net.IPAddress(udpAddr.IP), net.Port(udpAddr.Port)), target)
+ 	}
+ }
+ 
+@@ -159,7 +249,3 @@
+ func (h *Hub) Addr() net.Addr {
+ 	return h.conn.LocalAddr()
+ }
+-
+-func (h *Hub) Receive() <-chan *udp.Packet {
+-	return h.cache
+-}

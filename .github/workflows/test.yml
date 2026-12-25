@@ -133,6 +133,7 @@ jobs:
             github.com/sagernet/sing-box/transport/v2rayhttpupgrade \
             github.com/sagernet/sing-box/transport/v2raygrpclite \
             github.com/sagernet/sing-box/transport/v2raywebsocket \
+            github.com/xtls/xray-core/common/log \
             github.com/xtls/xray-core/common/singbridge \
             github.com/xtls/xray-core/transport/internet/grpc/encoding \
             github.com/xtls/xray-core/transport/internet/splithttp \
@@ -148,12 +149,17 @@ jobs:
             github.com/sagernet/sing-shadowsocks/shadowaead_2022 \
             github.com/xtls/xray-core/proxy/shadowsocks \
             github.com/xtls/xray-core/proxy/shadowsocks_2022 \
+            github.com/xtls/xray-core/proxy/trojan \
             github.com/xtls/xray-core/proxy/vmess \
             github.com/metacubex/sing/common/canceler \
+            github.com/metacubex/sing/common/uot \
             github.com/metacubex/sing-vmess \
             github.com/sagernet/sing-mux \
             github.com/metacubex/sing-mux \
-            github.com/metacubex/mihomo/transport/shadowquic
+            github.com/metacubex/mihomo/listener/sing \
+            github.com/metacubex/mihomo/listener/sing_vless \
+            github.com/metacubex/mihomo/transport/shadowquic \
+            github.com/metacubex/mihomo/transport/trojan
           # Upstream's tests with 100,000 users take minutes under the detector.
           go test -race -count=3 -timeout 2m github.com/xtls/xray-core/proxy/vmess/aead -skip Massive
           go test -race -count=3 -timeout 2m -tags "with_grpc" github.com/sagernet/sing-box/transport/v2raygrpc

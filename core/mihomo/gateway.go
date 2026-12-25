@@ -14,6 +14,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	C "github.com/metacubex/mihomo/constant"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // Deliberately omit local file paths, interface overrides, proxy chaining
@@ -128,42 +129,51 @@ func (n *node) configureGateway() error {
 	return nil
 }
 
-func (n *node) dialUDP(ctx context.Context, addr string) (net.Conn, error) {
-	if n.gateway == nil {
-		d, e := n.dialer("udp")
-		if e != nil {
-			return nil, e
-		}
-		return d.DialContext(ctx, "udp", addr)
-	}
-	peer, e := netip.ParseAddrPort(addr)
-	if e != nil || !n.gatewayUDP {
+// gatewayPacket is the way through the gateway to one destination, which the
+// rules have approved.
+func (n *node) gatewayPacket(ctx context.Context, peer netip.AddrPort) (*gatewaySocket, error) {
+	if !n.gatewayUDP {
 		return nil, errGatewayDial
 	}
 	pc, e := n.gateway.ListenPacketContext(ctx, &C.Metadata{NetWork: C.UDP, DstIP: peer.Addr(), DstPort: peer.Port()})
 	if e != nil {
 		return nil, errGatewayDial
 	}
-	return &gatewayUDPConn{PacketConn: pc, peer: net.UDPAddrFromAddrPort(peer)}, nil
+	return &gatewaySocket{PacketConn: pc, peer: net.UDPAddrFromAddrPort(peer), from: [1]M.Socksaddr{M.SocksaddrFromNetIP(peer)}}, nil
 }
 
-// Each counted flow is bound to the single destination approved by the
-// limiter. A packet socket may also receive datagrams from other sources.
-type gatewayUDPConn struct {
+// gatewaySocket is an association's socket behind a gateway. It takes datagrams
+// for one peer, and gives those of this one only.
+type gatewaySocket struct {
 	net.PacketConn
-	peer *net.UDPAddr
+	peer     net.Addr
+	from     [1]M.Socksaddr
+	buffer   []byte
+	datagram [1][]byte
 }
 
-func (c *gatewayUDPConn) RemoteAddr() net.Addr        { return c.peer }
-func (c *gatewayUDPConn) Write(b []byte) (int, error) { return c.WriteTo(b, c.peer) }
-func (c *gatewayUDPConn) Read(b []byte) (int, error) {
-	for {
-		n, src, e := c.ReadFrom(b)
-		if e != nil {
-			return 0, e
+func (s *gatewaySocket) SendDatagrams(datagrams [][]byte, _ []M.Socksaddr) (sent int, err error) {
+	for _, datagram := range datagrams {
+		if _, err = s.WriteTo(datagram, s.peer); err != nil {
+			break
 		}
-		if src != nil && src.String() == c.peer.String() {
-			return n, nil
+		sent++
+	}
+	return sent, err
+}
+
+func (s *gatewaySocket) ReadDatagrams() ([][]byte, []M.Socksaddr, error) {
+	if s.buffer == nil {
+		s.buffer = make([]byte, 65535)
+	}
+	for {
+		count, source, err := s.ReadFrom(s.buffer)
+		if err != nil {
+			return nil, nil, err
+		}
+		if source != nil && M.SocksaddrFromNet(source).Unwrap() == s.from[0] {
+			s.datagram[0] = s.buffer[:count]
+			return s.datagram[:], s.from[:], nil
 		}
 	}
 }

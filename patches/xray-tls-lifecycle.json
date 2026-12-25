@@ -6,7 +6,7 @@
   "module_sum": "h1:Nf3LbPxI8F7SXIR93DuZfvn5pUz1fjF8R31bEN4t3xU=",
   "go_mod_sum": "h1:obbr2WDmr/cpQ/YLe1k0HTULnFXCO0rTWIeSrHoFk3o=",
   "patch": "xray-tls-lifecycle.patch",
-  "patch_sha256": "7824f6e2f388f03b26a27d3d5a5a61dc914d4a524f646fb6cd65395e99587f73",
+  "patch_sha256": "fd3c7845ae5a6f8f502d443a7996961ad6fd51f4ae9766f04b30f4c182fcdf67",
   "files": [
     {
       "path": "transport/internet/tls/config.go",
@@ -86,7 +86,7 @@
     {
       "path": "proxy/shadowsocks/server.go",
       "base_sha256": "fbb8c18e9723a414bdabfe10d3428c5858368abceccf30788791fa7d0f526247",
-      "patched_sha256": "b40f040ed7a79f6b53ef70e3c0fcd0ddec41cc16aaf1b7707179a5b5b549c48a"
+      "patched_sha256": "b11b4ed5b0ece4160b20c7c7812eb2bcd0bc09b34a3f884fb67f2603a059de71"
     },
     {
       "path": "proxy/shadowsocks/users_test.go",
@@ -101,7 +101,7 @@
     {
       "path": "proxy/shadowsocks_2022/inbound_multi.go",
       "base_sha256": "8ebc1ae155c63c24b5b9668b4064271591f390561dbb5e22da42d768cf692f01",
-      "patched_sha256": "f4c2cf2a83f2d49a54d615056f9a98b5b25c004eb439dbf48968d18bef60964c"
+      "patched_sha256": "690a0d076cf2f6125d2c3e93d801fc45b9ba9ceeef196e3bae6b51ed5045c909"
     },
     {
       "path": "proxy/shadowsocks_2022/inbound_multi_test.go",
@@ -136,12 +136,12 @@
     {
       "path": "common/singbridge/links_test.go",
       "base_sha256": null,
-      "patched_sha256": "c8527384496a178e705a596aa9b7c953eb883622de5f817d2d5e5d2f6b8ee290"
+      "patched_sha256": "7fbf176f0d0d4d4572bb2287b9338fc83e1e3504d77a93e8efae68a367f41434"
     },
     {
       "path": "common/singbridge/packet.go",
       "base_sha256": "ed69b6c9be65d9b29a31e6bb3e9eecf43976e9514027c439f2d15c4e5b0da178",
-      "patched_sha256": "af5c3d619c3112c947f18db2fdb465b1812245066b9f330701e6ea5a1dbb855d"
+      "patched_sha256": "1d2022b6913200dc27ec654e22c4426bd6447c8f03f8edc39cc84afb48cfaa8b"
     },
     {
       "path": "common/singbridge/pipe.go",
@@ -151,7 +151,7 @@
     {
       "path": "proxy/shadowsocks_2022/inbound.go",
       "base_sha256": "e9cf94394b1ae188b157dc77ac277e3e7a0259ab73a13735baeff0c197a53c26",
-      "patched_sha256": "33d99dba1432fe283f2d793ce9483ecdfdefbd7fcd068f7fddcf9e745cf7a7fa"
+      "patched_sha256": "dd96c7b54334ff876a51088f4120b38e91549f2d36a8cfbcaf5a165f908bb410"
     },
     {
       "path": "transport/internet/grpc/hub.go",
@@ -187,6 +187,81 @@
       "path": "common/mux/server.go",
       "base_sha256": "ef266f706396308839c9001cc822345ab3a9a306db4f5f698c9624804e60b9cc",
       "patched_sha256": "dacd14433ecd772562db6100dbb5594ba420cf5910738762b89eec0564bca5bc"
+    },
+    {
+      "path": "app/log/log.go",
+      "base_sha256": "ef5de1dfd73d967810b9f11ee817a29ec986cb0ec9721bc16d711b5ae56d1631",
+      "patched_sha256": "02f5d13cc73ecf0368bebea62362d362695f8a488a666cba3d37ed165d5724bb"
+    },
+    {
+      "path": "app/proxyman/inbound/worker.go",
+      "base_sha256": "28decaa756fb992eb239d5513e3513ad67b43330f34c0b8c4864217c6b214108",
+      "patched_sha256": "a927aeaaa3cd5ab9c9f298bfde548467d27cc3b498990c698870c11c1808077e"
+    },
+    {
+      "path": "common/errors/errors.go",
+      "base_sha256": "33d360e13c495aca66051bc917ec55158167499ccc417390bfcd337a01be1849",
+      "patched_sha256": "61c6ee7fa4c98a4bd6f144ca81e648f54d3609d326d0af9de61862d944895fe1"
+    },
+    {
+      "path": "common/log/log.go",
+      "base_sha256": "62ce267f15e29fa507ce3a20fa9b8f3a6cec617fbc38b68ea7194ad9a58500f8",
+      "patched_sha256": "ae805a2c11179c92448014a7b060ac97db9cd226312844c2c3899801fb971dd9"
+    },
+    {
+      "path": "common/log/log_test.go",
+      "base_sha256": "c2791c8de2d301bde732994863106c8312359452c599c4ebed1afb0c3c96d1eb",
+      "patched_sha256": "ae153216055c61c33b65adac1c5872f93f93702ee8cb44cc9c95332e6507ac19"
+    },
+    {
+      "path": "common/mux/writer.go",
+      "base_sha256": "61343bd4b819a9ab7f8a091c1a9df41e6148cd03067c7769675dbbcc66cadc2a",
+      "patched_sha256": "c74c1cc58ef5c4f456aac3f5cc2cd4e2edc2d6ac3e1806c9c28a4f9945d13265"
+    },
+    {
+      "path": "proxy/freedom/freedom.go",
+      "base_sha256": "a80b7122d2f1bba893f8b099cb5f6348c682e7874b0a9f52a607beb82ed7fd26",
+      "patched_sha256": "4b83468bef3d92028dfe86d7cff4c8a53b68aa82520502644460a7c8534c06c6"
+    },
+    {
+      "path": "proxy/freedom/packets.go",
+      "base_sha256": null,
+      "patched_sha256": "cb8ccbd3d93110b8e498ad8e5ffa6763f425a0c629b1ca77e12c331d0d9e4a41"
+    },
+    {
+      "path": "proxy/shadowsocks_2022/inbound_relay.go",
+      "base_sha256": "7fa6833f4eb159247c875c2c0db2b443652d82bbb0fff9b84929d7461ccd077d",
+      "patched_sha256": "b8ff8ccd1de2a26fc3c1b0ed3f758687f791d20f5b8a9fdc2ff20d5d9647acfb"
+    },
+    {
+      "path": "proxy/trojan/protocol.go",
+      "base_sha256": "f7ef4767fbe97c4af3ea30c8ec2bacf2ed12f67204230f66782f83c3ab895b01",
+      "patched_sha256": "0556bb8ad5720792bd337c1d1a890f0e877923c358893c64ffa9d98407d433da"
+    },
+    {
+      "path": "proxy/trojan/protocol_test.go",
+      "base_sha256": "0b44888204572eeaf8ae8882bb19bd7ab41b5e725bbad93be69f488e9c20acae",
+      "patched_sha256": "2c3047c9d805530b53bfb13dbedbb72b0ed32098ea1b0d302aab71e17d8017b1"
+    },
+    {
+      "path": "proxy/trojan/server.go",
+      "base_sha256": "084cb779b52de37c358893ec993ec0323c582586c5663ab6e2018e63bea7c5bb",
+      "patched_sha256": "61f12a5afec4b8356defe4be5412856295340e780e6bfc2de0fa8c5437729480"
+    },
+    {
+      "path": "transport/internet/kcp/listener.go",
+      "base_sha256": "a44fc7d84375fa38debfa4bf8b49c4c246c6c99c3f14968fc69e0e4682599d12",
+      "patched_sha256": "c62075ee0b1a2712e733ea4df812d5523d484a182e5f29119d02ac8387be03f3"
+    },
+    {
+      "path": "transport/internet/udp/dispatcher.go",
+      "base_sha256": "76bdf02b75c5c71c424bc177c4f6284d15b4b23c271b2b5653de0ced61b86dfe",
+      "patched_sha256": "94ce31ac8299af152b8fa86d429380aecb2a7880febab76492d236240858a7ef"
+    },
+    {
+      "path": "transport/internet/udp/hub.go",
+      "base_sha256": "714e5e97044d136718cfa59611d2b3974e2114eca3a018dc9d6cf5f2f58fec01",
+      "patched_sha256": "fdbf102ec1b483e821a90ba3ac0c75347c1bfe2afe4ddd698cbe4739eb3fa800"
     }
   ]
 }

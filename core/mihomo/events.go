@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"time"
 
-	C "github.com/metacubex/mihomo/constant"
 	mlog "github.com/metacubex/mihomo/log"
 	log "github.com/sirupsen/logrus"
 )
@@ -66,10 +65,13 @@ func (n *node) logAdmission(e error, source, network string) {
 	}
 }
 
+// destination is what a client asked for: C.Metadata has it, and a target.
+type destination interface{ RemoteAddress() string }
+
 // logDestination reports a request that never reached its destination: at
 // info when a rule blocked it, at debug when the network failed it.
-func (n *node) logDestination(e error, uid int, source, network string, m *C.Metadata) {
-	target := m.RemoteAddress()
+func (n *node) logDestination(e error, uid int, source, network string, to destination) {
+	target := to.RemoteAddress()
 	var blocked blockedError
 	if !errors.As(e, &blocked) {
 		if connLogged(mlog.DEBUG) {
@@ -90,9 +92,9 @@ func (n *node) logDestination(e error, uid int, source, network string, m *C.Met
 	}
 }
 
-func (n *node) logAccepted(uid int, source, network string, m *C.Metadata) {
+func (n *node) logAccepted(uid int, source, network string, to destination) {
 	if connLogged(mlog.DEBUG) && log.IsLevelEnabled(log.DebugLevel) {
-		n.logEntry(uid, source, network).WithField("to", m.RemoteAddress()).Debug("Accepted")
+		n.logEntry(uid, source, network).WithField("to", to.RemoteAddress()).Debug("Accepted")
 	}
 }
 

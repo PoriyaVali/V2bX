@@ -14,12 +14,14 @@ type Sender interface {
 	SendDatagrams(datagrams [][]byte, addresses []M.Socksaddr) (sent int, err error)
 }
 
-type socket interface {
+// ReadSender is a UDP socket that gives and takes several datagrams at once.
+type ReadSender interface {
 	Reader
 	Sender
 }
 
-func openSocket(conn *net.UDPConn) socket {
+// Open is NewSocket, or what takes one datagram at a time where there is none.
+func Open(conn *net.UDPConn) ReadSender {
 	if s := NewSocket(conn); s != nil {
 		return s
 	}

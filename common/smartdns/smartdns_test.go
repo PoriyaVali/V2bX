@@ -2,10 +2,12 @@ package smartdns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,7 +24,8 @@ type resolver struct {
 	udp, tcp atomic.Int64
 	// dropUDP says whether the n-th UDP query goes unanswered.
 	dropUDP atomic.Pointer[func(n int64) bool]
-	// answer builds the answer; nil answers every A question with 192.0.2.1.
+	// answer builds the answer, or returns nil for none; nil answers every A
+	// question with 192.0.2.1.
 	answer func(req *dns.Msg, overUDP bool) *dns.Msg
 }
 
@@ -48,7 +51,9 @@ func startResolver(t *testing.T, answer ...func(req *dns.Msg, overUDP bool) *dns
 		}
 		var resp *dns.Msg
 		if r.answer != nil {
-			resp = r.answer(req, overUDP)
+			if resp = r.answer(req, overUDP); resp == nil {
+				return
+			}
 		} else {
 			resp = new(dns.Msg)
 			resp.SetReply(req)
@@ -206,10 +211,15 @@ func TestLargeAnswersArriveWhole(t *testing.T) {
 			resp.Truncated = true
 			return resp
 		}
-		for i := range 120 {
+		count := 120
+		if strings.HasPrefix(req.Question[0].Name, "huge") {
+			count = 2000 // 500 KB, unless each names its owner by reference
+			resp.Compress = true
+		}
+		for i := range count {
 			resp.Answer = append(resp.Answer, &dns.A{
 				Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   net.IPv4(192, 0, 2, byte(i+1)),
+				A:   net.IPv4(192, 0, byte(i>>8), byte(i)),
 			})
 		}
 		return resp
@@ -217,12 +227,80 @@ func TestLargeAnswersArriveWhole(t *testing.T) {
 	s := startService(t, ModeAuto, up)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	addrs, err := s.Resolver().LookupNetIP(ctx, "ip4", "large.example")
-	if err != nil {
-		t.Fatal(err)
+	label := strings.Repeat("a", 60) + "."
+	huge := "huge." + strings.Repeat(label, 3) + "example"
+	for by, resolver := range map[string]*net.Resolver{
+		"the node": s.Resolver(),
+		"a client of the forwarder's port": {PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return new(net.Dialer).DialContext(ctx, network, s.Addr().String())
+		}},
+	} {
+		for name, want := range map[string]int{"large.example": 120, huge: 2000} {
+			addrs, err := resolver.LookupNetIP(ctx, "ip4", name)
+			if err != nil {
+				t.Fatalf("%s asked for %s: %v", by, name, err)
+			}
+			if len(addrs) != want {
+				t.Fatalf("%s asked for %s: %d addresses, want %d", by, name, len(addrs), want)
+			}
+		}
 	}
-	if len(addrs) != 120 {
-		t.Fatalf("%d addresses, want 120", len(addrs))
+}
+
+// 🔴 A name that the forwarder had kept still cost the node 250 microseconds of
+// CPU, twice a TCP connection, for the way to the forwarder's port and back. The
+// node asks it within the process.
+func TestTheNodeAsksWithinTheProcess(t *testing.T) {
+	up := startResolver(t, func(req *dns.Msg, _ bool) *dns.Msg {
+		name := req.Question[0].Name
+		if strings.HasPrefix(name, "silent") {
+			return nil
+		}
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		if strings.HasPrefix(name, "none") {
+			resp.Rcode = dns.RcodeNameError
+		} else if req.Question[0].Qtype == dns.TypeA {
+			resp.Answer = append(resp.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.IPv4(192, 0, 2, 1),
+			})
+		}
+		return resp
+	})
+	s := startService(t, ModeAuto, up)
+	_ = s.udp.Close()
+	_ = s.tcp.Close()
+	resolver, ctx := s.Resolver(), context.Background()
+	for range 3 {
+		if addrs, err := resolver.LookupHost(ctx, "Kept.example"); err != nil || len(addrs) != 1 || addrs[0] != "192.0.2.1" {
+			t.Fatal(addrs, err)
+		}
+	}
+	if n := up.udp.Load() + up.tcp.Load(); n != 2 { // A and AAAA
+		t.Errorf("the resolver was asked %d times", n)
+	}
+	var missing *net.DNSError
+	if _, err := resolver.LookupHost(ctx, "none.example"); !errors.As(err, &missing) || !missing.IsNotFound {
+		t.Error("a name that does not exist:", err)
+	}
+	// Nobody waits longer than they want to, and what is kept does not wait for
+	// what is not.
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	if _, err := resolver.LookupHost(short, "silent.example"); err == nil || time.Since(began) > 2*time.Second {
+		t.Error("a name without an answer:", err, "after", time.Since(began))
+	}
+	for range cap(s.slots) - len(s.slots) {
+		s.slots <- struct{}{}
+	}
+	began = time.Now()
+	if _, err := resolver.LookupHost(ctx, "another.example"); err == nil || time.Since(began) > 2*time.Second {
+		t.Error("one lookup too many:", err, "after", time.Since(began))
+	}
+	if _, err := resolver.LookupHost(ctx, "kept.example"); err != nil {
+		t.Error(err)
 	}
 }
 

@@ -30,7 +30,7 @@ V2bX runs a small DNS forwarder of its own so that no core depends on that.
 
 | Core | How |
 |------|-----|
-| xray, hysteria2, mihomo, mdns | Go's resolver, which the process points at the forwarder |
+| xray, hysteria2, mihomo, mdns | Go's resolver, which the process points at the forwarder. It asks inside the process: no socket, a fifth of the CPU time |
 | sing | its DNS server, where the config names none or the machine's own (`"address": "local"`, as the installed `sing_origin.json` does) |
 | xray's own DNS module | the forwarder, unless `DnsConfigPath` is set |
 | trusttunnel | The endpoint is a separate program that resolves with the C library. While the forwarder is on TCP when the endpoint starts, it is started with `RES_OPTIONS=use-vc`, which makes glibc ask over TCP too |
@@ -42,10 +42,11 @@ the Hysteria2 `Resolver` — is used as before.
 
 ## Port 53 is left alone
 
-The forwarder listens on `127.0.0.1` on a port the system picks, for this
-process only. It does not touch `/etc/resolv.conf` and never binds port 53, so
-it cannot collide with an mdns (DNS-tunnel) node, which needs UDP 53 on the
-public address, or with a resolver installed on the machine.
+The forwarder also listens on `127.0.0.1`, on a port the system picks, for the
+cores of this process that ask by themselves. It does not touch
+`/etc/resolv.conf` and never binds port 53, so it cannot collide with an mdns
+(DNS-tunnel) node, which needs UDP 53 on the public address, or with a resolver
+installed on the machine.
 
 If you installed a local resolver (Unbound, dnsmasq) to work around lossy UDP
 and want to run an mdns node on the same machine, make sure that resolver

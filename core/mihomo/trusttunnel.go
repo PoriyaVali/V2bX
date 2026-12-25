@@ -28,6 +28,7 @@ import (
 	"github.com/metacubex/quic-go/http3"
 	mtls "github.com/metacubex/tls"
 	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/net/netutil"
 )
 
@@ -356,9 +357,10 @@ func (c *waitingConn) failed(e error) {
 // what is there by the time that the stream can be written to is sent at once.
 type datagramStream struct {
 	tunnelStream
-	user  string
-	id    string
-	flows associationOwner
+	ctx    context.Context // ends with the stream
+	cancel context.CancelFunc
+	user   string
+	id     string
 
 	mu      sync.Mutex
 	closed  bool
@@ -369,7 +371,7 @@ type datagramStream struct {
 
 func (s *trustTunnel) serveDatagrams(stream tunnelStream, m *C.Metadata) {
 	d := &datagramStream{tunnelStream: stream, user: m.InUser, id: strconv.FormatUint(s.lastStream.Add(1), 36)}
-	d.flows.alive = true
+	d.ctx, d.cancel = context.WithCancel(context.Background())
 	s.mu.Lock()
 	s.datagrams[d] = struct{}{}
 	s.mu.Unlock()
@@ -399,7 +401,7 @@ func (s *trustTunnel) serveDatagrams(stream tunnelStream, m *C.Metadata) {
 		if _, e := in.Discard(name); e != nil {
 			return
 		}
-		p := &tunnelPacket{stream: d}
+		p := &tunnelPacket{stream: d, client: [18]byte(header[4:22])}
 		if size > 0 {
 			p.payload = buf.NewSize(int(size))
 			if _, e := p.payload.ReadFullFrom(in, int(size)); e != nil {
@@ -407,16 +409,12 @@ func (s *trustTunnel) serveDatagrams(stream tunnelStream, m *C.Metadata) {
 				return
 			}
 		}
-		// Answers go from the destination to the source.
-		copy(p.route[:18], header[22:40])
-		copy(p.route[18:], header[4:22])
-		source := [18]byte(header[4:22])
-		if p.source = sources[source]; p.source == nil {
+		if p.source = sources[p.client]; p.source == nil {
 			if len(sources) >= 256 {
 				clear(sources) // a new one is equal to the old
 			}
-			p.source = tunnelAddress(d.id + "/" + tunnelEndpoint(source).String())
-			sources[source] = p.source
+			p.source = tunnelAddress(d.id + "/" + tunnelEndpoint(p.client).String())
+			sources[p.client] = p.source
 		}
 		destination := tunnelEndpoint([18]byte(header[22:40]))
 		to.DstIP, to.DstPort = destination.Addr(), destination.Port()
@@ -444,8 +442,8 @@ func (a tunnelAddress) String() string { return string(a) }
 // tunnelPacket is a datagram of a client, and answers it.
 type tunnelPacket struct {
 	stream  *datagramStream
-	source  net.Addr
-	route   [36]byte
+	client  [18]byte // its address, as it came
+	source  net.Addr // the same with the stream's name
 	payload *buf.Buffer
 }
 
@@ -463,10 +461,23 @@ func (p *tunnelPacket) Drop() {
 	}
 }
 
-func (p *tunnelPacket) LocalAddr() net.Addr   { return p.source }
-func (p *tunnelPacket) bindFlow(f *flow) bool { return p.stream.flows.add(f) }
-func (p *tunnelPacket) WriteBack(b []byte, _ net.Addr) (int, error) {
-	return p.stream.send(&p.route, b)
+func (p *tunnelPacket) LocalAddr() net.Addr      { return p.source }
+func (p *tunnelPacket) Context() context.Context { return p.stream.ctx }
+
+// WriteBack sends an answer: from where it came to the client's address.
+func (p *tunnelPacket) WriteBack(b []byte, from net.Addr) (int, error) {
+	source := M.SocksaddrFromNet(from).Unwrap()
+	var route [36]byte
+	if source.IsIPv4() {
+		ip := source.Addr.As4()
+		copy(route[12:], ip[:])
+	} else {
+		ip := source.Addr.As16()
+		copy(route[:], ip[:])
+	}
+	binary.BigEndian.PutUint16(route[16:], source.Port)
+	copy(route[18:], p.client[:])
+	return p.stream.send(&route, b)
 }
 
 // send queues a datagram for the client, or drops it as a full socket would.
@@ -532,7 +543,7 @@ func (d *datagramStream) Close() error {
 	}
 	d.queue = nil
 	d.mu.Unlock()
-	d.flows.close()
+	d.cancel()
 	return d.tunnelStream.Close()
 }
 

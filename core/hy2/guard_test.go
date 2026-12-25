@@ -81,6 +81,9 @@ func TestGuard_RefusesPrivateDestinations(t *testing.T) {
 		if _, err := g.TCP(addr(host, 80)); !refused(err) {
 			t.Errorf("TCP to %s: err = %v, want refused", host, err)
 		}
+		if net.ParseIP(host) == nil {
+			continue // UDP goes on while the name is looked up: TestGuard_ChecksWhereNamesLead
+		}
 		if _, err := g.UDP(addr(host, 53)); !refused(err) {
 			t.Errorf("UDP to %s: err = %v, want refused", host, err)
 		}

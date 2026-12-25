@@ -246,7 +246,7 @@ func BenchmarkSockets(b *testing.B) {
 				b.Run(fmt.Sprintf("%dx%d/%v", count, size, batched), func(b *testing.B) {
 					from, to := listen(b, "udp4", "127.0.0.1:0"), listen(b, "udp4", "127.0.0.1:0")
 					target := addressOf(to, "127.0.0.1")
-					var in, out socket = open(b, to), open(b, from)
+					var in, out ReadSender = open(b, to), open(b, from)
 					if !batched {
 						in, out = &plainSocket{NewReader(bufio.NewPacketConn(to)), to}, &plainSocket{conn: from}
 					}

@@ -38,8 +38,12 @@ func TestRateConnPreservesHandshakeWithoutUnwrappingData(t *testing.T) {
 	}
 	reader, reads := N.UnwrapCountReader(wrapped, nil)
 	writer, writes := N.UnwrapCountWriter(wrapped, nil)
-	if reader != limited || writer != limited || len(reads) != 1 || len(writes) != 1 {
-		t.Fatal("data path bypassed the speed limiter")
+	if reader != limited || len(reads) != 1 {
+		t.Fatal("reads bypassed the speed limiter")
+	}
+	// Writes go through the counter, which bills what a failed one has delivered.
+	if writer != wrapped || len(writes) != 0 {
+		t.Fatal("writes bypassed the counter")
 	}
 }
 

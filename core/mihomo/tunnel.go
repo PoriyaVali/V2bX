@@ -15,7 +15,6 @@ import (
 	"github.com/PoriyaVali/V2bX/conf"
 	"github.com/PoriyaVali/V2bX/limiter"
 	C "github.com/metacubex/mihomo/constant"
-	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -34,25 +33,6 @@ func (t *nodeTunnel) HandleTCPConn(c net.Conn, m *C.Metadata) {
 		return
 	}
 	t.handleTCP(c, m, t.generation)
-}
-func (t *nodeTunnel) HandleUDPPacket(p C.UDPPacket, m *C.Metadata) {
-	if m == nil {
-		p.Drop()
-		return
-	}
-	t.mu.Lock()
-	stale := t.closed || t.reloading || t.generation != t.node.generation
-	if stale {
-		t.mu.Unlock()
-		p.Drop()
-		return
-	}
-	select {
-	case t.packets <- udpJob{packet: p, metadata: *m, generation: t.generation}:
-	default:
-		p.Drop()
-	}
-	t.mu.Unlock()
 }
 
 var _ C.Tunnel = (*nodeTunnel)(nil)
@@ -120,23 +100,16 @@ func (n *node) finish(f *flow) {
 		}
 	}
 	n.mu.Unlock()
-	if f.onFinish != nil {
-		f.onFinish()
-	}
 	close(f.done)
 }
-func (n *node) dialer(network string) (*net.Dialer, error) {
+func (n *node) dialer() (*net.Dialer, error) {
 	d := &net.Dialer{Timeout: time.Duration(n.config.DialTimeout) * time.Second, KeepAliveConfig: keepAlive}
 	if ip := n.options.SendIP; ip != "" {
 		addr := net.ParseIP(ip)
 		if addr == nil {
 			return nil, errors.New("SendIP must be an IP address")
 		}
-		if network == "tcp" {
-			d.LocalAddr = &net.TCPAddr{IP: addr}
-		} else {
-			d.LocalAddr = &net.UDPAddr{IP: addr}
-		}
+		d.LocalAddr = &net.TCPAddr{IP: addr}
 	}
 	return d, nil
 }
@@ -212,7 +185,7 @@ func (n *node) dialTCP(ctx context.Context, ips []netip.Addr, port uint16) (net.
 		}
 		return nil, errGatewayDial
 	}
-	d, e := n.dialer("tcp")
+	d, e := n.dialer()
 	if e != nil {
 		return nil, e
 	}
@@ -373,307 +346,4 @@ func closeWrite(c net.Conn) bool {
 		return writer.CloseWrite() == nil
 	}
 	return false
-}
-
-// packetAddress is one of a packet's addresses: that of a socket, or whatever
-// a protocol tells its sessions apart by.
-type packetAddress struct {
-	socket        netip.AddrPort
-	network, name string
-}
-
-func packetEndpoint(addr net.Addr) packetAddress {
-	switch a := addr.(type) {
-	case nil:
-		return packetAddress{}
-	case *net.UDPAddr:
-		socket := a.AddrPort()
-		return packetAddress{socket: netip.AddrPortFrom(socket.Addr().Unmap(), socket.Port())}
-	}
-	return packetAddress{network: addr.Network(), name: addr.String()}
-}
-
-// udpKey finds the flow of a packet.
-type udpKey struct {
-	generation      uint64
-	user            string
-	source, inbound packetAddress
-	host            string // or else the address in destination
-	destination     netip.AddrPort
-}
-
-type udpFlow struct {
-	*flow
-	key      udpKey
-	metadata C.Metadata
-	conn     net.Conn    // set by runUDP before it starts reading or writing
-	packet   C.UDPPacket // the flow's first, dropped; it answers the client
-	device   *counter.TrafficStorage
-	limiter  *rate.LiveLimiter
-	send     chan *buf.Buffer
-	sniff    *packetSniff // while the first packets are sniffed; UDP worker only
-}
-
-func (n *node) udpWorker() {
-	defer n.workers.Done()
-	for {
-		select {
-		case <-n.ctx.Done():
-			for {
-				select {
-				case j := <-n.packets:
-					j.packet.Drop()
-				default:
-					return
-				}
-			}
-		case j := <-n.packets:
-			n.sendUDP(j)
-		}
-	}
-}
-func (n *node) sendUDP(j udpJob) {
-	m, p := &j.metadata, j.packet
-	size := int64(len(p.Data()))
-	if n.queuedBytes.Add(size) > 16*1024*1024 {
-		n.queuedBytes.Add(-size)
-		p.Drop()
-		return
-	}
-	owned := true
-	payload := buf.NewSize(int(size))
-	defer func() {
-		if owned {
-			n.queuedBytes.Add(-size)
-			payload.Release()
-		}
-	}()
-	_, _ = payload.Write(p.Data())
-	// A dropped packet gives its buffer back and still answers its sender. A
-	// flow keeps its first packet to answer with, so one dropped at the end
-	// held 16 KB for every name a user had looked up in the last minutes.
-	p.Drop()
-	source, e := sourceIP(m, nil)
-	if e != nil {
-		return
-	}
-	// SDK packet addresses carry logical session IDs; the IP metadata alone
-	// collapses separate UDP-over-stream connections into the same NAT entry.
-	key := udpKey{generation: j.generation, user: m.InUser, source: packetEndpoint(p.LocalAddr()), host: m.Host, destination: netip.AddrPortFrom(m.DstIP, m.DstPort)}
-	if m.Host != "" {
-		key.destination = netip.AddrPortFrom(netip.Addr{}, m.DstPort)
-	}
-	if p.LocalAddr() == nil {
-		key.source = packetAddress{socket: netip.AddrPortFrom(m.SrcIP, m.SrcPort)}
-	}
-	if inbound, ok := p.(C.UDPPacketInAddr); ok {
-		key.inbound = packetEndpoint(inbound.InAddr())
-	}
-	n.mu.Lock()
-	uf := n.udp[key]
-	valid := !n.closed && !n.reloading && j.generation == n.generation
-	n.mu.Unlock()
-	if !valid {
-		return
-	}
-	if uf == nil {
-		f, device, e := n.admit(m, j.generation, source)
-		if e != nil {
-			n.logAdmission(e, source, "udp")
-			return
-		}
-		uf = &udpFlow{flow: f, key: key, metadata: *m, packet: p, device: device, limiter: n.limiter.RateLimiter(format.UserTag(n.tag, f.user.uuid)), send: make(chan *buf.Buffer, 64)}
-		// A "udp" protocol rule refuses every UDP flow, as on the sing core.
-		if n.limiter.CheckProtocolRule("udp") {
-			n.logDestination(blockedError{"a panel rule blocks UDP"}, f.user.id, source, "udp", m)
-			n.finish(f)
-			return
-		}
-		if n.sniffs(m) {
-			uf.sniff = &packetSniff{}
-			if n.sniffPacket(uf, payload.Bytes()) {
-				n.logDestination(blockedError{"a panel rule blocks the sniffed protocol or domain"}, f.user.id, source, "udp", m)
-				n.finish(f)
-				return
-			}
-		}
-		n.mu.Lock()
-		if n.closed || n.reloading || j.generation != n.generation {
-			n.mu.Unlock()
-			n.finish(f)
-			return
-		}
-		n.udp[key] = uf
-		n.mu.Unlock()
-		if owner, ok := p.(interface{ bindFlow(*flow) bool }); ok && !owner.bindFlow(f) {
-			n.mu.Lock()
-			delete(n.udp, key)
-			n.mu.Unlock()
-			n.finish(f)
-			return
-		}
-		// The flow resolves and dials on its own goroutine. This worker carries
-		// every packet of the node: a slow lookup here stalled all of them.
-		go n.runUDP(uf)
-	} else if uf.sniff != nil && n.sniffPacket(uf, payload.Bytes()) {
-		// The rest of a split QUIC ClientHello named a refused domain.
-		uf.close()
-		return
-	}
-	uf.mu.Lock()
-	if !uf.closed {
-		select {
-		case uf.send <- payload:
-			owned = false
-		default:
-		}
-	}
-	uf.mu.Unlock()
-}
-func (n *node) runUDP(f *udpFlow) {
-	if e := n.connectUDP(f); e != nil {
-		n.logDestination(e, f.user.id, f.source, "udp", &f.metadata)
-		f.close()
-		n.endUDP(f)
-		return
-	}
-	n.logAccepted(f.user.id, f.source, "udp", &f.metadata)
-	readDone := make(chan struct{})
-	go func() { n.readUDP(f); f.close(); close(readDone) }()
-	for {
-		select {
-		case <-f.ctx.Done():
-			f.close()
-			<-readDone
-			n.endUDP(f)
-			return
-		case payload := <-f.send:
-			size := int64(payload.Len())
-			e := f.limiter.WaitContext(f.ctx, size)
-			if e == nil {
-				var count int
-				_ = f.conn.SetWriteDeadline(time.Now().Add(time.Duration(n.config.DialTimeout) * time.Second))
-				count, e = f.conn.Write(payload.Bytes())
-				f.user.traffic.UpCounter.Add(int64(count))
-				f.device.UpCounter.Add(int64(count))
-			}
-			payload.Release()
-			n.queuedBytes.Add(-size)
-			if e != nil {
-				f.close()
-				continue
-			}
-			// Uploads keep the mapping alive as replies do. A flow that only
-			// sent expired after UDPTimeout and returned from a new port.
-			_ = f.conn.SetReadDeadline(time.Now().Add(time.Duration(n.config.UDPTimeout) * time.Second))
-		}
-	}
-}
-
-// connectUDP resolves and dials a new flow's destination. Its packets wait in
-// f.send meanwhile; closing the flow cancels the lookup.
-func (n *node) connectUDP(f *udpFlow) error {
-	ctx, cancel := context.WithTimeout(f.ctx, time.Duration(n.config.DialTimeout)*time.Second)
-	defer cancel()
-	addr, e := n.destination(ctx, &f.metadata)
-	if e != nil {
-		return e
-	}
-	c, e := n.dialUDP(ctx, addr)
-	if e != nil {
-		return e
-	}
-	if !f.attach(c) {
-		return net.ErrClosed
-	}
-	f.conn = c
-	return nil
-}
-
-// endUDP releases a closed flow once nothing can queue to it or read for it.
-func (n *node) endUDP(f *udpFlow) {
-	for draining := true; draining; {
-		select {
-		case payload := <-f.send:
-			n.queuedBytes.Add(-int64(payload.Len()))
-			payload.Release()
-		default:
-			draining = false
-		}
-	}
-	n.mu.Lock()
-	if n.udp[f.key] == f {
-		delete(n.udp, f.key)
-	}
-	n.mu.Unlock()
-	n.finish(f.flow)
-}
-
-// datagrams returns how to wait for a socket's next datagram, of up to 64 KB,
-// and its sender. The buffer for it is taken once it is there: a flow stays for
-// UDPTimeout after its last one, each name a user looks up is a flow of its own,
-// and most SOCKS associations are silent. The caller releases it.
-func datagrams(udp *net.UDPConn) func() (*buf.Buffer, M.Socksaddr, error) {
-	conn := bufio.NewPacketConn(udp)
-	if waiter, ok := bufio.CreatePacketReadWaiter(conn); ok && !waiter.InitializeReadWaiter(N.ReadWaitOptions{IncreaseBuffer: true}) {
-		return waiter.WaitReadPacket
-	}
-	return func() (*buf.Buffer, M.Socksaddr, error) {
-		b := buf.NewSize(65535)
-		source, e := conn.ReadPacket(b)
-		if e != nil {
-			b.Release()
-			return nil, M.Socksaddr{}, e
-		}
-		return b, source, nil
-	}
-}
-
-// replies is datagrams for a flow's connection, which behind a gateway is not a
-// socket.
-func replies(conn net.Conn) func() (*buf.Buffer, error) {
-	if udp, ok := conn.(*net.UDPConn); ok {
-		next := datagrams(udp)
-		return func() (*buf.Buffer, error) {
-			b, _, e := next()
-			return b, e
-		}
-	}
-	return func() (*buf.Buffer, error) {
-		b := buf.NewSize(65535)
-		count, e := conn.Read(b.FreeBytes())
-		if e != nil {
-			b.Release()
-			return nil, e
-		}
-		b.Truncate(count)
-		return b, nil
-	}
-}
-
-func (n *node) readUDP(f *udpFlow) {
-	next := replies(f.conn)
-	for {
-		_ = f.conn.SetReadDeadline(time.Now().Add(time.Duration(n.config.UDPTimeout) * time.Second))
-		b, e := next()
-		if e != nil {
-			return
-		}
-		count := b.Len()
-		if e = f.limiter.WaitContext(f.ctx, int64(count)); e != nil {
-			b.Release()
-			return
-		}
-		wrote, e := f.packet.WriteBack(b.Bytes(), f.conn.RemoteAddr())
-		b.Release()
-		if e != nil {
-			return
-		}
-		// WriteBack may return framed byte counts. Billing is application payload.
-		if wrote > count {
-			wrote = count
-		}
-		f.user.traffic.DownCounter.Add(int64(wrote))
-		f.device.DownCounter.Add(int64(wrote))
-	}
 }

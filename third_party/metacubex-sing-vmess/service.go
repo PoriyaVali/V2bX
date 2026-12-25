@@ -543,7 +543,25 @@ func (c *serverPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 	return
 }
 
+// isAnswer is whether a packet from source is one that the client of a connection
+// to destination may get. The client takes everything there for an answer of its
+// destination, wherever it comes from. An answer from a destination that is a
+// name has to be from a name too. A packet from nobody is one that says inside
+// whom it is from, as those of packetaddr do.
+func isAnswer(destination, source M.Socksaddr) bool {
+	if !source.IsValid() {
+		return true
+	}
+	if destination.IsFqdn() {
+		return source.IsFqdn()
+	}
+	return source.Unwrap() == destination.Unwrap()
+}
+
 func (c *serverPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	if !isAnswer(c.destination, M.SocksaddrFromNet(addr)) {
+		return len(p), nil
+	}
 	if c.writer == nil {
 		err = c.writeResponse()
 		if err != nil {
@@ -563,6 +581,10 @@ func (c *serverPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksad
 }
 
 func (c *serverPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if !isAnswer(c.destination, destination) {
+		buffer.Release()
+		return nil
+	}
 	if c.writer == nil {
 		err := c.writeResponse()
 		if err != nil {

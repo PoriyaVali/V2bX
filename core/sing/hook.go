@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,8 @@ type HookServer struct {
 	// datagram of a UDP session is kept from private addresses, as the
 	// route rules keep the session's first.
 	allowPrivate bool
+	// dns looks up the names that a UDP session goes on to.
+	dns adapter.DNSRouter
 }
 
 // deviceKey is the inner key of deviceCounter: one entry per (user, source
@@ -302,7 +305,7 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) 
 	start := buffer.Start()
 	for {
 		destination, err := c.PacketConn.ReadPacket(buffer)
-		if err != nil || c.guard == nil || c.guard.permits(destination) {
+		if err != nil || c.guard == nil || c.guard.permits(destination, false) {
 			return destination, err
 		}
 		// Refused: read the next one into the same buffer, headroom kept.
@@ -320,7 +323,8 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksa
 }
 
 // ReadDatagrams reads all datagrams of the client that are there, and returns
-// those the guard lets go on.
+// those the guard lets go on. Where the names among their destinations lead,
+// ResolveDestination says.
 func (c *trackedPacketConn) ReadDatagrams() ([][]byte, []M.Socksaddr, error) {
 	if !c.lifetime.begin() {
 		return nil, nil, net.ErrClosed
@@ -336,7 +340,7 @@ func (c *trackedPacketConn) ReadDatagrams() ([][]byte, []M.Socksaddr, error) {
 		}
 		permitted := 0
 		for i, destination := range destinations {
-			if c.guard.permits(destination) {
+			if c.guard.permits(destination, true) {
 				datagrams[permitted], destinations[permitted] = datagrams[i], destination
 				permitted++
 			}
@@ -345,6 +349,14 @@ func (c *trackedPacketConn) ReadDatagrams() ([][]byte, []M.Socksaddr, error) {
 			return datagrams[:permitted], destinations[:permitted], nil
 		}
 	}
+}
+
+// ResolveDestination makes it a udprelay.Resolver.
+func (c *trackedPacketConn) ResolveDestination(ctx context.Context, name M.Socksaddr) ([]netip.Addr, error) {
+	if c.guard == nil {
+		return nil, net.ErrClosed
+	}
+	return c.guard.resolve(ctx, name)
 }
 
 func (c *trackedPacketConn) WriteDatagrams(datagrams [][]byte, sources []M.Socksaddr) error {
@@ -714,7 +726,7 @@ func (h *HookServer) RoutedPacketConnection(ctx context.Context, conn N.PacketCo
 		return conn
 	}
 	conn = counter.NewPacketConnCounter(conn, h.trafficStorages(m.Inbound, m.User, ip, countDevice)...)
-	pc := &trackedPacketConn{PacketConn: conn, guard: newDatagramGuard(l, h.allowPrivate, m.Inbound, m.User, m.Destination)}
+	pc := &trackedPacketConn{PacketConn: conn, guard: newDatagramGuard(l, h.dns, h.allowPrivate, m.Inbound, m.User, m.Destination)}
 	deviceIP := ""
 	if countDevice {
 		deviceIP = ip

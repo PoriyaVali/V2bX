@@ -71,8 +71,21 @@ func (c *Conn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	return
 }
 
+// connected is whether a packet between here and address belongs to the one
+// destination of a connection. Neither side would see that it does not: nothing
+// there says whom a packet is from. A name is not compared with its addresses.
+func (c *Conn) connected(address M.Socksaddr) bool {
+	if c.destination.IsFqdn() {
+		return address.IsFqdn()
+	}
+	return address.Unwrap() == c.destination.Unwrap()
+}
+
 func (c *Conn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	destination := M.SocksaddrFromNet(addr)
+	if c.isConnect && !c.connected(destination) {
+		return len(p), nil
+	}
 	var bufferLen int
 	if !c.isConnect {
 		bufferLen += AddrParser.AddrPortLen(destination)
@@ -123,6 +136,10 @@ func (c *Conn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err erro
 }
 
 func (c *Conn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if c.isConnect && !c.connected(destination) {
+		buffer.Release()
+		return nil
+	}
 	var headerLen int
 	if !c.isConnect {
 		headerLen += AddrParser.AddrPortLen(destination)

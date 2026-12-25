@@ -28,6 +28,16 @@ func (l *LiveLimiter) Wait(count int64) {
 	_ = l.WaitContext(context.Background(), count)
 }
 
+// Take takes as much of count as there is without waiting, and returns what is
+// still missing.
+func (l *LiveLimiter) Take(count int64) int64 {
+	b := l.bucket()
+	if b == nil {
+		return 0
+	}
+	return count - b.TakeAvailable(count)
+}
+
 // WaitContext keeps the live shared bucket, but lets a closed connection stop
 // waiting for tokens without waiting for its entire remaining transfer.
 func (l *LiveLimiter) WaitContext(ctx context.Context, count int64) error {

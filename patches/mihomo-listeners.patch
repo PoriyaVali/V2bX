@@ -450,13 +450,35 @@ diff --git a/transport/tuic/v5/protocol.go b/transport/tuic/v5/protocol.go
 diff --git a/transport/tuic/v5/server.go b/transport/tuic/v5/server.go
 --- a/transport/tuic/v5/server.go
 +++ b/transport/tuic/v5/server.go
-@@ -46,13 +46,18 @@
+@@ -3,6 +3,7 @@
+ import (
+ 	"bufio"
+ 	"bytes"
++	"context"
+ 	"fmt"
+ 	"net"
+ 	"sync"
+@@ -46,13 +47,32 @@
  	authUUID atomic.TypedValue[string]
  	authOnce sync.Once
  
 -	udpInputMap xsync.Map[uint16, *serverUDPInput]
-+	udpInputMap xsync.Map[uint16, *atomic.Bool] // whether the association is closed
++	udpInputMap xsync.Map[uint16, *association]
 +	deFragger
++}
++
++// association lasts until the client dissociates it, or its connection.
++type association struct {
++	ctx    context.Context
++	cancel context.CancelFunc
++	closed atomic.Bool
++	addr   net.Addr // for tunnel's handleUDPConn
++}
++
++func (s *serverHandler) newAssociation(id uint16) *association {
++	a := &association{addr: N.NewCustomAddr("tuic", fmt.Sprintf("tuic-%s-%d", s.uuid, id), s.quicConn.RemoteAddr())}
++	a.ctx, a.cancel = context.WithCancel(s.quicConn.Context())
++	return a
  }
  
  func (s *serverHandler) AuthOk() bool {
@@ -470,7 +492,7 @@ diff --git a/transport/tuic/v5/server.go b/transport/tuic/v5/server.go
  func (s *serverHandler) HandleTimeout() {
  	s.authOnce.Do(func() {
  		_ = s.quicConn.CloseWithError(AuthenticationTimeout, "AuthenticationTimeout")
-@@ -91,18 +96,16 @@
+@@ -91,18 +111,16 @@
  	if !s.authOk.Load() {
  		return
  	}
@@ -489,23 +511,30 @@ diff --git a/transport/tuic/v5/server.go b/transport/tuic/v5/server.go
  	}
 +	assocId := packet.ASSOC_ID
 +
-+	writeClosed, _ := s.udpInputMap.LoadOrStoreFn(assocId, func() *atomic.Bool { return &atomic.Bool{} })
-+	if writeClosed.Load() {
++	assoc, _ := s.udpInputMap.LoadOrStoreFn(assocId, func() *association { return s.newAssociation(assocId) })
++	if assoc.closed.Load() {
 +		return nil
 +	}
  
  	pc := &quicStreamPacketConn{
  		connId:                assocId,
-@@ -112,7 +115,7 @@
+@@ -112,13 +130,13 @@
  		maxUdpRelayPacketSize: s.MaxUdpRelayPacketSize,
  		deferQuicConnFn:       nil,
  		closeDeferFn:          nil,
 -		writeClosed:           &input.writeClosed,
-+		writeClosed:           writeClosed,
++		writeClosed:           &assoc.closed,
  	}
  
  	return s.HandleUdpFn(packetPtr.ADDR.SocksAddr(), &serverUDPPacket{
-@@ -175,6 +178,10 @@
++		assoc:  assoc,
+ 		pc:     pc,
+ 		packet: packetPtr,
+-		rAddr:  N.NewCustomAddr("tuic", fmt.Sprintf("tuic-%s-%d", s.uuid, assocId), s.quicConn.RemoteAddr()), // for tunnel's handleUDPConn
+ 	}, inbound.WithInUser(s.authUUID.Load()))
+ }
+ 
+@@ -175,6 +193,10 @@
  			close(s.authCh)
  		})
  	case PacketType:
@@ -516,14 +545,15 @@ diff --git a/transport/tuic/v5/server.go b/transport/tuic/v5/server.go
  		var packet Packet
  		packet, err = ReadPacketWithHead(commandHead, reader)
  		if err != nil {
-@@ -187,18 +194,13 @@
+@@ -187,22 +209,18 @@
  		if err != nil {
  			return
  		}
 -		if input, loaded := s.udpInputMap.LoadAndDelete(disassociate.ASSOC_ID); loaded {
 -			input.writeClosed.Store(true)
-+		if writeClosed, loaded := s.udpInputMap.LoadAndDelete(disassociate.ASSOC_ID); loaded {
-+			writeClosed.Store(true)
++		if assoc, loaded := s.udpInputMap.LoadAndDelete(disassociate.ASSOC_ID); loaded {
++			assoc.closed.Store(true)
++			assoc.cancel()
  		}
  	}
  	return
@@ -535,25 +565,113 @@ diff --git a/transport/tuic/v5/server.go b/transport/tuic/v5/server.go
 -}
 -
  type serverUDPPacket struct {
++	assoc  *association
  	pc     *quicStreamPacketConn
  	packet *Packet
+-	rAddr  net.Addr
+ }
+ 
+ func (s *serverUDPPacket) InAddr() net.Addr {
+@@ -210,7 +228,11 @@
+ }
+ 
+ func (s *serverUDPPacket) LocalAddr() net.Addr {
+-	return s.rAddr
++	return s.assoc.addr
++}
++
++func (s *serverUDPPacket) Context() context.Context {
++	return s.assoc.ctx
+ }
+ 
+ func (s *serverUDPPacket) Data() []byte {
+@@ -227,3 +249,4 @@
+ 
+ var _ C.UDPPacket = (*serverUDPPacket)(nil)
+ var _ C.UDPPacketInAddr = (*serverUDPPacket)(nil)
++var _ C.UDPPacketContext = (*serverUDPPacket)(nil)
 diff --git a/transport/shadowquic/packet.go b/transport/shadowquic/packet.go
 --- a/transport/shadowquic/packet.go
 +++ b/transport/shadowquic/packet.go
-@@ -50,8 +50,11 @@
+@@ -1,6 +1,7 @@
+ package shadowquic
+ 
+ import (
++	"context"
+ 	"net"
+ 	"os"
+ 	"sync"
+@@ -26,7 +27,8 @@
+ 	recvIDSet  map[uint16]struct{}
+ 	uniStreams map[string]*quic.SendStream
+ 
+-	closed    chan struct{}
++	ctx       context.Context // done once the association is closed, or its connection
++	cancel    context.CancelFunc
+ 	closeOnce sync.Once
+ 	closeErr  error
+ 
+@@ -44,13 +46,13 @@
+ 		sendIDSet:     make(map[uint16]struct{}),
+ 		recvIDSet:     make(map[uint16]struct{}),
+ 		uniStreams:    make(map[string]*quic.SendStream),
+-		closed:        make(chan struct{}),
+ 		readDeadline:  deadline.MakePipeDeadline(),
+ 		writeDeadline: deadline.MakePipeDeadline(),
  	}
++	a.ctx, a.cancel = context.WithCancel(parent.ctx)
  	go a.readControl()
  	go func() {
 -		<-parent.ctx.Done()
--		_ = a.Close()
-+		select {
-+		case <-parent.ctx.Done():
-+			_ = a.Close()
-+		case <-a.closed:
-+		}
++		<-a.ctx.Done()
+ 		_ = a.Close()
  	}()
  	return a
+@@ -74,7 +76,7 @@
+ func (a *association) deliver(packet receivedPacket) {
+ 	select {
+ 	case a.input <- packet:
+-	case <-a.closed:
++	case <-a.ctx.Done():
+ 	default:
+ 	}
  }
+@@ -83,7 +85,7 @@
+ 	select {
+ 	case packet := <-a.input:
+ 		return copy(p, packet.data), packet.addr, nil
+-	case <-a.closed:
++	case <-a.ctx.Done():
+ 		return 0, nil, net.ErrClosed
+ 	case <-a.readDeadline.Wait():
+ 		return 0, nil, os.ErrDeadlineExceeded
+@@ -94,7 +96,7 @@
+ 	select {
+ 	case packet := <-a.input:
+ 		return packet.data, nil, packet.addr, nil
+-	case <-a.closed:
++	case <-a.ctx.Done():
+ 		return nil, nil, nil, net.ErrClosed
+ 	case <-a.readDeadline.Wait():
+ 		return nil, nil, nil, os.ErrDeadlineExceeded
+@@ -106,7 +108,7 @@
+ 		return 0, errPacketTooLarge
+ 	}
+ 	select {
+-	case <-a.closed:
++	case <-a.ctx.Done():
+ 		return 0, net.ErrClosed
+ 	case <-a.writeDeadline.Wait():
+ 		return 0, os.ErrDeadlineExceeded
+@@ -168,7 +170,7 @@
+ 
+ func (a *association) Close() error {
+ 	a.closeOnce.Do(func() {
+-		close(a.closed)
++		a.cancel()
+ 		a.closeErr = a.close()
+ 	})
+ 	return a.closeErr
 diff --git a/transport/shadowquic/protocol.go b/transport/shadowquic/protocol.go
 --- a/transport/shadowquic/protocol.go
 +++ b/transport/shadowquic/protocol.go
@@ -710,10 +828,11 @@ diff --git a/transport/shadowquic/state_test.go b/transport/shadowquic/state_tes
 new file mode 100644
 --- /dev/null
 +++ b/transport/shadowquic/state_test.go
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,39 @@
 +package shadowquic
 +
 +import (
++	"context"
 +	"testing"
 +
 +	"github.com/metacubex/mihomo/transport/socks5"
@@ -733,7 +852,7 @@ new file mode 100644
 +	}
 +	addr := socks5.ParseAddr("192.0.2.1:53")
 +	for id, want := range map[uint16]int{1<<16 - 1: 3, 1<<16 - maxPendingIDs: 3, 0: 0} {
-+		assoc := &association{input: make(chan receivedPacket, packetInputQueue), closed: make(chan struct{})}
++		assoc := &association{input: make(chan receivedPacket, packetInputQueue), ctx: context.Background()}
 +		state.storeRecv(id, assoc, addr)
 +		state.feedDatagram(id, []byte{byte(want)})
 +		if len(assoc.input) != want+1 {
@@ -749,3 +868,736 @@ new file mode 100644
 +		t.Fatalf("packets of %d addresses wait", len(state.pending))
 +	}
 +}
+diff --git a/constant/adapters.go b/constant/adapters.go
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -279,6 +279,13 @@
+ 	InAddr() net.Addr
+ }
+ 
++// UDPPacketContext is a packet whose listener knows how long the client's
++// association lasts.
++type UDPPacketContext interface {
++	// Context is done once nobody is there any more to write back to.
++	Context() context.Context
++}
++
+ // PacketAdapter is a UDP Packet adapter for socks/redir/tun
+ type PacketAdapter interface {
+ 	UDPPacket
+diff --git a/listener/mieru/server.go b/listener/mieru/server.go
+--- a/listener/mieru/server.go
++++ b/listener/mieru/server.go
+@@ -1,6 +1,7 @@
+ package mieru
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"io"
+ 	"net"
+@@ -64,6 +65,8 @@
+ 		// the packet source sends an association its own replies, not those of
+ 		// the session's earlier association to the same destination.
+ 		source := N.NewCustomAddr("mieru", "mieru-"+strconv.FormatUint(associations.Add(1), 10), conn.RemoteAddr())
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
+ 		for {
+ 			data, put, _, err := ep.WaitReadFrom()
+ 			if err != nil {
+@@ -82,6 +85,7 @@
+ 				return
+ 			}
+ 			packet := &packet{
++				ctx:     ctx,
+ 				pc:      ep,
+ 				addr:    source,
+ 				payload: payload,
+@@ -96,6 +100,7 @@
+ var associations atomic.Uint64
+ 
+ type packet struct {
++	ctx     context.Context
+ 	pc      net.PacketConn
+ 	addr    net.Addr // the association, whose raw address is the session's remote IP & Port
+ 	payload []byte
+@@ -104,6 +109,7 @@
+ 
+ var _ C.UDPPacket = (*packet)(nil)
+ var _ C.UDPPacketInAddr = (*packet)(nil)
++var _ C.UDPPacketContext = (*packet)(nil)
+ 
+ func (c *packet) Data() []byte {
+ 	return c.payload
+@@ -132,3 +138,7 @@
+ func (c *packet) InAddr() net.Addr {
+ 	return c.pc.LocalAddr()
+ }
++
++func (c *packet) Context() context.Context {
++	return c.ctx
++}
+diff --git a/listener/sing/sing.go b/listener/sing/sing.go
+--- a/listener/sing/sing.go
++++ b/listener/sing/sing.go
+@@ -155,13 +155,20 @@
+ 		conn = packetaddr.NewConn(bufio.NewNetPacketConn(conn), M.Socksaddr{})
+ 	}
+ 
+-	connID := utils.NewUUIDV4().String() // make a new SNAT key
++	connID := utils.NewUUIDV4().String()                                         // make a new SNAT key
++	rAddr := N.NewCustomAddr(h.Type.String(), connID, metadata.Source.UDPAddr()) // for tunnel's handleUDPConn
++	lAddr := conn.LocalAddr()
++	if inAddr := getInAddr(ctx); inAddr != nil {
++		lAddr = inAddr
++	}
+ 
+-	defer func() { _ = conn.Close() }()
++	association, cancel := context.WithCancel(ctx)
+ 	mutex := sync.Mutex{}
+ 	writer := bufio.NewNetPacketWriter(conn) // a new interface to set nil in defer
+ 	defer func() {
+-		mutex.Lock() // this goroutine must exit after all conn.WritePacket() is not running
++		cancel()
++		_ = conn.Close() // first, for the write of a client that no longer reads
++		mutex.Lock()     // this goroutine must exit after all conn.WritePacket() is not running
+ 		defer mutex.Unlock()
+ 		writer = nil
+ 	}()
+@@ -192,18 +199,14 @@
+ 			}
+ 			return err
+ 		}
+-		cPacket := &packet{
++		h.handlePacket(ctx, &packet{
++			ctx:    association,
+ 			writer: &writer,
+ 			mutex:  &mutex,
+-			rAddr:  metadata.Source.UDPAddr(),
+-			lAddr:  conn.LocalAddr(),
++			rAddr:  rAddr,
++			lAddr:  lAddr,
+ 			buff:   buff,
+-		}
+-		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
+-		if lAddr := getInAddr(ctx); lAddr != nil {
+-			cPacket.lAddr = lAddr
+-		}
+-		h.handlePacket(ctx, cPacket, metadata.Source, dest)
++		}, metadata.Source, dest)
+ 	}
+ 	return nil
+ }
+@@ -216,6 +219,7 @@
+ 	writer := bufio.NewNetPacketWriter(init(nil))
+ 	mutex := sync.Mutex{}
+ 	cPacket := &packet{
++		ctx:    ctx,
+ 		writer: &writer,
+ 		mutex:  &mutex,
+ 		rAddr:  metadata.Source.UDPAddr(),
+@@ -268,6 +272,7 @@
+ }
+ 
+ type packet struct {
++	ctx    context.Context
+ 	writer *network.NetPacketWriter
+ 	mutex  *sync.Mutex
+ 	rAddr  net.Addr
+@@ -309,3 +314,9 @@
+ func (c *packet) InAddr() net.Addr {
+ 	return c.lAddr
+ }
++
++func (c *packet) Context() context.Context {
++	return c.ctx
++}
++
++var _ C.UDPPacketContext = (*packet)(nil)
+diff --git a/listener/sing/sing_test.go b/listener/sing/sing_test.go
+new file mode 100644
+--- /dev/null
++++ b/listener/sing/sing_test.go
+@@ -0,0 +1,91 @@
++package sing
++
++import (
++	"context"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/metacubex/sing/common/buf"
++	M "github.com/metacubex/sing/common/metadata"
++	"github.com/metacubex/sing/common/network"
++)
++
++// stalledConn is the association of a client that sends one packet, reads none,
++// and goes.
++type stalledConn struct {
++	network.PacketConn
++	packets       int
++	writing       chan struct{}
++	gone, closing chan struct{}
++}
++
++func (c *stalledConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
++	if c.packets++; c.packets > 1 {
++		<-c.gone
++		return M.Socksaddr{}, io.EOF
++	}
++	_, err := buffer.WriteString("hello")
++	return M.ParseSocksaddr("192.0.2.1:53"), err
++}
++
++func (c *stalledConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
++	close(c.writing)
++	<-c.closing
++	buffer.Release()
++	return net.ErrClosed
++}
++
++func (c *stalledConn) Close() error {
++	close(c.closing)
++	return nil
++}
++
++func (c *stalledConn) LocalAddr() net.Addr { return &net.UDPAddr{} }
++
++type packetTunnel struct {
++	C.Tunnel
++	packets chan C.UDPPacket
++}
++
++func (t packetTunnel) HandleUDPPacket(packet C.UDPPacket, _ *C.Metadata) { t.packets <- packet }
++
++// An answer that waits for a client that no longer reads must not keep the
++// association of a client that is gone, and whoever serves it learns that it is.
++func TestAssociationEndsDuringAWrite(t *testing.T) {
++	conn := &stalledConn{writing: make(chan struct{}), gone: make(chan struct{}), closing: make(chan struct{})}
++	tunnel := packetTunnel{packets: make(chan C.UDPPacket, 1)}
++	handler := &ListenerHandler{ListenerConfig: ListenerConfig{Tunnel: tunnel, Type: C.VLESS}}
++	ended := make(chan error, 1)
++	go func() {
++		ended <- handler.NewPacketConnection(context.Background(), conn, M.Metadata{Source: M.ParseSocksaddr("192.0.2.2:1024")})
++	}()
++	packet := <-tunnel.packets
++	answered := make(chan error, 1)
++	go func() {
++		_, err := packet.WriteBack([]byte("hi"), &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 53})
++		answered <- err
++	}()
++	<-conn.writing
++	association := packet.(C.UDPPacketContext).Context()
++	if association.Err() != nil {
++		t.Fatal("the association has ended while its client was there")
++	}
++	close(conn.gone)
++	for _, end := range []<-chan error{ended, answered} {
++		select {
++		case <-end:
++		case <-time.After(5 * time.Second):
++			t.Fatal("a write of an answer keeps the association")
++		}
++	}
++	if association.Err() == nil {
++		t.Fatal("nobody is told that the client is gone")
++	}
++	if _, err := packet.WriteBack([]byte("hi"), &net.UDPAddr{}); err == nil {
++		t.Fatal("an answer went to a client that is gone")
++	}
++}
+diff --git a/listener/sing_vless/service.go b/listener/sing_vless/service.go
+--- a/listener/sing_vless/service.go
++++ b/listener/sing_vless/service.go
+@@ -259,12 +259,34 @@
+ 	return
+ }
+ 
++// isAnswer is whether a packet from source is one that the client of a connection
++// to destination may get. The client takes everything there for an answer of its
++// destination, wherever it comes from. An answer from a destination that is a
++// name has to be from a name too. A packet from nobody is one that says inside
++// whom it is from, as those of packetaddr do.
++func isAnswer(destination, source M.Socksaddr) bool {
++	if !source.IsValid() {
++		return true
++	}
++	if destination.IsFqdn() {
++		return source.IsFqdn()
++	}
++	return source.Unwrap() == destination.Unwrap()
++}
++
+ func (c *serverPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+-	err = binary.Write(c.ExtendedConn, binary.BigEndian, uint16(len(p)))
+-	if err != nil {
++	if !isAnswer(c.destination, M.SocksaddrFromNet(addr)) {
+ 		return
+ 	}
+-	return c.ExtendedConn.Write(p)
++	const headroom = 2 + 2 // the length, and the header of the connection's response
++	buffer := buf.NewSize(headroom + len(p))
++	buffer.Resize(headroom, 0)
++	_, _ = buffer.Write(p)
++	err = c.WritePacket(buffer, c.destination)
++	if err == nil {
++		n = len(p)
++	}
++	return
+ }
+ 
+ func (c *serverPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
+@@ -284,6 +306,10 @@
+ }
+ 
+ func (c *serverPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
++	if !isAnswer(c.destination, destination) {
++		buffer.Release()
++		return nil
++	}
+ 	packetLen := buffer.Len()
+ 	binary.BigEndian.PutUint16(buffer.ExtendHeader(2), uint16(packetLen))
+ 	return c.ExtendedConn.WriteBuffer(buffer)
+diff --git a/listener/sing_vless/service_test.go b/listener/sing_vless/service_test.go
+new file mode 100644
+--- /dev/null
++++ b/listener/sing_vless/service_test.go
+@@ -0,0 +1,69 @@
++package sing_vless
++
++import (
++	"bytes"
++	"net"
++	"testing"
++
++	"github.com/metacubex/sing/common/buf"
++	"github.com/metacubex/sing/common/bufio"
++	M "github.com/metacubex/sing/common/metadata"
++	N "github.com/metacubex/sing/common/network"
++)
++
++// writesConn keeps what each write brings.
++type writesConn struct {
++	net.Conn
++	writes [][]byte
++}
++
++func (c *writesConn) Write(p []byte) (int, error) {
++	c.writes = append(c.writes, append([]byte(nil), p...))
++	return len(p), nil
++}
++
++// An answer over plain VLESS leaves in one write, and only one from whom the
++// client has asked: nothing in it says whom it is from.
++func TestAnswersOfAPacketConnection(t *testing.T) {
++	address, name := M.ParseSocksaddr("192.0.2.1:53"), M.ParseSocksaddr("a.test:53")
++	for _, test := range []struct {
++		destination        M.Socksaddr
++		answers, strangers []M.Socksaddr
++	}{
++		{address, []M.Socksaddr{address, M.ParseSocksaddr("[::ffff:192.0.2.1]:53"), {}}, []M.Socksaddr{M.ParseSocksaddr("192.0.2.1:54"), M.ParseSocksaddr("192.0.2.2:53"), name}},
++		{name, []M.Socksaddr{name, {}}, []M.Socksaddr{address}},
++	} {
++		stream := &writesConn{}
++		conn := &serverPacketConn{ExtendedConn: bufio.NewExtendedConn(&serverConn{ExtendedConn: bufio.NewExtendedConn(stream)}), destination: test.destination}
++		packet := func(payload string) *buf.Buffer {
++			headroom := N.CalculateFrontHeadroom(conn)
++			buffer := buf.NewSize(headroom + len(payload))
++			buffer.Resize(headroom, 0)
++			_, _ = buffer.WriteString(payload)
++			return buffer
++		}
++		for _, from := range test.strangers {
++			if n, err := conn.WriteTo([]byte("forged"), from); n != 0 || err != nil {
++				t.Fatalf("a stranger's answer: %d, %v", n, err)
++			}
++			if err := conn.WritePacket(packet("forged"), from); err != nil {
++				t.Fatal(err)
++			}
++		}
++		want := "\x00\x00"
++		for i, from := range test.answers {
++			if n, err := conn.WriteTo([]byte("one"), from); n != 3 || err != nil {
++				t.Fatalf("%d, %v", n, err)
++			}
++			if err := conn.WritePacket(packet("three"), from); err != nil {
++				t.Fatal(err)
++			}
++			if want += "\x00\x03one\x00\x05three"; len(stream.writes) != 2*(i+1) {
++				t.Fatalf("%d writes for %d packets", len(stream.writes), 2*(i+1))
++			}
++		}
++		if got := string(bytes.Join(stream.writes, nil)); got != want {
++			t.Fatalf("%q, not %q", got, want)
++		}
++	}
++}
+diff --git a/listener/snell/server.go b/listener/snell/server.go
+--- a/listener/snell/server.go
++++ b/listener/snell/server.go
+@@ -330,6 +330,8 @@
+ 
+ 	connID := utils.NewUUIDV4().String()
+ 	localAddr := N.NewCustomAddr(C.SNELL.String(), connID, stream.RemoteAddr())
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
+ 	writeMu := &sync.Mutex{}
+ 	buf := make([]byte, maxPacketLength)
+ 	for {
+@@ -352,6 +354,7 @@
+ 
+ 		payload := append([]byte(nil), request.Payload...)
+ 		packet := &udpPacket{
++			ctx:       ctx,
+ 			data:      payload,
+ 			conn:      stream,
+ 			writeMu:   writeMu,
+@@ -454,6 +457,7 @@
+ }
+ 
+ type udpPacket struct {
++	ctx       context.Context
+ 	data      []byte
+ 	conn      *snell.Snell
+ 	writeMu   *sync.Mutex
+@@ -482,5 +486,10 @@
+ 	return p.localAddr
+ }
+ 
++func (p *udpPacket) Context() context.Context {
++	return p.ctx
++}
++
+ var _ C.MultiAddrListener = (*Listener)(nil)
+ var _ C.UDPPacket = (*udpPacket)(nil)
++var _ C.UDPPacketContext = (*udpPacket)(nil)
+diff --git a/listener/sudoku/server.go b/listener/sudoku/server.go
+--- a/listener/sudoku/server.go
++++ b/listener/sudoku/server.go
+@@ -232,8 +232,10 @@
+ func (l *Listener) handleUoTSession(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
+ 	writer := sudoku.NewUoTPacketConn(conn)
+ 	reader := sudoku.NewUoTReader(conn)
+-	remoteAddr := conn.RemoteAddr()
+-	connID := utils.NewUUIDV4().String() // make a new SNAT key
++	connID := utils.NewUUIDV4().String()                                   // make a new SNAT key
++	rAddr := N.NewCustomAddr(C.SUDOKU.String(), connID, conn.RemoteAddr()) // for tunnel's handleUDPConn
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
+ 
+ 	for {
+ 		target, payload, err := reader.ReadDatagram()
+@@ -246,16 +248,17 @@
+ 		}
+ 
+ 		cPacket := &uotPacket{
++			ctx:     ctx,
+ 			payload: payload,
+ 			writer:  writer,
+-			rAddr:   remoteAddr,
++			rAddr:   rAddr,
+ 		}
+-		cPacket.rAddr = N.NewCustomAddr(C.SUDOKU.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
+ 		tunnel.HandleUDPPacket(inbound.NewPacket(target, cPacket, C.SUDOKU, additions...))
+ 	}
+ }
+ 
+ type uotPacket struct {
++	ctx     context.Context
+ 	payload []byte
+ 	writer  *sudoku.UoTPacketConn
+ 	rAddr   net.Addr
+@@ -278,6 +281,12 @@
+ 	return p.rAddr
+ }
+ 
++func (p *uotPacket) Context() context.Context {
++	return p.ctx
++}
++
++var _ C.UDPPacketContext = (*uotPacket)(nil)
++
+ func relayToFallback(wrapper net.Conn, rawConn net.Conn, fallback net.Conn) {
+ 	if wrapper != nil {
+ 		if recorder, ok := wrapper.(interface{ GetBufferedAndRecorded() []byte }); ok {
+diff --git a/listener/trojan/packet.go b/listener/trojan/packet.go
+--- a/listener/trojan/packet.go
++++ b/listener/trojan/packet.go
+@@ -1,11 +1,15 @@
+ package trojan
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"net"
++
++	C "github.com/metacubex/mihomo/constant"
+ )
+ 
+ type packet struct {
++	ctx     context.Context
+ 	pc      net.PacketConn
+ 	rAddr   net.Addr
+ 	payload []byte
+@@ -41,3 +45,9 @@
+ func (c *packet) InAddr() net.Addr {
+ 	return c.pc.LocalAddr()
+ }
++
++func (c *packet) Context() context.Context {
++	return c.ctx
++}
++
++var _ C.UDPPacketContext = (*packet)(nil)
+diff --git a/listener/trojan/server.go b/listener/trojan/server.go
+--- a/listener/trojan/server.go
++++ b/listener/trojan/server.go
+@@ -330,27 +330,23 @@
+ 		l.handler.HandleSocket(target, conn, additions...)
+ 	case trojan.CommandUDP:
+ 		pc := trojan.NewPacketConn(conn)
+-		remoteAddr := conn.RemoteAddr()
+-		connID := utils.NewUUIDV4().String() // make a new SNAT key
++		connID := utils.NewUUIDV4().String()                                   // make a new SNAT key
++		rAddr := N.NewCustomAddr(C.TROJAN.String(), connID, conn.RemoteAddr()) // for tunnel's handleUDPConn
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
+ 
+ 		for {
+-			data, put, addr, err := pc.WaitReadFrom()
++			data, put, target, err := pc.WaitReadPacket()
+ 			if err != nil {
+-				if put != nil {
+-					put()
+-				}
+ 				break
+ 			}
+-			target := socks5.ParseAddrToSocksAddr(addr)
+-			cPacket := &packet{
++			tunnel.HandleUDPPacket(inbound.NewPacket(target, &packet{
++				ctx:     ctx,
+ 				pc:      pc,
+-				rAddr:   remoteAddr,
++				rAddr:   rAddr,
+ 				payload: data,
+ 				put:     put,
+-			}
+-			cPacket.rAddr = N.NewCustomAddr(C.TROJAN.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
+-
+-			tunnel.HandleUDPPacket(inbound.NewPacket(target, cPacket, C.TROJAN, additions...))
++			}, C.TROJAN, additions...))
+ 		}
+ 	case trojan.CommandMux:
+ 		if inMux {
+diff --git a/transport/shadowquic/server.go b/transport/shadowquic/server.go
+--- a/transport/shadowquic/server.go
++++ b/transport/shadowquic/server.go
+@@ -195,7 +195,7 @@
+ 				data:  packet.data,
+ 				rAddr: rAddr,
+ 			}, additions...)
+-		case <-assoc.closed:
++		case <-assoc.ctx.Done():
+ 			return
+ 		}
+ 	}
+@@ -242,5 +242,10 @@
+ 	return p.assoc.LocalAddr()
+ }
+ 
++func (p *serverUDPPacket) Context() context.Context {
++	return p.assoc.ctx
++}
++
+ var _ C.UDPPacket = (*serverUDPPacket)(nil)
+ var _ C.UDPPacketInAddr = (*serverUDPPacket)(nil)
++var _ C.UDPPacketContext = (*serverUDPPacket)(nil)
+diff --git a/transport/trojan/packet_test.go b/transport/trojan/packet_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/trojan/packet_test.go
+@@ -0,0 +1,56 @@
++package trojan
++
++import (
++	"bytes"
++	"encoding/binary"
++	"net"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/transport/socks5"
++)
++
++// What clients send goes to domains as well, and some send large packets whole.
++// Neither is a reason to end their association.
++func TestPacketsToDomainsAndOfAnySize(t *testing.T) {
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++	addresses := []string{"192.0.2.1:53", "[2001:db8::1]:53", "example.com:53", strings.Repeat("a", 255) + ":53"}
++	sizes := []int{0, 1, 1200, maxLength, maxLength + 1, 1<<16 - 1}
++	go func() {
++		for _, address := range addresses {
++			for _, size := range sizes {
++				packet := binary.BigEndian.AppendUint16(append([]byte(nil), socks5.ParseAddr(address)...), uint16(size))
++				_, _ = client.Write(append(append(packet, crlf...), bytes.Repeat([]byte{byte(size)}, size)...))
++			}
++		}
++	}()
++	pc := NewPacketConn(server)
++	for _, address := range addresses {
++		for _, size := range sizes {
++			data, put, from, err := pc.WaitReadPacket()
++			if err != nil {
++				t.Fatalf("%d bytes to %s: %v", size, address, err)
++			}
++			if from.String() != address || !bytes.Equal(data, bytes.Repeat([]byte{byte(size)}, size)) {
++				t.Fatalf("%d bytes to %s came as %d to %s", size, address, len(data), from)
++			}
++			if put != nil {
++				put()
++			}
++		}
++	}
++}
++
++// A packet arrives whole or not at all.
++func TestLargePacketsAreNotCut(t *testing.T) {
++	var stream bytes.Buffer
++	address := socks5.ParseAddr("192.0.2.1:53")
++	if n, err := WritePacket(&stream, address, make([]byte, maxLength+1)); err == nil || n != 0 || stream.Len() != 0 {
++		t.Fatalf("%d bytes in %d: %v", n, stream.Len(), err)
++	}
++	if n, err := WritePacket(&stream, address, make([]byte, maxLength)); err != nil || n != maxLength || stream.Len() != len(address)+4+maxLength {
++		t.Fatalf("%d bytes in %d: %v", n, stream.Len(), err)
++	}
++}
+diff --git a/transport/trojan/trojan.go b/transport/trojan/trojan.go
+--- a/transport/trojan/trojan.go
++++ b/transport/trojan/trojan.go
+@@ -66,31 +66,13 @@
+ 	return len(payload), nil
+ }
+ 
++// WritePacket refuses what is larger than maxLength. Cut in pieces it would arrive
++// as several packets, and whole it ends the association at many a peer.
+ func WritePacket(w io.Writer, socks5Addr, payload []byte) (int, error) {
+-	if len(payload) <= maxLength {
+-		return writePacket(w, socks5Addr, payload)
++	if len(payload) > maxLength {
++		return 0, errors.New("packet too large")
+ 	}
+-
+-	offset := 0
+-	total := len(payload)
+-	for {
+-		cursor := offset + maxLength
+-		if cursor > total {
+-			cursor = total
+-		}
+-
+-		n, err := writePacket(w, socks5Addr, payload[offset:cursor])
+-		if err != nil {
+-			return offset + n, err
+-		}
+-
+-		offset = cursor
+-		if offset == total {
+-			break
+-		}
+-	}
+-
+-	return total, nil
++	return writePacket(w, socks5Addr, payload)
+ }
+ 
+ func ReadPacket(r io.Reader, payload []byte) (net.Addr, int, int, error) {
+@@ -179,56 +161,48 @@
+ }
+ 
+ func (pc *PacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
+-	pc.mux.Lock()
+-	defer pc.mux.Unlock()
+-
+-	destination, err := socks5.ReadAddr0(pc.Conn)
++	data, put, destination, err := pc.WaitReadPacket()
+ 	if err != nil {
+ 		return nil, nil, nil, err
+ 	}
+ 	udpAddr := destination.UDPAddr()
+ 	if udpAddr == nil {
++		if put != nil {
++			put()
++		}
+ 		return nil, nil, nil, errors.New("parse addr error")
+ 	}
+-	addr = udpAddr
++	return data, put, udpAddr, nil
++}
+ 
+-	data = pool.Get(pool.UDPBufferSize)
+-	put = func() {
+-		_ = pool.Put(data)
+-	}
++// WaitReadPacket is WaitReadFrom for an address that may be a domain, as those
++// that clients send packets to are.
++func (pc *PacketConn) WaitReadPacket() (data []byte, put func(), addr socks5.Addr, err error) {
++	pc.mux.Lock()
++	defer pc.mux.Unlock()
+ 
+-	_, err = io.ReadFull(pc.Conn, data[:2+2]) // u16be length + CR LF
++	addr, err = socks5.ReadAddr0(pc.Conn)
+ 	if err != nil {
+-		if put != nil {
+-			put()
+-		}
+ 		return nil, nil, nil, err
+ 	}
+-	length := binary.BigEndian.Uint16(data)
+-	if length > maxLength {
+-		if put != nil {
+-			put()
+-		}
+-		return nil, nil, nil, errors.New("packet invalid")
++	var header [2 + 2]byte // u16be length + CR LF
++	if _, err = io.ReadFull(pc.Conn, header[:]); err != nil {
++		return nil, nil, nil, err
+ 	}
+-
+-	if length > 0 {
+-		data = data[:length]
+-		_, err = io.ReadFull(pc.Conn, data)
+-		if err != nil {
+-			if put != nil {
+-				put()
+-			}
+-			return nil, nil, nil, err
+-		}
+-	} else {
+-		if put != nil {
+-			put()
+-		}
++	// Some clients send what is larger than maxLength, whole.
++	length := int(binary.BigEndian.Uint16(header[:]))
++	if length == 0 {
+ 		return nil, nil, addr, nil
+ 	}
+-
+-	return
++	data = pool.Get(length)
++	put = func() {
++		_ = pool.Put(data)
++	}
++	if _, err = io.ReadFull(pc.Conn, data); err != nil {
++		put()
++		return nil, nil, nil, err
++	}
++	return data, put, addr, nil
+ }
+ 
+ func NewPacketConn(conn net.Conn) *PacketConn {

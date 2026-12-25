@@ -1,6 +1,62 @@
 # AI work log and handoff
 
-## Active handoff - 2026-12-19 - Antigravity - Core performance, anti-scanner shield, outbound IP-reputation guard & cover-site de-fingerprinting (`perf/stealth-shield-and-cores`)
+## Active handoff - 2026-12-25 - Claude - performance, crash and compatibility audit with Irboard (`claude/pensive-cori-tvo6v4`)
+
+Owner asked for a deep debug of Irboard and V2bX together: fix bugs, several
+times the speed on less hardware, and full compatibility of the two. Both may be
+edited. The owner has stopped the work here to save quota. Everything below is
+pushed to `claude/pensive-cori-tvo6v4`, in this repository and in Irboard. There
+is no PR, and nothing is merged or released.
+
+**START HERE: "What is left", at the end of this entry.**
+
+Done (each commit message has the reasons and the numbers):
+- Change lists between panel and node (304 / full list / changes), shared panel
+  connections, compact reports.
+- Messages of a client that ended the process and every node on it: Vision
+  headers cut in two, QUIC sniffing, TUIC and Hysteria pieces, long domains,
+  h2mux. All parsers were then tested with broken messages on every core.
+- CPU: users of Shadowsocks and VMess found without trying every key, ECDSA
+  instead of RSA for certificates V2bX makes, gRPC and XHTTP over a light HTTP/2
+  server, UDP many datagrams at a time (`common/udprelay`).
+- UDP to names and to many peers on all four cores; names looked up by V2bX's
+  own forwarder on the xray core too (last commit).
+- mux.cool server for sing and mihomo, TrustTunnel on the mihomo core, sessions
+  of removed users that hold nothing up.
+
+How it is built: changes to xray-core, sing-box, mihomo, hysteria, sing-mux and
+metacubex/sing-quic are `patches/NAME.{json,patch,md}`, applied by
+`scripts/prepare_tls_dependencies.py`. Never edit a prepared tree. The other
+forks are in `third_party/` (its README says what differs, and why).
+
+Checked on the last commit: `go vet` over everything; `core/xray`, `core/hy2`,
+`core/sing`, `core/mihomo` and the shared packages under the race detector;
+`cmd` tests, which serve every Irboard node type on every core, plain with the
+release tags and under the race detector; broken messages against sing, mihomo
+and xray; builds for Windows, macOS arm64, FreeBSD and Linux arm.
+
+What is left, in this order:
+1. Half close on the sing core. A client that is done sending and waits for the
+   answer loses it: `trackedConn` in sing-box `route/conn.go` and in
+   `core/sing/hook.go` hide `CloseWrite`, so the end of the upload closes the
+   destination (`connectionCopy`). Both should pass it on. On the xray core
+   freedom does not tell the destination either; it only waits `DownlinkOnly`
+   (1 s), which is also why closed connections stay for 1-3 s there. Test every
+   core with a client that half closes. The mux of `transport/trojan/mux.go`
+   (`newMuxConnection0`) may lose buffered data in the same case.
+2. sing-box fork `route/route.go`: the datagrams kept while sniffing are wrapped
+   in order, so the last comes out first; go through them backwards.
+3. `core/trusttunnel/node.go` `pipeToLog`: keep draining the pipe after a line
+   that is too long, or the endpoint blocks. `core/mdns/node.go`: what happens
+   to a node whose Close fails.
+4. Memory: measure what a GB allocates on the xray, hysteria2 and mihomo cores,
+   as was done for sing, and look at whatever stands out.
+5. Final check of both together: a real panel with a real node (change lists,
+   reports, 20,000 users), fresh install and update of the panel, CI's
+   `go test -race` over all packages.
+6. Only then a PR to `dev_new`, if the owner wants it.
+
+## Handoff - 2026-12-19 - Antigravity - Core performance, anti-scanner shield, outbound IP-reputation guard & cover-site de-fingerprinting (`perf/stealth-shield-and-cores`)
 
 Objective: Maximize performance across V2bX cores (`mihomo`, `xray`, `sing`, `hy2`, `mdns`, `trusttunnel`), strengthen scanner/probe defenses (`common/shield`), protect server IP reputation against dirty-IP blacklisting, and eliminate static fleet-wide cover-site fingerprints (`common/decoy`).
 

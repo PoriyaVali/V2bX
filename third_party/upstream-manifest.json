@@ -1051,12 +1051,17 @@
     "directory": "metacubex-sing",
     "modified_files": [
       "common/canceler/packet_timeout.go",
-      "common/canceler/packet_wait.go"
+      "common/canceler/packet_wait.go",
+      "common/uot/conn.go"
     ],
     "added_files": [
       {
         "path": "common/canceler/packet_timeout_race_test.go",
         "patched_sha256": "c5f5c9ca37af65b58f61fa2bfa7505aa2fd7cfe3c948df13f322b215bc2a0003"
+      },
+      {
+        "path": "common/uot/conn_test.go",
+        "patched_sha256": "1bdcb7b41a530e1ca88c75fc4b3741b89a3e0d5fa52cf0c98fe46f3df8005ae3"
       }
     ],
     "files": [
@@ -2263,7 +2268,7 @@
       {
         "path": "common/uot/conn.go",
         "upstream_sha256": "ee68e8d1add3831f7c747993e2542b7b9266eca4647835ee7cd229fbf7612ec4",
-        "patched_sha256": "ee68e8d1add3831f7c747993e2542b7b9266eca4647835ee7cd229fbf7612ec4"
+        "patched_sha256": "0fe071d8d582f799df362adfbf953c016108d4aef759077d03fee074a5b75ae9"
       },
       {
         "path": "common/uot/conn_wait.go",
@@ -2570,6 +2575,10 @@
       {
         "path": "users_test.go",
         "patched_sha256": "11a6e4159ef6f13933ca909ee387031217b5cff43b8355128d802684de046b9a"
+      },
+      {
+        "path": "answer_test.go",
+        "patched_sha256": "8ed299ac3e26b47944b106c427b9cafdf329d3574460887cec4c4f5f09bfaa8d"
       }
     ],
     "files": [
@@ -2696,7 +2705,7 @@
       {
         "path": "service.go",
         "upstream_sha256": "91bbebe48c14f6c8b54051e5651f8c8820066bf0a1dce2731fb21901568a30f1",
-        "patched_sha256": "4d80b299e25ac1fddad7deabe6030984fc50f540d29926ed358a4e677ccd1145"
+        "patched_sha256": "3e13b84368f379b9e2136d9c5efc7fdbbf0dd522b9bc5144b7e7058f6bc18876"
       },
       {
         "path": "service_option.go",

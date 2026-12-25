@@ -256,11 +256,18 @@ closes its forwarding flows when the control connection ends. The source IP is
 the control connection's. The port is the one UDP ASSOCIATE requests when the
 request names that IP, as RFC 1928 clients do; otherwise, as for clients behind
 NAT or older sing-based clients naming their first destination, it is the first
-datagram's. UDP NAT keys keep
-SDK session identities and relay addresses, so simultaneous streams sharing a
-source socket remain isolated. A UDP mapping expires after `UDPTimeout`
-without traffic in either direction. Queues are
-bounded, with at most 16 MiB of queued outbound UDP payload per node.
+datagram's.
+
+UDP NAT keys keep SDK session identities and relay addresses, so simultaneous
+streams sharing a source socket remain isolated. An association has one socket,
+wherever its datagrams go, as behind a home router: games and calls that talk to
+their peers directly depend on that. A name is looked up while everything else
+goes on, and what comes from there bears the name, for clients that know their
+destinations by it. A datagram that a rule refuses, or that cannot leave, is
+lost alone. An association ends with the client's where the protocol tells, or
+after `UDPTimeout` without traffic in either direction, or after 10 seconds if
+it has asked name servers only. Queues are bounded, with at most 16 MiB of
+queued outbound UDP payload per node.
 
 HTTP, SOCKS5, Mieru, ShadowQUIC, Sudoku, Snell and TrustTunnel nodes change
 users in place: a user joining or leaving disconnects nobody else. A removed user's TCP/UDP forwarding closes

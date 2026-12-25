@@ -220,3 +220,55 @@ net/http. Unset, net/http serves them all.
 
 The certificates of `splithttp_test.go` name their host as a SAN: this fork
 does not serve others.
+
+## UDP
+
+A session with one destination was fine, and apps that use QUIC or play games have
+sessions with many.
+
+- **`proxy/freedom/packets.go`** hands a UDP session to whoever sets `OpenPackets`:
+  `core/xray/packets.go` of V2bX. Freedom knew one name per session, the last that
+  the client had used for an address, and gave that for whatever came from there;
+  each new name was looked up while everything else waited, and an address that
+  could not be reached ended the session. V2bX's answers bear the name that was
+  asked for, look-ups run beside the session, and what cannot leave is lost
+  alone. The final rules hold for each packet, both ways: they are asked through
+  the session (`Blocked`). Sessions that freedom changes on their way (noises, a
+  fixed destination, PROXY protocol, a dialer proxy, masks) stay with it, and so do
+  all of them if the variable is unset.
+- **`transport/internet/udp/hub.go`** gives the packets that have come together from
+  one client to `Serve`'s receiver in one piece, and sends as many at a time.
+  `NewDatagramSocket` is how; V2bX sets it to `common/udprelay` (recvmmsg, sendmmsg,
+  GRO and GSO, and a receive buffer of 4 MB, since all users share the socket).
+  Unset, it goes packet by packet. The channel between the reader and the inbound,
+  which dropped packets when it was full, is gone.
+- **`app/proxyman/inbound/worker.go`**: 512 KB of a client's packets may wait for
+  their session, not 16. A fast client lost a third of what it uploaded. Closing
+  the worker ends its sessions; each kept a goroutine, and what that held, for
+  good. A session that ends no longer takes the next one of the same client with
+  it (`removeConn`).
+- **`common/singbridge/packet.go`** (`ServePacketConn`), **`proxy/shadowsocks`,
+  `proxy/shadowsocks_2022`, `proxy/trojan`, `common/mux/writer.go`,
+  `transport/internet/udp/dispatcher.go`** pass on the packets that they get
+  together, in one write. Each packet took a TLS record and a system call.
+- **Trojan**: a packet that left no room for its header in 8 KB ended the session.
+- **Shadowsocks 2022**: the answers of a session go to the latest address of its
+  client, as the protocol wants, not to the first.
+- **Shadowsocks**: a sender that is none of the users leaves nothing behind. Each
+  kept a goroutine and an entry for two minutes.
+- **`common/log`** has `Enabled`: whether a message of a severity goes anywhere. Two
+  messages were put together for every packet, to be thrown away
+  (`common/errors.doLog`).
+
+A gigabyte of datagrams of 1200 bytes, down and up, in seconds of CPU:
+
+| | before | now |
+|---|---|---|
+| Shadowsocks AEAD | 27.7, 36.4 (57 % of it arrived) | 20.5, 14.6 |
+| Shadowsocks 2022 | 19.8, 17.6 (85 % of it arrived) | 13.2, 11.4 |
+| VLESS over TLS | 19.0, 15.7 | 13.0, 12.1 |
+| Trojan over TLS | 21.3, 20.5 | 15.3, 12.1 |
+
+The tests are `TestUDPPacketsAreWrittenTogether`, `TestDatagramsGoTogether` and
+`TestEnabled` here, `TestPackets_*` and `TestPacketsOfAMuxAreWrittenTogether` in
+`core/xray` of V2bX, and `cmd/irboard_served_test.go`.

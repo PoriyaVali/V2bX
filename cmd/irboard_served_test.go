@@ -74,6 +74,8 @@ import (
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -843,6 +845,14 @@ type cancelOnClose struct {
 	cancel context.CancelFunc
 }
 
+// ReadFrom reads as sing-box's router does. The ReadFrom of most protocols loses
+// a name that an answer bears.
+func (c cancelOnClose) ReadFrom(p []byte) (int, net.Addr, error) {
+	buffer := buf.With(p)
+	from, err := bufio.NewPacketConn(c.PacketConn).ReadPacket(buffer)
+	return copy(p, buffer.Bytes()), from, err
+}
+
 func (c cancelOnClose) Close() error {
 	defer c.cancel()
 	return c.PacketConn.Close()
@@ -855,7 +865,16 @@ func datagramSingbox(t *testing.T, client *box.Box, servers [2]netip.AddrPort) e
 	if err != nil {
 		return err
 	}
-	return datagrams(t, pc, servers)
+	if err := datagrams(t, pc, servers); err != nil {
+		return err
+	}
+	// sing-box sends to names what goes to its fake addresses, or once it has
+	// sniffed one.
+	if pc, err = singboxPacketConn(client, servers[0]); err != nil {
+		return err
+	}
+	return udpecho.CheckNames(pc, M.SocksaddrFromNetIP(servers[0]),
+		M.Socksaddr{Fqdn: "localhost", Port: servers[0].Port()}, M.Socksaddr{Fqdn: "localhost", Port: servers[1].Port()})
 }
 
 // socksConnect opens a CONNECT to target through a SOCKS5 inbound.

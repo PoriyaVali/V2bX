@@ -48,8 +48,9 @@ type Relay struct {
 	conn    *net.UDPConn
 	reader  Reader
 	writer  Writer
-	socket  socket
+	socket  ReadSender
 	nat     *NAT
+	names   atomic.Pointer[Names[M.Socksaddr]] // once the client has named what NAT does not know
 	timeout time.Duration
 	started time.Time
 	active  atomic.Int64 // how long after started the last datagram went
@@ -65,7 +66,7 @@ func New(client N.PacketConn, conn *net.UDPConn, nat *NAT, timeout time.Duration
 		timeout = min(timeout, timed.Timeout())
 	}
 	r := &Relay{client: client, conn: conn, reader: NewReader(client), writer: NewWriter(client),
-		socket: openSocket(conn), nat: nat, timeout: timeout, started: time.Now()}
+		socket: Open(conn), nat: nat, timeout: timeout, started: time.Now()}
 	r.idle = time.AfterFunc(timeout, r.checkIdle)
 	return r
 }
@@ -86,6 +87,11 @@ func (r *Relay) checkIdle() {
 // Upload carries what the client sends, until it can no longer.
 func (r *Relay) Upload() error {
 	defer r.idle.Stop()
+	defer func() {
+		if names := r.names.Load(); names != nil {
+			names.Close()
+		}
+	}()
 	delivered := false
 	for {
 		datagrams, addresses, err := r.reader.ReadDatagrams()
@@ -93,11 +99,7 @@ func (r *Relay) Upload() error {
 			return err
 		}
 		r.touch()
-		if r.nat != nil {
-			for i := range addresses {
-				addresses[i] = r.nat.outward(addresses[i])
-			}
-		}
+		datagrams, addresses = r.outward(datagrams, addresses)
 		for len(datagrams) > 0 {
 			sent, err := r.socket.SendDatagrams(datagrams, addresses)
 			delivered = delivered || sent > 0
@@ -129,11 +131,7 @@ func (r *Relay) Download() error {
 		if err != nil {
 			return err
 		}
-		if r.nat != nil {
-			for i := range addresses {
-				addresses[i] = r.nat.inward(addresses[i])
-			}
-		}
+		r.inward(addresses)
 		if err = r.writer.WriteDatagrams(datagrams, addresses); err != nil {
 			return err
 		}
