@@ -581,12 +581,34 @@ func TestNameServerAssociationsEndSooner(t *testing.T) {
 func TestDestinationOfTheSendingAddressFamily(t *testing.T) {
 	n, _ := packetNode(t)
 	four, six := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("::1")
-	n.lookup = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{six, four}, nil }
-	for from, want := range map[string]netip.Addr{"": six, "127.0.0.1": four, "::1": six} {
-		n.options.SendIP = from
-		if got, e := n.address(t.Context(), target{host: "a.test", port: 53}); e != nil || got != want {
-			t.Errorf("from %q to %v: %v", from, got, e)
+	both := []netip.Addr{six, four}
+	for _, c := range []struct {
+		from      string
+		addresses []netip.Addr
+		want      netip.Addr
+	}{
+		// With no other to try when a datagram is lost, it is IPv4.
+		{"", both, four}, {"", []netip.Addr{six}, six}, {"", []netip.Addr{four, six}, four},
+		{"127.0.0.1", both, four}, {"::1", both, six},
+	} {
+		n.options.SendIP = c.from
+		n.lookup = func(context.Context, string, string) ([]netip.Addr, error) { return c.addresses, nil }
+		if got, e := n.address(t.Context(), target{host: "a.test", port: 53}); e != nil || got != c.want {
+			t.Errorf("from %q to one of %v: %v, %v", c.from, c.addresses, got, e)
 		}
 	}
 	n.options.SendIP = ""
+}
+
+// Nobody listens at the name's IPv6 address, which the system names first.
+func TestDatagramsToANameOfBothFamilies(t *testing.T) {
+	n, send := packetNode(t)
+	n.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	peer := listenUDP(t)
+	send("client", fmt.Sprintf("a.test:%d", peer.LocalAddr().(*net.UDPAddr).Port), []byte("hello"))
+	if got := receive(t, peer); got != "hello" {
+		t.Fatalf("%q", got)
+	}
 }

@@ -61,7 +61,16 @@ And what UDP lost on its way:
   (`listener/sing_vless/service.go`; `third_party` has the same for plain VMess
   and for UDP over TCP with one destination).
 
+And a listener that ends as it begins:
+
+- **Hysteria 2** began in a goroutine of its own. Whoever closed the listener at
+  that moment read what the goroutine was writing, and nobody heard of a failure
+  (`listener/sing_hysteria2/server.go`). It has begun now when the node gets it.
+  With a realm, which V2bX does not offer, it is as it was: that may wait for the
+  network.
+
 Tests: `transport/shadowquic/state_test.go`, `transport/trojan/packet_test.go`,
 `listener/sing/sing_test.go`, `listener/sing_vless/service_test.go`, and in V2bX
 `core/mihomo/crafted_datagrams_test.go`, which sends the messages above to running
-nodes, `udp_test.go` and `shadowquic_test.go`.
+nodes, `udp_test.go` and `shadowquic_test.go`, and `server_test.go`, which ends
+every kind of node the moment it has begun.

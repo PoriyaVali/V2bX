@@ -5,7 +5,7 @@
   "module_sum": "h1:4O5d7B4kXPGt34uK8f7Wrxzi25xNm0pGvUusvuBaU/c=",
   "go_mod_sum": "h1:JmJlJVMk6w66wxd9usKYsDhcdZ5sXTOIuiJj8y4vOTo=",
   "patch": "mihomo-listeners.patch",
-  "patch_sha256": "d601e6fa8a78149b4935a6d824a7966f8f6761b9c66aa3b57f826a3c7fe4c35c",
+  "patch_sha256": "41da9b941bdff07332101f0ee2dd5e5381ee821f04ccdac0cc54e158b006f8ae",
   "files": [
     {
       "path": "adapter/inbound/util.go",
@@ -146,6 +146,11 @@
       "path": "transport/trojan/trojan.go",
       "base_sha256": "7bee68a84c0f01d4e4962787cd816b84a40f321c21e4bd299470b0ddd2f5f4c8",
       "patched_sha256": "0e124415d9c6da9fd3f3350be79a992d0472811af79f3325bbf5faafb9b2a8f1"
+    },
+    {
+      "path": "listener/sing_hysteria2/server.go",
+      "base_sha256": "77cf5ec27d8a167110e292d2934cb15f61acd9d012e2e279041f2970bd35cf4f",
+      "patched_sha256": "d4105e86653cd50a78e94e240000f4205f0e4aebd82af618013d0859ddb67fc4"
     }
   ]
 }

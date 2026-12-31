@@ -1,12 +1,13 @@
 # AI work log and handoff
 
-## Active handoff - 2026-12-25 - Claude - performance, crash and compatibility audit with Irboard (`claude/pensive-cori-tvo6v4`)
+## Active handoff - 2026-12-31 - Claude - performance, crash and compatibility audit with Irboard, brought into `dev_new`
 
 Owner asked for a deep debug of Irboard and V2bX together: fix bugs, several
 times the speed on less hardware, and full compatibility of the two. Both may be
-edited. The owner has stopped the work here to save quota. Everything below is
-pushed to `claude/pensive-cori-tvo6v4`, in this repository and in Irboard. There
-is no PR, and nothing is merged or released.
+edited. The work was done on `claude/pensive-cori-tvo6v4`, in this repository
+and in Irboard. On 2026-12-31 the owner asked to put it into the main branches,
+`dev_new` here and `main` in Irboard. No release was made of it: the last one,
+v1.16.0, does not have it.
 
 **START HERE: "What is left", at the end of this entry.**
 
@@ -20,20 +21,35 @@ Done (each commit message has the reasons and the numbers):
   instead of RSA for certificates V2bX makes, gRPC and XHTTP over a light HTTP/2
   server, UDP many datagrams at a time (`common/udprelay`).
 - UDP to names and to many peers on all four cores; names looked up by V2bX's
-  own forwarder on the xray core too (last commit).
+  own forwarder on the xray core too.
 - mux.cool server for sing and mihomo, TrustTunnel on the mihomo core, sessions
   of removed users that hold nothing up.
+- Downloads of removed users end on the xray core too. With Shadowsocks, Trojan
+  and VMess only the upload was closed: what a banned user, or one without
+  traffic left, was loading went on until its end. The check with a real panel
+  found it.
+- Datagrams to a name with addresses of both families go by IPv4 on the mihomo
+  core, as on the others, unless the server has none. It took the first address,
+  which is IPv6 wherever the server has any, and a datagram has no second try.
+  CI found it, where `localhost` is `::1` too: test names with that in mind.
 
 How it is built: changes to xray-core, sing-box, mihomo, hysteria, sing-mux and
 metacubex/sing-quic are `patches/NAME.{json,patch,md}`, applied by
 `scripts/prepare_tls_dependencies.py`. Never edit a prepared tree. The other
 forks are in `third_party/` (its README says what differs, and why).
 
-Checked on the last commit: `go vet` over everything; `core/xray`, `core/hy2`,
-`core/sing`, `core/mihomo` and the shared packages under the race detector;
-`cmd` tests, which serve every Irboard node type on every core, plain with the
-release tags and under the race detector; broken messages against sing, mihomo
-and xray; builds for Windows, macOS arm64, FreeBSD and Linux arm.
+Checked: `go vet` over everything; `core/xray`, `core/hy2`, `core/sing`,
+`core/mihomo` and the shared packages under the race detector; `cmd` tests,
+which serve every Irboard node type on every core, plain with the release tags
+and under the race detector; broken messages against sing, mihomo and xray;
+builds for Windows, macOS arm64, FreeBSD and Linux arm.
+
+Checked with a real panel on 2026-12-31: one process with 13 nodes on four cores
+and 20,012 accounts in the panel. Accounts banned, freed, made and deleted by the
+admin's API while they load; every node follows within 5 s, and what was billed
+is what was moved. The new node does the same on the panel as it was before
+(`cbed669`), and a node of v1.16.0 works with the new panel, but for the
+downloads of removed users. The nodes serve 2 s after the start.
 
 What is left, in this order:
 1. Half close on the sing core. A client that is done sending and waits for the
@@ -51,10 +67,7 @@ What is left, in this order:
    to a node whose Close fails.
 4. Memory: measure what a GB allocates on the xray, hysteria2 and mihomo cores,
    as was done for sing, and look at whatever stands out.
-5. Final check of both together: a real panel with a real node (change lists,
-   reports, 20,000 users), fresh install and update of the panel, CI's
-   `go test -race` over all packages.
-6. Only then a PR to `dev_new`, if the owner wants it.
+5. A release, if the owner wants one: `release.yml` by hand with a tag.
 
 ## Handoff - 2026-12-19 - Antigravity - Core performance, anti-scanner shield, outbound IP-reputation guard & cover-site de-fingerprinting (`perf/stealth-shield-and-cores`)
 

@@ -404,6 +404,29 @@ func TestHTTPHeaderOverTCPIsRefused(t *testing.T) {
 	}
 }
 
+// A node can be taken away the moment it has begun, and its port is free then.
+func TestNodesEndAsSoonAsTheyHaveBegun(t *testing.T) {
+	for _, protocol := range nativeProtocols() {
+		t.Run(protocol, func(t *testing.T) {
+			c, info, _ := fixture(t, protocol, []panel.UserInfo{subscriber})
+			if e := c.Close(); e != nil {
+				t.Fatal(e)
+			}
+			address := net.JoinHostPort("127.0.0.1", strconv.Itoa(info.Common.ServerPort))
+			l, e := net.Listen("tcp", address)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer l.Close()
+			pc, e := net.ListenPacket("udp", address)
+			if e != nil {
+				t.Fatal(e)
+			}
+			_ = pc.Close()
+		})
+	}
+}
+
 func TestEmptyNodeCannotBecomeAnOpenProxy(t *testing.T) {
 	for _, protocol := range []string{"http", "socks5", "mieru", "shadowquic", "trusttunnel"} {
 		t.Run(protocol, func(t *testing.T) {

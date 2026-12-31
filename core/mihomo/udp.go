@@ -388,8 +388,26 @@ func (n *node) address(ctx context.Context, to target) (netip.Addr, error) {
 				return address, nil
 			}
 		}
+	} else if n.gateway == nil && addresses[0].Is6() {
+		// A connection falls back to the other family, a datagram is lost. So
+		// it goes by IPv4, as on the other cores, unless the server has none.
+		for _, address := range addresses {
+			if address.Is4() && routed(address) {
+				return address, nil
+			}
+		}
 	}
 	return addresses[0], nil
+}
+
+// routed is whether the server has a way to an address. It sends nothing there.
+func routed(address netip.Addr) bool {
+	conn, e := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(address, dnsPort)))
+	if e != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // look finds the address behind a name, and the way there behind a gateway, for

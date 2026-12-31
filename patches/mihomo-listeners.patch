@@ -1601,3 +1601,28 @@ diff --git a/transport/trojan/trojan.go b/transport/trojan/trojan.go
  }
  
  func NewPacketConn(conn net.Conn) *PacketConn {
+diff --git a/listener/sing_hysteria2/server.go b/listener/sing_hysteria2/server.go
+--- a/listener/sing_hysteria2/server.go
++++ b/listener/sing_hysteria2/server.go
+@@ -264,9 +264,18 @@
+ 		sl.udpListeners = append(sl.udpListeners, ul)
+ 		sl.services = append(sl.services, service)
+ 
+-		go func() {
+-			_ = service.Start(ul)
+-		}()
++		if realmOptions != nil {
++			// This may take as long as the realm's server does.
++			go func() {
++				_ = service.Start(ul)
++			}()
++			continue
++		}
++		// Whoever closes the listener has to find what this has started.
++		if err := service.Start(ul); err != nil {
++			_ = sl.Close()
++			return nil, err
++		}
+ 	}
+ 
+ 	return sl, nil
