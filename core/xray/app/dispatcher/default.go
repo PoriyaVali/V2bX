@@ -289,8 +289,21 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
+		inboundConn := sessionInbound.Conn
 		managedWriter := &ManagedWriter{
 			writer: uplinkWriter,
+			// Both ways. With only the upload closed the outbound saw a client
+			// that has said all it had to say, and what a removed user was
+			// loading went on for as long as the site kept sending.
+			end: func() {
+				common.Interrupt(uplinkReader)
+				common.Interrupt(downlinkReader)
+				if inboundConn != nil {
+					// The inbound may be waiting for a client that takes
+					// nothing. A UDP session has no connection here.
+					go inboundConn.Close()
+				}
+			},
 		}
 		if _, err := d.registerLink(user.Email, managedWriter, outboundLink.Reader, limit.MaxConns); err != nil {
 			errors.LogInfo(ctx, "Refused ", user.Email, ": ", err)

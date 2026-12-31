@@ -56,20 +56,6 @@ func vlessNode(t *testing.T, transport string, speedLimit int) vlessTestNode {
 	if !ok {
 		t.Fatalf("no transport %q", transport)
 	}
-	limiter.Init()
-	n := vlessTestNode{tag: "e2e-vless", users: []panel.UserInfo{{Id: 1, Uuid: e2eUUID, SpeedLimit: speedLimit}}}
-	limiter.AddLimiter(n.tag, &conf.LimitConfig{}, n.users, map[int]int{})
-	t.Cleanup(func() { limiter.DeleteLimiter(n.tag) })
-	c, err := New(&conf.CoreConfig{Type: "xray", XrayConfig: conf.NewXrayConfig()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	n.x = c.(*Xray)
-	if err := n.x.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = n.x.Close() })
-
 	port := freePort(t)
 	v := &panel.VAllssNode{Network: tr.network, Flow: tr.flow}
 	if tr.settings != "" {
@@ -85,7 +71,60 @@ func vlessNode(t *testing.T, transport string, speedLimit int) vlessTestNode {
 		opts.CertConfig = &conf.CertConfig{CertMode: "file", CertDomain: xhttpTestHost, CertFile: certFile, KeyFile: keyFile}
 		stream = fmt.Sprintf(stream, fmt.Sprintf(`"security":"tls","tlsSettings":{"serverName":%q,"fingerprint":"chrome","pinnedPeerCertSha256":%q}`, xhttpTestHost, sum))
 	}
-	n.info = &panel.NodeInfo{Type: "vless", Security: security, VAllss: v, Common: &v.CommonNode}
+	return clientNode(t, &panel.NodeInfo{Type: "vless", Security: security, VAllss: v, Common: &v.CommonNode}, opts, speedLimit,
+		fmt.Sprintf(`{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none","flow":%q}]}]},"streamSettings":%s}`,
+			port, e2eUUID, tr.flow, stream))
+}
+
+// pipedNode is the same for the protocols that take their connections from the
+// dispatcher as pipes: "shadowsocks", "trojan", "vmess" and "vmess mux".
+func pipedNode(t *testing.T, kind string) vlessTestNode {
+	t.Helper()
+	port := freePort(t)
+	opts := &conf.Options{ListenIP: "127.0.0.1", XrayOptions: conf.NewXrayOptions()}
+	opts.XrayOptions.DisableSniffing = true
+	switch kind {
+	case "shadowsocks":
+		ss := &panel.ShadowsocksNode{Cipher: "aes-128-gcm"}
+		ss.ServerPort = port
+		return clientNode(t, &panel.NodeInfo{Type: kind, Shadowsocks: ss, Common: &ss.CommonNode}, opts, 0,
+			fmt.Sprintf(`{"protocol":"shadowsocks","settings":{"servers":[{"address":"127.0.0.1","port":%d,"method":"aes-128-gcm","password":%q}]}}`, port, e2eUUID))
+	case "trojan":
+		certFile, keyFile, sum := xhttpCertificate(t)
+		opts.CertConfig = &conf.CertConfig{CertMode: "file", CertDomain: xhttpTestHost, CertFile: certFile, KeyFile: keyFile}
+		tj := &panel.TrojanNode{Network: "tcp"}
+		tj.ServerPort = port
+		return clientNode(t, &panel.NodeInfo{Type: kind, Security: panel.Tls, Trojan: tj, Common: &tj.CommonNode}, opts, 0,
+			fmt.Sprintf(`{"protocol":"trojan","settings":{"servers":[{"address":"127.0.0.1","port":%d,"password":%q}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":%q,"fingerprint":"chrome","pinnedPeerCertSha256":%q}}}`,
+				port, e2eUUID, xhttpTestHost, sum))
+	case "vmess", "vmess mux":
+		v := &panel.VAllssNode{Network: "tcp"}
+		v.ServerPort = port
+		return clientNode(t, &panel.NodeInfo{Type: "vmess", Security: panel.None, VAllss: v, Common: &v.CommonNode}, opts, 0,
+			fmt.Sprintf(`{"protocol":"vmess","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"security":"auto"}]}]},"mux":{"enabled":%t,"concurrency":8}}`,
+				port, e2eUUID, kind == "vmess mux"))
+	}
+	t.Fatalf("no kind %q", kind)
+	return vlessTestNode{}
+}
+
+// clientNode runs this core with one node and one user, and an Xray client
+// whose outbound is given as JSON.
+func clientNode(t *testing.T, info *panel.NodeInfo, opts *conf.Options, speedLimit int, outbound string) vlessTestNode {
+	t.Helper()
+	limiter.Init()
+	n := vlessTestNode{tag: "e2e-" + info.Type, info: info, users: []panel.UserInfo{{Id: 1, Uuid: e2eUUID, SpeedLimit: speedLimit}}}
+	limiter.AddLimiter(n.tag, &conf.LimitConfig{}, n.users, map[int]int{})
+	t.Cleanup(func() { limiter.DeleteLimiter(n.tag) })
+	c, err := New(&conf.CoreConfig{Type: "xray", XrayConfig: conf.NewXrayConfig()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.x = c.(*Xray)
+	if err := n.x.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.x.Close() })
 	if err := n.x.AddNode(n.tag, n.info, opts); err != nil {
 		t.Fatalf("the node did not start: %v", err)
 	}
@@ -105,10 +144,8 @@ func vlessNode(t *testing.T, transport string, speedLimit int) vlessTestNode {
 		t.Fatal(err)
 	}
 
-	raw := fmt.Sprintf(`{"log":{"loglevel":"none"},"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none","flow":%q}]}]},"streamSettings":%s}]}`,
-		port, e2eUUID, tr.flow, stream)
 	var cfg coreConf.Config
-	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+	if err := json.Unmarshal([]byte(`{"log":{"loglevel":"none"},"outbounds":[`+outbound+`]}`), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	pb, err := cfg.Build()
@@ -188,6 +225,63 @@ func TestRemovedUsersVLESSConnectionsEnd(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("the removed user's connection was left open")
+			}
+			waitLinksOf(t, n.x, n.tag, 0)
+		})
+	}
+}
+
+// 🔴 The other protocols get pipes from the dispatcher, and only the one for
+// the upload was closed. To the outbound that is a client that has said all it
+// had to say: whatever a banned user was loading went on until its end, and so
+// did what one without traffic left was loading.
+func TestRemovedUsersDownloadsEnd(t *testing.T) {
+	// A site that keeps sending.
+	site, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = site.Close() })
+	go func() {
+		for {
+			conn, err := site.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				for {
+					if _, err := conn.Write(make([]byte, 1000)); err != nil {
+						return
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}()
+		}
+	}()
+	for _, kind := range []string{"shadowsocks", "trojan", "vmess", "vmess mux"} {
+		t.Run(kind, func(t *testing.T) {
+			n := pipedNode(t, kind)
+			conn := n.dial(t, site.Addr().String())
+			if _, err := conn.Write([]byte("go")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(conn, make([]byte, 5000)); err != nil {
+				t.Fatalf("before the removal: %v", err)
+			}
+			n.remove(t)
+			ended := make(chan int64, 1)
+			go func() {
+				more, _ := io.Copy(io.Discard, conn)
+				ended <- more
+			}()
+			select {
+			case more := <-ended:
+				if more > 64<<10 {
+					t.Fatalf("%d bytes more for the removed user", more)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the removed user's download goes on")
 			}
 			waitLinksOf(t, n.x, n.tag, 0)
 		})

@@ -16,8 +16,8 @@ var (
 type ManagedWriter struct {
 	writer  buf.Writer
 	manager *LinkManager
-	// end ends a link that an inbound handed to DispatchLink, whose reader and
-	// writer are its own. nil for a pipe, which ends when it is closed.
+	// end ends the link at once, in both directions, whatever its inbound and
+	// its outbound are waiting for.
 	end func()
 }
 
@@ -89,7 +89,7 @@ func (m *LinkManager) CloseAll() {
 			w.end()
 			continue
 		}
-		common.Close(w)
 		common.Interrupt(r)
+		common.Close(w)
 	}
 }
